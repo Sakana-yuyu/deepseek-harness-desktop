@@ -1,15 +1,15 @@
 /** Frame-wide dynamic Plugin inventory, approvals, versions, and lifecycle actions. */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 import {
   IconCheckOutlineRegular, IconCloseOutlineRegular, IconCordisPluginOutlineRegular, IconPlayOutlineRegular,
   IconStopFillRegular, IconTrashOutlineRegular, StateDot, Tooltip, useDismissOnOutsidePointer,
   type StateDotState,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import type { CordisRunActivity } from '@deepseek-ai/dsh-cordis-client-runner/client'
+import type { CordisRunActivity, CordisUserRunRequest } from '@deepseek-ai/dsh-cordis-client-runner/client'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { CordisInventoryRow } from './dynamic-port.ts'
 import type { CordisPanelFace } from './slots.ts'
@@ -114,10 +114,152 @@ function DoubleCheckIcon() {
   )
 }
 
+type PanelTranslate = PropsLocale<'cordis'>['t']
+
+/** Run one row action for a plugin, tracking its pending state and publishing a reported failure. */
+type PanelActionRunner = (
+  pluginId: CordisDynamicPluginId,
+  action: () => Promise<void | { ok: boolean; message?: string }>,
+) => Promise<void>
+
+/** The approve-once, approve-plugin, and decline buttons for one awaiting request. */
+function ApprovalActions({ awaiting, pluginId, busy, t, runAction, onApprove, onDecline, setOpen }: {
+  readonly awaiting: ApprovalRequestId
+  readonly pluginId: CordisDynamicPluginId
+  readonly busy: boolean
+  readonly t: PanelTranslate
+  readonly runAction: PanelActionRunner
+  readonly onApprove: CordisPanelFace['onApprove']
+  readonly onDecline: CordisPanelFace['onDecline']
+  readonly setOpen: (open: boolean) => void
+}) {
+  const approveOnce = useCallback((): void => {
+    void runAction(pluginId, async () => {
+      await onApprove(awaiting, false)
+      setOpen(false)
+    })
+  }, [awaiting, onApprove, pluginId, runAction, setOpen])
+  const approveFuture = useCallback((): void => {
+    void runAction(pluginId, async () => {
+      await onApprove(awaiting, true)
+      setOpen(false)
+    })
+  }, [awaiting, onApprove, pluginId, runAction, setOpen])
+  const decline = useCallback((): void => {
+    void runAction(pluginId, async () => {
+      await onDecline(awaiting)
+      setOpen(false)
+    })
+  }, [awaiting, onDecline, pluginId, runAction, setOpen])
+  return (
+    <>
+      <RowAction
+        label={t('action.approveOnce')}
+        data-cordis-approve={awaiting}
+        disabled={busy}
+        onClick={approveOnce}
+      >
+        <IconCheckOutlineRegular size={14} />
+      </RowAction>
+      <RowAction
+        label={t('action.approvePlugin')}
+        data-cordis-approve-plugin={awaiting}
+        disabled={busy}
+        onClick={approveFuture}
+      >
+        <DoubleCheckIcon />
+      </RowAction>
+      <RowAction
+        label={t('action.decline')}
+        data-cordis-decline={awaiting}
+        disabled={busy}
+        onClick={decline}
+      >
+        <IconCloseOutlineRegular size={14} />
+      </RowAction>
+    </>
+  )
+}
+
+/** The run-or-switch button that starts one package of the row's plugin. */
+function RunPackageAction({ label, agentId, pluginId, packageId, mode, hasClientHalf, busy, runAction, onRun }: {
+  readonly label: string
+  readonly agentId: SessionId
+  readonly pluginId: CordisDynamicPluginId
+  readonly packageId: CordisDynamicPackageId
+  readonly mode: CordisUserRunRequest['mode']
+  readonly hasClientHalf: boolean
+  readonly busy: boolean
+  readonly runAction: PanelActionRunner
+  readonly onRun: CordisPanelFace['onRun']
+}) {
+  const run = useCallback((): void => {
+    void runAction(pluginId, () => onRun({ agentId, pluginId, packageId, mode, hasClientHalf }))
+  }, [agentId, hasClientHalf, mode, onRun, packageId, pluginId, runAction])
+  return (
+    <RowAction
+      label={label}
+      data-cordis-switch="run"
+      disabled={busy}
+      onClick={run}
+    >
+      <IconPlayOutlineRegular size={14} />
+    </RowAction>
+  )
+}
+
+/** The stop button that halts the row's active run. */
+function StopAction({ label, agentId, pluginId, busy, runAction, onStop }: {
+  readonly label: string
+  readonly agentId: SessionId
+  readonly pluginId: CordisDynamicPluginId
+  readonly busy: boolean
+  readonly runAction: PanelActionRunner
+  readonly onStop: CordisPanelFace['onStop']
+}) {
+  const stop = useCallback((): void => {
+    void runAction(pluginId, () => onStop(agentId, pluginId))
+  }, [agentId, onStop, pluginId, runAction])
+  return (
+    <RowAction
+      label={label}
+      data-cordis-switch="stop"
+      disabled={busy}
+      onClick={stop}
+    >
+      <IconStopFillRegular size={14} />
+    </RowAction>
+  )
+}
+
+/** The remove button that discards the row's plugin and its packages. */
+function RemoveAction({ label, agentId, pluginId, busy, runAction, onRemove }: {
+  readonly label: string
+  readonly agentId: SessionId
+  readonly pluginId: CordisDynamicPluginId
+  readonly busy: boolean
+  readonly runAction: PanelActionRunner
+  readonly onRemove: CordisPanelFace['onRemove']
+}) {
+  const remove = useCallback((): void => {
+    void runAction(pluginId, () => onRemove(agentId, pluginId))
+  }, [agentId, onRemove, pluginId, runAction])
+  return (
+    <RowAction
+      label={label}
+      data-cordis-remove={pluginId}
+      disabled={busy}
+      onClick={remove}
+    >
+      <IconTrashOutlineRegular size={14} />
+    </RowAction>
+  )
+}
+
 /** Render the inventory panel and its unified footer action. */
 export function CordisPanel({
   wide,
-  useSessions, useInventory, useActiveRuns, useRunErrors, useLoaded, useRenderFailures,
+  useSessions, useDocumentViewport, useInventory, useActiveRuns, useRunErrors, useLoaded, useRenderFailures,
   onApprove, onDecline, onRun, onStop, onRemove, onRefresh, t,
 }: CordisPanelProps) {
   const inventory = useInventory(snapshot => snapshot)
@@ -127,6 +269,7 @@ export function CordisPanel({
   const renderFailures = useRenderFailures(snapshot => snapshot)
   const current = useSessions(state => Object.values(state.byId)
     .find(session => (session.retainedBy.mainView ?? 0) > 0)?.id)
+  const viewport = useDocumentViewport()
   const [open, setOpen] = useState(false)
   const [selected, setSelected] = useState<Record<string, CordisDynamicPackageId>>({})
   const [pending, setPending] = useState<ReadonlySet<CordisDynamicPluginId>>(new Set())
@@ -136,19 +279,13 @@ export function CordisPanel({
   const [anchor, setAnchor] = useState<{ left: number; bottom: number }>()
 
   // The panel is position: fixed (the sidebar clips overflow), so it hugs the
-  // trigger through a measured offset instead of document flow.
+  // trigger through a measured offset instead of document flow, measured
+  // again when the application viewport changes size.
   useLayoutEffect(() => {
     if (!open) return
-    const place = (): void => {
-      const rect = rootRef.current?.getBoundingClientRect()
-      if (rect !== undefined) {
-        setAnchor({ left: rect.left, bottom: window.innerHeight - rect.top + 8 })
-      }
-    }
-    place()
-    window.addEventListener('resize', place)
-    return () => { window.removeEventListener('resize', place) }
-  }, [open])
+    const rect = rootRef.current?.getBoundingClientRect()
+    if (rect !== undefined) setAnchor({ left: rect.left, bottom: viewport.height - rect.top + 8 })
+  }, [open, viewport])
 
   useDismissOnOutsidePointer(rootRef, open, setOpen)
 
@@ -189,9 +326,10 @@ export function CordisPanel({
     loaded,
   ) === 'running').length
 
-  if (all.length === 0) return null
-
-  const runAction = async (pluginId: CordisDynamicPluginId, action: () => Promise<void | { ok: boolean; message?: string }>) => {
+  const runAction = useCallback(async (
+    pluginId: CordisDynamicPluginId,
+    action: () => Promise<void | { ok: boolean; message?: string }>,
+  ): Promise<void> => {
     if (pending.has(pluginId)) return
     setPending(currentPending => new Set(currentPending).add(pluginId))
     setActionErrors((currentErrors) => {
@@ -217,7 +355,9 @@ export function CordisPanel({
       })
       onRefresh()
     }
-  }
+  }, [onRefresh, pending])
+
+  if (all.length === 0) return null
 
   const renderRow = (view: RowView) => {
     const { pluginId, listed, activity } = view
@@ -287,112 +427,34 @@ export function CordisPanel({
           <span className={css.rowPurpose}>{purpose}</span>
           <div className={css.rowActions}>
             {awaiting !== undefined && (
-              <>
-                <RowAction
-                  label={t('action.approveOnce')}
-                  data-cordis-approve={awaiting}
-                  disabled={busy}
-                  onClick={() => { void runAction(pluginId, async () => {
-                    await onApprove(awaiting, false)
-                    setOpen(false)
-                  }) }}
-                >
-                  <IconCheckOutlineRegular size={14} />
-                </RowAction>
-                <RowAction
-                  label={t('action.approvePlugin')}
-                  data-cordis-approve-plugin={awaiting}
-                  disabled={busy}
-                  onClick={() => { void runAction(pluginId, async () => {
-                    await onApprove(awaiting, true)
-                    setOpen(false)
-                  }) }}
-                >
-                  <DoubleCheckIcon />
-                </RowAction>
-                <RowAction
-                  label={t('action.decline')}
-                  data-cordis-decline={awaiting}
-                  disabled={busy}
-                  onClick={() => { void runAction(pluginId, async () => {
-                    await onDecline(awaiting)
-                    setOpen(false)
-                  }) }}
-                >
-                  <IconCloseOutlineRegular size={14} />
-                </RowAction>
-              </>
+              <ApprovalActions awaiting={awaiting} pluginId={pluginId} busy={busy} t={t} runAction={runAction}
+                onApprove={onApprove} onDecline={onDecline} setOpen={setOpen} />
             )}
             {awaiting === undefined && listed !== undefined
               && selectedPackageId !== undefined && listed.activeRun === undefined && (
-              <RowAction
-                label={t('action.run')}
-                data-cordis-switch="run"
-                disabled={busy}
-                onClick={() => { void runAction(pluginId, () => onRun({
-                  agentId: listed.agentId,
-                  pluginId,
-                  packageId: selectedPackageId,
-                  mode: runMode,
-                  hasClientHalf: selectedPackage?.hasClientHalf === true,
-                })) }}
-              >
-                <IconPlayOutlineRegular size={14} />
-              </RowAction>
+              <RunPackageAction label={t('action.run')} agentId={listed.agentId} pluginId={pluginId}
+                packageId={selectedPackageId} mode={runMode} hasClientHalf={selectedPackage?.hasClientHalf === true}
+                busy={busy} runAction={runAction} onRun={onRun} />
             )}
             {awaiting === undefined && listed !== undefined && listed.activeRun !== undefined
               && selectedPackageId !== listed.activeRun.packageId && selectedPackage !== undefined && (
-              <RowAction
-                label={t('action.run')}
-                data-cordis-switch="run"
-                disabled={busy}
-                onClick={() => { void runAction(pluginId, () => onRun({
-                  agentId: listed.agentId,
-                  pluginId,
-                  packageId: selectedPackage.packageId,
-                  mode: runMode,
-                  hasClientHalf: selectedPackage.hasClientHalf,
-                })) }}
-              >
-                <IconPlayOutlineRegular size={14} />
-              </RowAction>
+              <RunPackageAction label={t('action.run')} agentId={listed.agentId} pluginId={pluginId}
+                packageId={selectedPackage.packageId} mode={runMode} hasClientHalf={selectedPackage.hasClientHalf}
+                busy={busy} runAction={runAction} onRun={onRun} />
             )}
             {awaiting === undefined && listed !== undefined && listed.activeRun !== undefined && status === 'client-pending'
               && activePackage !== undefined && selectedPackageId === listed.activeRun.packageId && (
-              <RowAction
-                label={t('action.run')}
-                data-cordis-switch="run"
-                disabled={busy}
-                onClick={() => { void runAction(pluginId, () => onRun({
-                  agentId: listed.agentId,
-                  pluginId,
-                  packageId: activePackage.packageId,
-                  mode: 'run',
-                  hasClientHalf: true,
-                })) }}
-              >
-                <IconPlayOutlineRegular size={14} />
-              </RowAction>
+              <RunPackageAction label={t('action.run')} agentId={listed.agentId} pluginId={pluginId}
+                packageId={activePackage.packageId} mode="run" hasClientHalf
+                busy={busy} runAction={runAction} onRun={onRun} />
             )}
             {awaiting === undefined && listed !== undefined && listed.activeRun !== undefined && (
-              <RowAction
-                label={t('action.stop')}
-                data-cordis-switch="stop"
-                disabled={busy}
-                onClick={() => { void runAction(pluginId, () => onStop(listed.agentId, pluginId)) }}
-              >
-                <IconStopFillRegular size={14} />
-              </RowAction>
+              <StopAction label={t('action.stop')} agentId={listed.agentId} pluginId={pluginId} busy={busy}
+                runAction={runAction} onStop={onStop} />
             )}
             {awaiting === undefined && listed !== undefined && (
-              <RowAction
-                label={t('action.remove')}
-                data-cordis-remove={pluginId}
-                disabled={busy}
-                onClick={() => { void runAction(pluginId, () => onRemove(listed.agentId, pluginId)) }}
-              >
-                <IconTrashOutlineRegular size={14} />
-              </RowAction>
+              <RemoveAction label={t('action.remove')} agentId={listed.agentId} pluginId={pluginId} busy={busy}
+                runAction={runAction} onRemove={onRemove} />
             )}
           </div>
         </div>

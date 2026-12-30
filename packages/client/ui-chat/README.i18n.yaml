@@ -6,38 +6,41 @@
   en: d88f75fc0178ba53
   zh: 52bc7ae9551ab1cf
 /deepseek-ai-dsh-client-ui-chat:
-  en: 02bd72c12ada3218
-  zh: 331b3a38b3ddfc6e
+  en: b0c5ee7b94cb5f6f
+  zh: da69d4f0e39d5563
 /deepseek-ai-dsh-client-ui-chat/summary:
-  en: fba5b2fb8080e2dd
-  zh: 32c337123b7dfbcb
+  en: b0d5c43b1f8b2b61
+  zh: 8ae2534c5dea7d90
 /deepseek-ai-dsh-client-ui-chat/table-of-contents:
-  en: 41cd21266011d571
-  zh: 3172d1a2acbb27b7
+  en: 5ee429751fcbeb4f
+  zh: 981a37018b6cae3a
 /deepseek-ai-dsh-client-ui-chat/reference-previews:
-  en: 3fda3d75483ce7c1
-  zh: 4d96ba654f70c021
+  en: 2d28703afdf0aa84
+  zh: 6606320c8eed810d
 /deepseek-ai-dsh-client-ui-chat/hidden-chat-rows:
-  en: 5706ae03ceacf251
-  zh: 2e59d0815351349f
+  en: fce6b3e5e2f3d0f5
+  zh: 0812a802030112d8
 /deepseek-ai-dsh-client-ui-chat/command-and-failure-rows:
-  en: 2157fcd6b0d100b5
-  zh: 9e865ac3953ebe30
+  en: 2c3f52c844af712c
+  zh: f8a87bcaf7d9c967
+/deepseek-ai-dsh-client-ui-chat/inherited-history-divider:
+  en: c26cf0015dd2c10f
+  zh: 8a0d8662c89a3fa8
 /deepseek-ai-dsh-client-ui-chat/turn-token-usage:
-  en: 29346bd0f9a5ff51
-  zh: 54dbed55f67aeecd
+  en: cee5f668dd559494
+  zh: e233d2f24645583c
 /deepseek-ai-dsh-client-ui-chat/completed-turn-footer:
-  en: b4cd36e7ab91281e
-  zh: 8ccf412b9dde61d5
+  en: ece5206c75b2cda2
+  zh: da5691acd00bb016
 /deepseek-ai-dsh-client-ui-chat/turn-process-folding:
-  en: 0ca3e8c4eab1ca78
-  zh: 1a1c71bab151eb7d
+  en: f0d44ccd1dab732a
+  zh: 34575114a09a97c4
 /deepseek-ai-dsh-client-ui-chat/grouped-rendering:
-  en: f7b5260bea372361
-  zh: 2daa3ff650ec9246
+  en: 1ff7fd4174092416
+  zh: 189bede197d205c2
 /deepseek-ai-dsh-client-ui-chat/scroll-ownership:
-  en: 69b021c5a5d8b5a7
-  zh: 091ae7986c7a8a20
+  en: 97ae3befe1cd5c70
+  zh: 99e0068c0b920356
 /deepseek-ai-dsh-client-ui-chat/model-experience:
   en: c17b4dd43a61c569
   zh: f7414309810c3a08
@@ -45,8 +48,8 @@
   en: 15a7151ff9268f15
   zh: 6eae68c718be579b
 /deepseek-ai-dsh-client-ui-chat/known-limitations-and-deferred-work:
-  en: 1e7e55adf5c87246
-  zh: dd5befdf58ea084f
+  en: c2f9132a16c199f5
+  zh: 9bb09064ec3531cc
 /deepseek-ai-dsh-client-ui-chat/known-limitations-and-deferred-work/dev-note:
-  en: b8b7eeb4ae675d2a
-  zh: fbe7022074ba81b9
+  en: e67f633dc6fe7773
+  zh: e88aeb617ffb74ea

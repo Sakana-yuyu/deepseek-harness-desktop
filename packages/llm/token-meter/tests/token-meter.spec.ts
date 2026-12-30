@@ -1,15 +1,18 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { AssistantStreamAccumulator, createAssistantMessage, createUserMessage, createSystemMessage, ToolCallId, createMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { AssistantStreamAccumulator, createAssistantMessage, createUserMessage, createSystemMessage, type ToolCallId, createMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionSeq, canonicalHeader } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore, { type Session, canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import type { EpochHeader, SessionEvent, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { TokenMeasurement, TokenMeterConfig } from '@deepseek-ai/dsh-token-meter'
+import { checkpointRowsOf, createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -51,7 +54,7 @@ const READ_TOOL = { name: 'read', description: 'read', parameters: { type: 'obje
 
 /** Inject malformed persisted history after the live append boundary for defensive replay tests. */
 function appendUnchecked(session: Session, event: SessionEvent): void {
-  const log = (session as unknown as { log: SessionEvent[] }).log
+  const log = Reflect.get(Reflect.get(session, 'data') as object, 'events') as SessionEvent[]
   log.push(event)
 }
 
@@ -104,11 +107,16 @@ function appendSuccessfulCall(
   session.append('step/end', { turn, step })
 }
 
-function meter(config: TokenMeterConfig = {}): TokenMeter {
+/** Minimal per-test Context: projection registry plus an explicit in-memory SessionData provider. */
+function meterContext(): Context {
   const ctx = new Context()
-  // The registry is a required injection of the service (its three projection
-  // units register in the constructor); mount it synchronously.
+  // Pure measurement tests use the service without mounting its projection contributions.
   new SessionProjectionRegistry(ctx)
+  new MemorySessionDataService(ctx)
+  return ctx
+}
+
+function meter(config: TokenMeterConfig = {}, ctx: Context = meterContext()): TokenMeter {
   return new TokenMeter(ctx, config)
 }
 
@@ -133,12 +141,22 @@ describe('TokenMeter configuration and registration', () => {
 
   it('registers and unregisters ctx.tokenMeter with its plugin fiber', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    const fiber = await ctx.plugin(TokenMeter)
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    const fiber = await ctx.use(TokenMeter)
     expect(ctx.get('tokenMeter')).toBeInstanceOf(TokenMeter)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('token-meter-registration') })
+    const rows = checkpointRowsOf(ctx, session)
+    expect(Object.keys(rows).sort())
+      .toEqual(['contextBreakdown', 'contextPressure', 'tokenMeasurement', 'tokenUsage'])
     await fiber.dispose()
     expect(ctx.get('tokenMeter')).toBeUndefined()
+    session.append('turn/start', { turn: 1 })
+    // The released units keep their last rows and fold no event after the unload.
+    expect(checkpointRowsOf(ctx, session)).toEqual(rows)
+    expect(checkpointRowsOf(ctx, await createLiveSession(ctx, { id: brandString<SessionId>('token-meter-after-unload') }))).toEqual({})
+    await ctx.fiber.dispose()
   })
 })
 
@@ -148,7 +166,7 @@ describe('TokenMeter pricing', () => {
     const blocks: ContentBlock[] = [
       { type: 'text', text: 'abcd' },
       { type: 'reasoning', text: 'ab' },
-      { type: 'tool-call', id: ToolCallId('c'), name: 'read', arguments: '{"x":1}' },
+      { type: 'tool-call', id: brandString<ToolCallId>('c'), name: 'read', arguments: '{"x":1}' },
       { type: 'text', text: 'xy' },
       { type: 'future-block', payload: 'abcd' } as unknown as ContentBlock,
     ]
@@ -160,9 +178,10 @@ describe('TokenMeter pricing', () => {
     expect(service.estimateMessage(textMessage('abcd'))).toBe(9)
   })
 
-  it('returns a detached deeply immutable empty measurement', () => {
+  it('returns a detached deeply immutable empty measurement', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('empty'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('empty') })
     const result = service.measure(session)
     expect(result).toEqual({
       logRevision: 0,
@@ -181,9 +200,10 @@ describe('TokenMeter pricing', () => {
     }).toThrow(TypeError)
   })
 
-  it('keeps an earlier unified snapshot detached from later replay', () => {
+  it('keeps an earlier unified snapshot detached from later replay', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('detached'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('detached') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'first' }],
       source: { kind: 'user' },
@@ -214,9 +234,10 @@ describe('TokenMeter pricing', () => {
     expect(snapshot.nodes).toHaveLength(1)
   })
 
-  it('prices tools, the system node, and the surface when no reusable usage exists', () => {
+  it('prices tools, the system node, and the surface when no reusable usage exists', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('heuristic'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('heuristic') })
     appendSystem(session, 'system')
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'question' }],
@@ -230,9 +251,10 @@ describe('TokenMeter pricing', () => {
     expectSurfaceTotal(result)
   })
 
-  it('prices the system node as surface node 0 and follows its in-place replacement', () => {
+  it('prices the system node as surface node 0 and follows its in-place replacement', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('system-node'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('system-node') })
     const first = appendSystem(session, 'You are terse.')
     const question = createUserMessage({
       content: [{ type: 'text', text: 'question' }],
@@ -263,9 +285,10 @@ describe('TokenMeter pricing', () => {
     expect(emptied.surfaceTokens).toBe(service.estimateMessage(question))
   })
 
-  it('keeps request-header overrides out of the returned surface', () => {
+  it('keeps request-header overrides out of the returned surface', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('override-surface'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('override-surface') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'question' }],
       source: { kind: 'user' },
@@ -291,9 +314,10 @@ describe('replay anchors and surface folds', () => {
     reasoningTokens: 6,
   }
 
-  it('uses disjoint provider usage and signed durable-output rewrites', () => {
+  it('uses disjoint provider usage and signed durable-output rewrites', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('usage'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('usage') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'before' }],
       source: { kind: 'user' },
@@ -312,9 +336,10 @@ describe('replay anchors and surface folds', () => {
     }).toThrow(TypeError)
   })
 
-  it('selects a heuristic anchor when provider usage would undercut its scale', () => {
+  it('selects a heuristic anchor when provider usage would undercut its scale', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('low-usage-anchor'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('low-usage-anchor') })
     appendSystem(session, 'system context')
     appendSuccessfulCall(session, header('deepseek-v4-flash'), {
       providerText: 'abcd'.repeat(512),
@@ -341,9 +366,10 @@ describe('replay anchors and surface folds', () => {
     ).totalTokens)
   })
 
-  it('uses an estimated anchor when provider usage is absent', () => {
+  it('uses an estimated anchor when provider usage is absent', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('missing-usage'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('missing-usage') })
     appendSuccessfulCall(session, header('deepseek-v4-flash'), {
       providerText: 'provider',
       durableText: 'rewritten',
@@ -359,9 +385,10 @@ describe('replay anchors and surface folds', () => {
     expect(advanced.surfaceDeltaTokens).toBeGreaterThan(0)
   })
 
-  it('keeps only the latest successful request anchor across model switches', () => {
+  it('keeps only the latest successful request anchor across model switches', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('switch'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('switch') })
     const alphaHeader = header('alpha', { tools: [READ_TOOL] })
     appendSuccessfulCall(session, alphaHeader, { usage: USAGE, providerText: 'alpha' })
     expect(service.measure(session).baseline).toMatchObject({ kind: 'usage', tokens: 34 })
@@ -380,9 +407,10 @@ describe('replay anchors and surface folds', () => {
     expect(switchedBack.surfaceDeltaTokens).toBe(0)
   })
 
-  it('invalidates usage for any canonical envelope change or explicit override', () => {
+  it('invalidates usage for any canonical envelope change or explicit override', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const session = Session.create(SessionId('envelope'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('envelope') })
     const anchoredHeader = header('deepseek-v4-flash')
     appendSuccessfulCall(session, anchoredHeader, { usage: USAGE })
     expect(service.measure(session, { ...anchoredHeader, tools: [] }).baseline.kind).toBe('usage')
@@ -396,8 +424,9 @@ describe('replay anchors and surface folds', () => {
       .toBe('estimated')
   })
 
-  it('folds the latest full header snapshot into the effective envelope', () => {
-    const session = Session.create(SessionId('header-snapshot'))
+  it('folds the latest full header snapshot into the effective envelope', async () => {
+    const ctx = meterContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('header-snapshot') })
     appendHeader(session, header('deepseek-v4-flash'))
     session.append('request/header', {
       header: header('deepseek-v4-pro'),
@@ -408,9 +437,10 @@ describe('replay anchors and surface folds', () => {
     expect(result.logRevision).toBe(2)
   })
 
-  it('replays seeded append and replace operations with signed deltas', () => {
+  it('replays seeded append and replace operations with signed deltas', async () => {
+    const ctx = meterContext()
     const service = meter()
-    const original = Session.create(SessionId('surface-original'))
+    const original = await createUnpublishedSession(ctx, { id: brandString<SessionId>('surface-original') })
     appendSuccessfulCall(original, header('deepseek-v4-flash'), {
       usage: USAGE,
       providerText: 'long provider answer '.repeat(100),
@@ -419,7 +449,7 @@ describe('replay anchors and surface folds', () => {
       content: [{ type: 'text', text: 'new tail' }],
       source: { kind: 'user' },
     }), { surfaceOp: 'append' })
-    const seeded = Session.create(SessionId('surface-seeded'), original.snapshotEvents())
+    const seeded = await createUnpublishedSession(ctx, { id: brandString<SessionId>('surface-seeded'), seed: original.snapshotEvents() })
     const before = service.measure(seeded)
     expect(before.nodes).toHaveLength(2)
     expect(before.surfaceDeltaTokens).toBeGreaterThan(0)
@@ -444,8 +474,9 @@ describe('replay anchors and surface folds', () => {
     expect(before.surfaceDeltaTokens).toBeGreaterThan(0)
   })
 
-  it('prices an empty assistant surface anchor as zero', () => {
-    const session = Session.create(SessionId('empty-assistant'))
+  it('prices an empty assistant surface anchor as zero', async () => {
+    const ctx = meterContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('empty-assistant') })
     appendSuccessfulCall(session, header('deepseek-v4-flash'), {
       providerText: '',
       durableText: '',
@@ -464,8 +495,9 @@ describe('malformed replay and listener lifecycle', () => {
     expect(() => service.measure(session)).toThrow(pattern)
   }
 
-  it('rejects an assistant without its step boundary transactionally', () => {
-    const session = Session.create(SessionId('bad-step'))
+  it('rejects an assistant without its step boundary transactionally', async () => {
+    const ctx = meterContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('bad-step') })
     appendHeader(session, header('deepseek-v4-flash'))
     session.append('assistant/message', {
       stream: [],
@@ -483,10 +515,11 @@ describe('malformed replay and listener lifecycle', () => {
     expectRepeatedFailure(meter(), session, /no matching step\/start/)
   })
 
-  it('leaves the priced surface uncommitted when a later validation step rejects the event', () => {
+  it('leaves the priced surface uncommitted when a later validation step rejects the event', async () => {
+    const ctx = meterContext()
     // A valid append plan whose anchor validation throws: only commit
     // ordering keeps the surface from double-counting across retries.
-    const session = Session.create(SessionId('bad-step-surface'))
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('bad-step-surface') })
     appendHeader(session, header('deepseek-v4-flash'))
     session.append('assistant/message', {
       stream: [],
@@ -510,8 +543,9 @@ describe('malformed replay and listener lifecycle', () => {
     expect(state?.surface).toEqual([])
   })
 
-  it('clears completed step boundaries and rejects overlapping or late step events', () => {
-    const overlapping = Session.create(SessionId('overlapping-step'))
+  it('clears completed step boundaries and rejects overlapping or late step events', async () => {
+    const ctx = meterContext()
+    const overlapping = await createUnpublishedSession(ctx, { id: brandString<SessionId>('overlapping-step') })
     overlapping.append('step/start', { turn: 1, step: 1 })
     overlapping.append('step/start', { turn: 1, step: 2 })
     expectRepeatedFailure(
@@ -520,7 +554,7 @@ describe('malformed replay and listener lifecycle', () => {
       /arrived before turn 1\/step 1 ended/,
     )
 
-    const late = Session.create(SessionId('late-assistant'))
+    const late = await createUnpublishedSession(ctx, { id: brandString<SessionId>('late-assistant') })
     late.append('step/start', { turn: 1, step: 1 })
     appendHeader(late, header('deepseek-v4-flash'))
     late.append('step/end', { turn: 1, step: 1 })
@@ -543,7 +577,7 @@ describe('malformed replay and listener lifecycle', () => {
       /no matching step\/start/,
     )
 
-    const mismatchedEnd = Session.create(SessionId('mismatched-end'))
+    const mismatchedEnd = await createUnpublishedSession(ctx, { id: brandString<SessionId>('mismatched-end') })
     mismatchedEnd.append('step/start', { turn: 1, step: 1 })
     mismatchedEnd.append('step/end', { turn: 1, step: 2 })
     expectRepeatedFailure(
@@ -553,8 +587,9 @@ describe('malformed replay and listener lifecycle', () => {
     )
   })
 
-  it('does not partially apply a malformed assistant replacement', () => {
-    const session = Session.create(SessionId('transactional-replace'))
+  it('does not partially apply a malformed assistant replacement', async () => {
+    const ctx = meterContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('transactional-replace') })
     const head = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'head' }],
       source: { kind: 'user' },
@@ -586,8 +621,9 @@ describe('malformed replay and listener lifecycle', () => {
     )
   })
 
-  it('rejects corrupt replacement ranges without advancing the replay cursor', () => {
-    const session = Session.create(SessionId('bad-replace'))
+  it('rejects corrupt replacement ranges without advancing the replay cursor', async () => {
+    const ctx = meterContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('bad-replace') })
     const head = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'head' }],
       source: { kind: 'user' },
@@ -608,16 +644,17 @@ describe('malformed replay and listener lifecycle', () => {
 
   it('handles earlier-reader catch-up, eager observation, and service reload', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    await ctx.use(SessionProjectionRegistry)
     let activeMeter: TokenMeter | undefined
     const revisions: number[] = []
     ctx.on('session/event', (session) => {
       if (activeMeter !== undefined) revisions.push(activeMeter.measure(session).logRevision)
     })
-    const firstFiber = await ctx.plugin(TokenMeter)
+    const firstFiber = await ctx.use(TokenMeter)
     activeMeter = ctx.tokenMeter
-    const session = ctx.sessions.create(SessionId('listener-order'), { seed: [{
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('listener-order'), seed: [{
       type: 'turn/start',
       seq: SessionSeq(0),
       time: 1,
@@ -634,7 +671,7 @@ describe('malformed replay and listener lifecycle', () => {
     expect(activeMeter.measure(session).logRevision).toBe(3)
 
     await firstFiber.dispose()
-    const secondFiber = await ctx.plugin(TokenMeter)
+    const secondFiber = await ctx.use(TokenMeter)
     activeMeter = ctx.tokenMeter
     expect(activeMeter.measure(session).logRevision).toBe(3)
     await secondFiber.dispose()

@@ -1,18 +1,22 @@
 /**
  * Typecheck Markdown `ts` fences against the workspace API. `ignore-check` fences are reported as
  * opt-outs; generated catalog fragments and source-equivalence blocks are skipped here because their
- * owning gates verify them. Byte-identical `.zh.md` copies reuse their unsuffixed sibling's check. A
- * build-coordinated mode consumes existing declarations without emit.
+ * owning gates verify them. Frozen upgrade guides retain their release-specific examples.
+ * Byte-identical `.zh.md` copies reuse their unsuffixed sibling's check.
+ * Client fences compile separately from Host fences; a build-coordinated mode consumes existing
+ * declarations without emit.
  */
 
 import { execFileSync } from 'node:child_process'
 import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import ts from 'typescript'
-import { builtDeclarationPath } from './doc-typecheck-paths.ts'
+import { builtDeclarationPath, isFrozenUpgradeGuidePath } from './doc-typecheck-paths.ts'
 import { markdownFences } from './markdown.ts'
 import { partitionPairedMarkdownDerivatives } from './paired-markdown-derivatives.ts'
 import { isArchivedAgentNotePath } from './repo-files.ts'
+import { implementationArgs, resolveCommandCompiler } from './typescript-compiler.ts'
+import type { TypeScriptCompiler } from './typescript-compiler.ts'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -21,7 +25,7 @@ const root = resolve(import.meta.dirname, '..')
  * counted in the opt-out ratio; the catalog and type-equivalence variants are
  * excluded from that ratio because their owning gates verify them.
  */
-type BlockKind = 'check' | 'ignore' | 'type-equiv' | 'cordis-catalog' | 'persistence-catalog' | 'config-catalog'
+type BlockKind = 'check' | 'client' | 'ignore' | 'type-equiv' | 'cordis-catalog' | 'persistence-catalog' | 'config-catalog'
 
 /** One extracted code block. */
 interface Block {
@@ -35,6 +39,7 @@ interface Block {
 /** The info-string → kind table this gate tracks. */
 const KIND_BY_INFO: Record<string, BlockKind> = {
   'ts': 'check',
+  'ts client': 'client',
   'ts ignore-check': 'ignore',
   'ts type-equiv': 'type-equiv',
   'ts public-api': 'type-equiv',
@@ -43,9 +48,14 @@ const KIND_BY_INFO: Record<string, BlockKind> = {
   'ts config-catalog': 'config-catalog',
 }
 
-/** Extract every recognized TypeScript fence from one Markdown file. */
-function extractBlocks(absPath: string): Block[] {
-  const file = relative(root, absPath)
+/**
+ * Extract every recognized TypeScript fence from one Markdown file.
+ * @param absPath - Markdown file to parse.
+ * @param repositoryRoot - Root used for diagnostic paths.
+ * @returns Recognized fences with their compiler kind and Markdown location.
+ */
+export function extractBlocks(absPath: string, repositoryRoot = root): Block[] {
+  const file = relative(repositoryRoot, absPath)
   return markdownFences(readFileSync(absPath, 'utf8')).flatMap((fence) => {
     const kind = KIND_BY_INFO[fence.info]
     return kind === undefined ? [] : [{ file, line: fence.line, kind, code: fence.code }]
@@ -61,19 +71,17 @@ const configHost: ts.ParseConfigFileHost = {
 }
 
 /**
- * Load host-aggregate settings and redirect workspace aliases to declarations
- * from the coordinated build. Doc fragments speak the host vocabulary; the host
- * aggregate (never the root solution — it has no compilerOptions) carries the
- * workspace paths via tsconfig.base.json.
+ * Load the selected compiler face and redirect workspace aliases to declarations
+ * from the coordinated build. Host and Client context augmentations remain in separate programs.
  */
-function builtTypeCompilerOptions(): ts.CompilerOptions {
-  const configPath = join(root, 'tsconfig.host.json')
+function builtTypeCompilerOptions(face: 'host' | 'client'): ts.CompilerOptions {
+  const configPath = join(root, `tsconfig.${face}.json`)
   const parsed = ts.getParsedCommandLineOfConfigFile(configPath, {}, configHost)
   if (!parsed) throw new Error(`doc-typecheck: cannot parse ${configPath}`)
   if (parsed.errors.length > 0) {
     throw new Error(parsed.errors.map(error => ts.flattenDiagnosticMessageText(error.messageText, '\n')).join('\n'))
   }
-  if (parsed.options.paths === undefined) throw new Error('doc-typecheck: host tsconfig has no workspace paths')
+  if (parsed.options.paths === undefined) throw new Error('doc-typecheck: selected tsconfig has no workspace paths')
   const paths = Object.fromEntries(Object.entries(parsed.options.paths).map(([specifier, candidates]) => [
     specifier,
     candidates.map(builtDeclarationPath),
@@ -95,8 +103,8 @@ function builtTypeCompilerOptions(): ts.CompilerOptions {
 }
 
 /** Compile Markdown blocks as virtual files against declarations from the coordinated build. */
-function compileBlocksAgainstBuiltTypes(blocks: Block[]): readonly ts.Diagnostic[] {
-  const options = builtTypeCompilerOptions()
+function compileBlocksAgainstBuiltTypes(blocks: Block[], face: 'host' | 'client'): readonly ts.Diagnostic[] {
+  const options = builtTypeCompilerOptions(face)
   const sources = new Map<string, string>()
   for (const [index, block] of blocks.entries()) {
     const fileName = resolve(root, '.doc-typecheck', `block-${index}.ts`)
@@ -136,12 +144,11 @@ function formatDiagnostics(diagnostics: readonly ts.Diagnostic[], blocks: Block[
 }
 
 /**
- * Reuse the Host aggregate references from a temp project one directory below
- * root. Generated Client API examples opt out because their declarations do
- * not exist until Host tsdown has run.
+ * Reuse the selected aggregate's package references from a temp project one directory below root.
+ * Public commands prepare generated Remote declarations before this project compiles.
  */
-function workspaceReferences(): { path: string }[] {
-  const file = join(root, 'tsconfig.host.json')
+function workspaceReferences(face: 'host' | 'client', repositoryRoot: string): { path: string }[] {
+  const file = join(repositoryRoot, `tsconfig.${face}.json`)
   // Parse with TypeScript's own JSONC reader: a regex comment stripper corrupts the `/*/` path
   // candidate in the workspace wildcard.
   const result = ts.readConfigFile(file, path => readFileSync(path, 'utf8'))
@@ -156,31 +163,37 @@ function workspaceReferences(): { path: string }[] {
 }
 
 /** The standalone temp project used when no coordinated build owns declaration freshness. */
-function tempTsconfig(): string {
+function tempTsconfig(face: 'host' | 'client', repositoryRoot: string): string {
   return JSON.stringify({
-    extends: '../tsconfig.host.json',
+    extends: `../tsconfig.${face}.json`,
     compilerOptions: {
       noUnusedLocals: false,
       noUnusedParameters: false,
       tsBuildInfoFile: './tsconfig.tsbuildinfo',
     },
     include: ['block-*.ts'],
-    references: workspaceReferences(),
+    references: workspaceReferences(face, repositoryRoot),
   })
 }
 
-/** Compile blocks through project references for the standalone command. */
-function compileBlocksStandalone(blocks: Block[]): string | undefined {
-  const tmp = mkdtempSync(join(root, '.doc-typecheck-'))
+/**
+ * Compile blocks through one compiler face's package references without a coordinated build.
+ * @param blocks - Markdown blocks checked together in the selected program.
+ * @param face - Aggregate owning the blocks' Host or Client APIs.
+ * @param compiler - Compiler the caller resolved; it also compiles the package references it finds out of date.
+ * @param repositoryRoot - Repository containing the face-specific aggregate configs.
+ * @returns Remapped compiler diagnostics, or undefined when every block compiles.
+ */
+function compileBlocksStandalone(blocks: Block[], face: 'host' | 'client', compiler: TypeScriptCompiler, repositoryRoot: string): string | undefined {
+  const tmp = mkdtempSync(join(repositoryRoot, '.doc-typecheck-'))
   try {
-    writeFileSync(join(tmp, 'tsconfig.json'), tempTsconfig())
+    writeFileSync(join(tmp, 'tsconfig.json'), tempTsconfig(face, repositoryRoot))
     for (const [index, block] of blocks.entries()) {
       writeFileSync(join(tmp, `block-${index}.ts`), block.code.endsWith('\n') ? block.code : `${block.code}\n`)
     }
     try {
-      // Invoke tsc's JS entry through Node instead of a platform-specific shell shim.
-      execFileSync(process.execPath, ['node_modules/typescript/bin/tsc', '-b', join(tmp, 'tsconfig.json')], {
-        cwd: root,
+      execFileSync(process.execPath, implementationArgs(compiler, ['-b', join(tmp, 'tsconfig.json')]), {
+        cwd: repositoryRoot,
         stdio: 'pipe',
       })
       return undefined
@@ -202,51 +215,76 @@ function remapBlockPaths(output: string, blocks: Block[]): string {
   })
 }
 
-const markdownGlobs = ['README.md', '.agents/notes/**/*.md', 'docs/**/*.md', 'packages/*/*.md', 'packages/*/*/*.md']
+/**
+ * Check compilable fences in separate Host and Client programs.
+ * @param blocks - Extracted fences, including independently checked or ignored kinds.
+ * @param declarations - `built` when a coordinated build already owns declaration freshness; otherwise the
+ *   compiler the caller resolved, which compiles each face's package references before the fences.
+ * @param repositoryRoot - Standalone repository root; built mode uses this workspace's declarations.
+ * @returns Remapped compiler diagnostics, or undefined when both programs compile.
+ */
+export function compileBlocks(blocks: Block[], declarations: 'built' | TypeScriptCompiler, repositoryRoot = root): string | undefined {
+  for (const face of ['host', 'client'] as const) {
+    const selected = blocks.filter(block => block.kind === (face === 'host' ? 'check' : 'client'))
+    if (selected.length === 0) continue
+    const error = declarations === 'built'
+      ? (() => {
+        const diagnostics = compileBlocksAgainstBuiltTypes(selected, face)
+        return diagnostics.length === 0 ? undefined : formatDiagnostics(diagnostics, selected)
+      })()
+      : compileBlocksStandalone(selected, face, declarations, repositoryRoot)
+    if (error !== undefined) return error
+  }
+  return undefined
+}
 
-const files: string[] = []
-for (const pattern of markdownGlobs) {
-  for (const match of globSync(pattern, { cwd: root })) {
-    if (!isArchivedAgentNotePath(match)) files.push(resolve(root, match))
+/** Check the repository's eligible Markdown fences and report their compilation status. */
+function main(): void {
+  const markdownGlobs = ['README.md', '.agents/notes/**/*.md', 'docs/**/*.md', 'packages/*/*.md', 'packages/*/*/*.md']
+
+  const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: string }
+  const files: string[] = []
+  for (const pattern of markdownGlobs) {
+    for (const match of globSync(pattern, { cwd: root })) {
+      const file = match.replaceAll('\\', '/')
+      if (!isArchivedAgentNotePath(file) && !isFrozenUpgradeGuidePath(file, version)) files.push(resolve(root, file))
+    }
+  }
+  files.sort()
+
+  const extracted = files.flatMap(file => extractBlocks(file))
+  const { primary: all, derivatives } = partitionPairedMarkdownDerivatives(
+    extracted,
+    block => block.file,
+    block => `${block.kind}\0${block.code}`,
+  )
+  const checked = all.filter(b => b.kind === 'check' || b.kind === 'client')
+  const ignored = all.filter(b => b.kind === 'ignore')
+  // Only compile-eligible fences belong in the opt-out ratio; every other skipped
+  // kind has an independent verifier named in the BlockKind rules above.
+  const ratioDenominator = checked.length + ignored.length
+
+  if (checked.length === 0) {
+    console.log('doc-typecheck: no ts code blocks to check.')
+    process.exit(0)
+  }
+
+  const useBuiltTypes = process.env.DSH_DOC_TYPECHECK_USE_BUILD_OUTPUT === '1'
+  const compilationError = compileBlocks(all, useBuiltTypes ? 'built' : resolveCommandCompiler())
+  if (compilationError !== undefined) {
+    console.error('doc-typecheck: documentation code blocks failed to compile.\n')
+    console.error(compilationError)
+    process.exit(1)
+  }
+
+  const ratio = ignored.length / ratioDenominator
+  const skipped = all.length - ratioDenominator
+  console.log(`doc-typecheck: ${checked.length} block(s) compiled, ${ignored.length} ignored (${(ratio * 100).toFixed(0)}% opt-out), ${skipped} type-equiv/catalog (checked elsewhere), ${derivatives.length} paired derivative(s).`)
+  // Guard against the escape hatch becoming the norm.
+  if (ratioDenominator >= 4 && ratio > 0.5) {
+    console.error(`doc-typecheck: too many blocks opt out of checking (${ignored.length}/${ratioDenominator}). Make them compile or delete them.`)
+    process.exit(1)
   }
 }
-files.sort()
 
-const extracted = files.flatMap(extractBlocks)
-const { primary: all, derivatives } = partitionPairedMarkdownDerivatives(
-  extracted,
-  block => block.file,
-  block => `${block.kind}\0${block.code}`,
-)
-const checked = all.filter(b => b.kind === 'check')
-const ignored = all.filter(b => b.kind === 'ignore')
-// Only compile-eligible fences belong in the opt-out ratio; every other skipped
-// kind has an independent verifier named in the BlockKind rules above.
-const ratioDenominator = checked.length + ignored.length
-
-if (checked.length === 0) {
-  console.log('doc-typecheck: no ts code blocks to check.')
-  process.exit(0)
-}
-
-const useBuiltTypes = process.env.DSH_DOC_TYPECHECK_USE_BUILD_OUTPUT === '1'
-const compilationError = useBuiltTypes
-  ? (() => {
-    const diagnostics = compileBlocksAgainstBuiltTypes(checked)
-    return diagnostics.length === 0 ? undefined : formatDiagnostics(diagnostics, checked)
-  })()
-  : compileBlocksStandalone(checked)
-if (compilationError !== undefined) {
-  console.error('doc-typecheck: documentation code blocks failed to compile.\n')
-  console.error(compilationError)
-  process.exit(1)
-}
-
-const ratio = ignored.length / ratioDenominator
-const skipped = all.length - ratioDenominator
-console.log(`doc-typecheck: ${checked.length} block(s) compiled, ${ignored.length} ignored (${(ratio * 100).toFixed(0)}% opt-out), ${skipped} type-equiv/catalog (checked elsewhere), ${derivatives.length} paired derivative(s).`)
-// Guard against the escape hatch becoming the norm.
-if (ratioDenominator >= 4 && ratio > 0.5) {
-  console.error(`doc-typecheck: too many blocks opt out of checking (${ignored.length}/${ratioDenominator}). Make them compile or delete them.`)
-  process.exit(1)
-}
+if (import.meta.main) main()

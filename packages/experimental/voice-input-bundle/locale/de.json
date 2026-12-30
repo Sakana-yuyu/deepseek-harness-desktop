@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Spracheingabe",
+    "description": "Diktieren Sie mit der DeepSeek-Cloud-Erkennung über ein DeepSeek-Konto oder einen API-Schlüssel oder laden Sie das lokale SenseVoice-Modell herunter.",
+    "detail": "docs/DETAIL.md"
+  }
+}

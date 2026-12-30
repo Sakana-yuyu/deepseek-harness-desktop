@@ -4,15 +4,16 @@
  * @module @deepseek-ai/dsh-terminal-bash
  */
 
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import { TerminalBackendCleanupError } from '@deepseek-ai/dsh-terminal'
+import { TerminalBackendCleanupError, TerminalError } from '@deepseek-ai/dsh-terminal'
 import type { TerminalBackend, TerminalBackendSpawnSpec, TerminalSendOperation } from '@deepseek-ai/dsh-terminal'
+import { SubprocessError } from '@deepseek-ai/dsh-subprocess'
 import type { SubprocessTerminalHandle, SubprocessTerminalSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
-import type {} from '@deepseek-ai/dsh-session-projection'
 import { ENCODING_PREAMBLE } from '@deepseek-ai/dsh-pwsh-local'
 import { type Config, type ResolvedConfig, resolveConfig, type ShellDialect, validateConfig } from './config.ts'
 import { LocalPtySession } from './session.ts'
@@ -23,13 +24,12 @@ export type { Config as TerminalLocalConfig } from './config.ts'
 
 /** Cordis plugin name. */
 export const name = 'terminal-bash'
-/** Required services: terminal registry, shared confinement policy, projection registry, and process substrate. */
-export const inject = ['terminals', 'sandboxPolicy', 'sessionProjections', 'subprocess']
+/** Required services: terminal registry, shared confinement policy, process substrate, and working directory. */
+export const inject = ['terminals', 'sandboxPolicy', 'subprocess', 'workingDirectory']
 
 interface SandboxModeFenceState {
   pty: Context['terminals']
   sandboxPolicy: Context['sandboxPolicy']
-  sessionProjections: Context['sessionProjections']
 }
 
 const sandboxModeFences = new WeakMap<Agent, SandboxModeFenceState>()
@@ -39,20 +39,18 @@ function ensureSandboxModeFence(ctx: Context, owner: Agent): void {
   if (existing !== undefined) {
     existing.pty = ctx.terminals
     existing.sandboxPolicy = ctx.sandboxPolicy
-    existing.sessionProjections = ctx.sessionProjections
     return
   }
   const state: SandboxModeFenceState = {
     pty: ctx.terminals,
     sandboxPolicy: ctx.sandboxPolicy,
-    sessionProjections: ctx.sessionProjections,
   }
   sandboxModeFences.set(owner, state)
   owner.ctx.on('internal/dispatch', (_mode, eventName, args) => {
     if (eventName !== 'session/event') return
     const [session, event] = args as [Session, SessionEvent]
     if (session !== owner.session || event.type !== 'sandbox/mode') return
-    const folded = state.sessionProjections.stateOf(session, 'sandboxMode') ?? null
+    const folded = state.sandboxPolicy.overrideOf(session) ?? null
     const currentMode = folded ?? state.sandboxPolicy.defaultMode
     if (event.data.mode === currentMode || !state.pty.hasOwnerActivity(owner)) return
     throw new Error(
@@ -97,23 +95,9 @@ function childEnvironment(spec: TerminalBackendSpawnSpec, dialect: ShellDialect)
 export const PWSH_PROMPT_SETUP =
   "function prompt { [Console]::Write([char]27 + ']133;D;' + [int]$LASTEXITCODE + [char]7); '" + CONTROLLED_PROMPT + "' }"
 
-/**
- * Removes PSReadLine from the hosted pwsh session on Windows. ConPTY
- * re-serializes PSReadLine's multi-pass syntax-highlight rendering into the
- * output stream as erase sequences and literal space runs, and the
- * append-only sanitized scrollback keeps that residue beside real command
- * output. POSIX keeps PSReadLine: its renderer is single-pass there, and the
- * no-PSReadLine fallback editor is not PTY-safe.
- */
-export const PWSH_DISABLE_PSREADLINE = 'Remove-Module PSReadLine -ErrorAction SilentlyContinue; '
-
-/**
- * The bootstrap line installed as the pwsh session's first submitted command.
- * @param platform - the host platform; PSReadLine removal is Windows-only.
- * @returns the full bootstrap expression.
- */
-export function pwshBootstrap(platform: NodeJS.Platform): string {
-  return ENCODING_PREAMBLE + (platform === 'win32' ? PWSH_DISABLE_PSREADLINE : '') + PWSH_PROMPT_SETUP
+/** The startup deadline failure shared by both dialects. */
+function startupTimeout(): TerminalError {
+  return new TerminalError('PTY shell did not reach readiness before startup timeout', 'STARTUP_TIMEOUT')
 }
 
 async function spawnArgv(ctx: Context, config: ResolvedConfig, policy: SandboxExecutionPolicy, signal?: AbortSignal): Promise<string[]> {
@@ -121,7 +105,7 @@ async function spawnArgv(ctx: Context, config: ResolvedConfig, policy: SandboxEx
   if (policy.mode === 'danger-full-access') return argv
   const sandbox = ctx.get('sandbox')
   if (sandbox === undefined) {
-    throw new Error(`terminal-bash: sandbox mode "${policy.mode}" requires a ctx.sandbox provider in the execution world`)
+    throw new TerminalError(`terminal-bash: sandbox mode "${policy.mode}" requires a ctx.sandbox provider in the execution world`, 'NO_SANDBOX')
   }
   // Re-state the discriminant because object spread does not preserve its narrowed type.
   return (await sandbox.confine(argv, { ...policy, mode: policy.mode }, signal)).argv
@@ -130,18 +114,9 @@ async function spawnArgv(ctx: Context, config: ResolvedConfig, policy: SandboxEx
 // TODO(pty-initialize-race-home): Fold this outer abort race into
 // LocalPtySession.initialize when the send-state consolidation lands; the
 // session already owns the send lifecycle the race protects.
-// The pwsh startup loop must not mistake the echoed bootstrap for the real
-// prompt: the echoed source carries the prompt literal mid-line (inside
-// quotes), so text matching cannot tell them apart. The session's
-// marker-gated prompt tracking only flips once the owned OSC marker is
-// followed by the rendered prompt text, which the echo never produces.
-// POSIX PSReadLine also positions the prompt with cursor addressing rather
-// than newlines, so no line-oriented text pattern can see it at all.
-
 async function startupSession(
   session: LocalPtySession,
   dialect: ShellDialect,
-  platform: NodeJS.Platform,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -160,15 +135,15 @@ async function startupSession(
     for (;;) {
       const first = viewport.length === 0
       startupOperation = session.startSend({
-        text: first ? pwshBootstrap(platform) : '',
+        text: first ? ENCODING_PREAMBLE + PWSH_PROMPT_SETUP : '',
         submit: first,
         ...signal !== undefined ? { signal } : {},
       })
       const result = await startupOperation.done
-      if (result.waitReason === 'session_exit') throw new Error('PTY shell exited during startup')
-      if (result.waitReason === 'timeout') throw new Error('PTY shell did not reach readiness before startup timeout')
+      if (result.waitReason === 'session_exit') throw new TerminalError('PTY shell exited during startup', 'STARTUP_EXITED')
+      if (result.waitReason === 'timeout') throw startupTimeout()
       viewport = result.viewport
-      if (session.controlledPromptRendered) break
+      if (result.waitReason === 'stdin_read') break
     }
     session.motd = viewport
   }
@@ -185,7 +160,7 @@ async function startupSession(
     const deadline = Promise.withResolvers<never>()
     deadlineTimer = setTimeout(() => {
       startupOperation?.cancel()
-      deadline.reject(new Error('PTY shell did not reach readiness before startup timeout'))
+      deadline.reject(startupTimeout())
     }, timeoutMs)
     races.push(deadline.promise)
   }
@@ -222,7 +197,6 @@ export class BashTerminalBackend implements TerminalBackend {
       terminal: SubprocessTerminalHandle,
       config: ResolvedConfig,
     ) => LocalPtySession = (terminal, config) => new LocalPtySession(terminal, config),
-    private readonly platform: NodeJS.Platform = process.platform,
   ) {
     this.type = config.backendType
   }
@@ -233,10 +207,10 @@ export class BashTerminalBackend implements TerminalBackend {
     const policy = this.ctx.sandboxPolicy.resolve({ session: spec.owner.session })
     const argv = await spawnArgv(this.ctx, this.config, policy, spec.signal)
     spec.signal?.throwIfAborted()
-    if (argv[0] === undefined) throw new Error('terminal-bash: sandbox returned empty argv')
+    if (argv[0] === undefined) throw new SubprocessError('terminal-bash: sandbox returned empty argv', 'SUBPROCESS_INVALID_ARGV')
     const terminal = await this.spawnTerminal({
       argv,
-      cwd: spec.cwd ?? policy.workspaceRoot,
+      cwd: spec.cwd ?? await this.ctx.workingDirectory.ensure(spec.owner, spec.signal),
       env: childEnvironment(spec, this.config.shellDialect),
       rows: this.config.rows,
       cols: this.config.cols,
@@ -251,7 +225,7 @@ export class BashTerminalBackend implements TerminalBackend {
       return rejectAfterStartupCleanup(error, () => terminal.terminate())
     }
     try {
-      await startupSession(session, this.config.shellDialect, this.platform, this.config.timeoutMs, spec.signal)
+      await startupSession(session, this.config.shellDialect, this.config.timeoutMs, spec.signal)
       return session
     } catch (error) {
       return rejectAfterStartupCleanup(error, () => session.close('PTY startup failed'))

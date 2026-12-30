@@ -67,6 +67,7 @@ describe.skipIf(MODE === 'record')('web e2e: dedicated Skill tool row', () => {
     await output.waitFor()
     expect(await output.textContent()).toContain('<skill_content name="editing-cordis-compositions">')
     expect(await output.textContent()).toContain('Agent presets are ordinary `@deepseek-ai/dsh-agent-preset` declarations carried by bundle patches.')
+    expect(await output.textContent()).toContain('The picker offers Agent Mode (`ptc`) and Chat (`chat`) by default.')
     expect(await output.evaluate(element => getComputedStyle(element.parentElement!).maxHeight)).toBe('260px')
 
     const snapshot = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))
@@ -82,7 +83,7 @@ describe.skipIf(MODE === 'record')('web e2e: dedicated Skill tool row', () => {
     const toggle = call.getByRole('button', { name: 'Skill editing-cordis-compositions' })
     if (await toggle.getAttribute('aria-expanded') === 'true') await toggle.click()
     await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('false')
-    const row = call.locator(':scope > div').first()
+    const row = call.locator('[data-disclosure-row]')
     const title = call.getByText('Skill', { exact: true })
     const summary = call.getByText('editing-cordis-compositions', { exact: true })
 

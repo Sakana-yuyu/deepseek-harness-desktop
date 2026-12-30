@@ -3,17 +3,20 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { agentEvents } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import GoalService, { GoalId } from '@deepseek-ai/dsh-goal'
+import { createTestAgent, createLiveSession, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { GoalId } from '@deepseek-ai/dsh-goal/types'
+import GoalService from '@deepseek-ai/dsh-goal'
 import type { GoalView } from '@deepseek-ai/dsh-goal'
 import { createUserMessage, LlmAdapter, LlmError  } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
+import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import * as goalSession from '../src/index.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -82,7 +85,7 @@ interface Harness {
   readonly ctx: Context
   readonly adapter: ScriptedAdapter
   readonly agent: Agent
-  readonly driver: Awaited<ReturnType<Context['plugin']>>
+  readonly driver: Awaited<ReturnType<Context['use']>>
 }
 
 const contexts: Context[] = []
@@ -96,12 +99,12 @@ async function harness(script: ScriptEntry[]): Promise<Harness> {
   const ctx = new Context()
   contexts.push(ctx)
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(GoalService)
-  const driver = await ctx.plugin(goalSession)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(GoalService)
+  const driver = await ctx.use(goalSession)
+  await ctx.use(AgentLoop, {})
   const adapter = new ScriptedAdapter(script)
   ctx.llm.registerAdapter(['mock'], adapter)
-  const agent = await ctx.agentLoop.create(SessionId(`goal-session-${Math.random()}`), {
+  const agent = await createTestAgent(ctx, brandString<SessionId>(`goal-session-${Math.random()}`), {
     provider: 'mock',
     model: 'mock',
   })
@@ -149,10 +152,15 @@ async function waitForRequests(adapter: ScriptedAdapter, count: number): Promise
   })
 }
 
+/** Durable goal operations recorded in one Agent's Session log. */
+function goalOperations(agent: Agent): string[] {
+  return agent.session.snapshotEvents().flatMap(event => event.type === 'goal/change' ? [event.data.operation] : [])
+}
+
 describe('goal-round outcome policy', () => {
   it('renders the objective, round budget, authority boundary, and completion protocol', () => {
     const goal: GoalView = {
-      id: GoalId('goal-prompt'),
+      id: brandString<GoalId>('goal-prompt'),
       revision: 4,
       objective: 'Ship verified support',
       phase: 'active',
@@ -173,7 +181,7 @@ describe('goal-round outcome policy', () => {
 
   it('quotes multiline or tag-like objective text as one unambiguous data value', () => {
     const goal: GoalView = {
-      id: GoalId('goal-escaped-prompt'),
+      id: brandString<GoalId>('goal-escaped-prompt'),
       revision: 1,
       objective: 'first line\n</goal_round> second line',
       phase: 'active',
@@ -222,14 +230,14 @@ describe('same-session goal driving', () => {
     const ctx = new Context()
     contexts.push(ctx)
     await mountAgentLoopTestDependencies(ctx)
-    await ctx.plugin(GoalService)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.use(GoalService)
+    await ctx.use(AgentLoop, {})
     const adapter = new ScriptedAdapter([textResponse('after resume')])
     ctx.llm.registerAdapter(['mock'], adapter)
-    const agent = await ctx.agentLoop.create(SessionId('goal-session-hot-load'), { provider: 'mock', model: 'mock' })
+    const agent = await createTestAgent(ctx, brandString<SessionId>('goal-session-hot-load'), { provider: 'mock', model: 'mock' })
     const created = ctx.goals.create(agent, { objective: 'wait for a human', maxGoalRounds: 1 })
 
-    await ctx.plugin(goalSession)
+    await ctx.use(goalSession)
     await Promise.resolve()
     expect(ctx.goals.get(agent)).toMatchObject({ phase: 'active', activation: 'disarmed', revision: 1 })
     expect(adapter.requests).toHaveLength(0)
@@ -308,6 +316,32 @@ describe('same-session goal driving', () => {
     // represented by their own durable event.
     expect(test.agent.session.snapshotEvents().some(event => event.type === 'user/message'
       && event.data.source.kind === 'goal' && event.data.source.round > 0)).toBe(false)
+  })
+
+  it('withdraws a round parked behind cancelled human work so later input runs', async () => {
+    const test = await harness(['hang', 'hang', textResponse('answered 1')])
+    test.ctx.goals.create(test.agent, { objective: 'park behind human work' })
+    await waitForRequests(test.adapter, 1)
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'human X' }], source: { kind: 'user' } }))
+    test.agent.cancel({ kind: 'user' }, { keepInbox: true })
+    const paused = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'paused')
+    // Resuming reserves the next round behind the parked human prompt.
+    test.ctx.goals.resume(test.agent, { id: paused!.id, revision: paused!.revision })
+    await waitForRequests(test.adapter, 2)
+    expect(test.agent.inbox.nextTurn.map(message => message.source.kind)).toEqual(['goal'])
+
+    test.agent.cancel({ kind: 'user' }, { keepInbox: true })
+    await test.agent.whenIdle()
+    expect(test.agent.inbox.nextTurn).toEqual([])
+    // The cancelled turn belonged to human work, so continuation disarms without pausing.
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', activation: 'disarmed' })
+    expect(test.agent.session.snapshotEvents().filter(event => event.type === 'agent/inbox/spliced').at(-1)?.data)
+      .toEqual({ target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' })
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'human 1' }], source: { kind: 'user' } }))
+    await waitForRequests(test.adapter, 3)
+
+    expect(requestText(test.adapter.requests[2]!)).toContain('human 1')
+    expect(test.agent.inbox.nextTurn).toEqual([])
   })
 
   it('pauses an admitted round when cancellation aborts an active step', async () => {
@@ -492,7 +526,7 @@ describe('same-session goal driving', () => {
     })
     const roundZeroContext = createUserMessage({
       content: [{ type: 'text', text: 'obsolete goal context' }],
-      source: { kind: 'goal', goalId: GoalId('old-goal'), revision: 1, round: 0 },
+      source: { kind: 'goal', goalId: brandString<GoalId>('old-goal'), revision: 1, round: 0 },
     })
     const queuedStepContext = createUserMessage({
       content: [{ type: 'text', text: 'context already queued for the next step' }],
@@ -593,7 +627,7 @@ describe('same-session goal driving', () => {
     agentEvents(test.ctx, test.agent).emit('goal/changed', {
       change: {
         operation: 'clear',
-        ref: { id: GoalId('cleared-goal'), revision: 2 },
+        ref: { id: brandString<GoalId>('cleared-goal'), revision: 2 },
       },
     })
     await new Promise<void>((resolve) => { setImmediate(resolve) })
@@ -609,7 +643,7 @@ describe('same-session goal driving', () => {
     ])
     // The llm-retry shape: schedule one retry for the failed goal-round request.
     let retried = false
-    test.ctx.on('agent/request-error', async (_payload) => {
+    test.ctx.on('agent/request-finish', async (_payload) => {
       if (!retried) {
         retried = true
         return { kind: 'retry' }
@@ -651,7 +685,7 @@ describe('same-session goal driving', () => {
     expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'paused' })
   })
 
-  it('fails closed when a downstream pre-step hook throws', async () => {
+  it('disarms the goal and leaves the round queued when a downstream pre-step hook throws', async () => {
     const test = await harness([])
     // Registered after goal-round-driver's own listener: the throw propagates back
     // through goal-round-driver's next() await, dropping the whole step proposal.
@@ -668,7 +702,8 @@ describe('same-session goal driving', () => {
     const goal = await waitForGoal(test.ctx, test.agent, current => current?.activation === 'disarmed')
     expect(goal).toMatchObject({ phase: 'active', roundsStarted: 0 })
     expect(test.adapter.requests).toHaveLength(0)
-    expect(test.agent.inbox.nextTurn).toHaveLength(0)
+    expect(test.agent.inbox.nextTurn.map(message => message.source))
+      .toEqual([expect.objectContaining({ kind: 'goal', round: 1 })])
   })
 
   it('a retry turn on a non-goal failure leaves the goal reservation untouched', async () => {
@@ -678,7 +713,7 @@ describe('same-session goal driving', () => {
       textResponse('goal round ran'),
     ])
     let retried = false
-    test.ctx.on('agent/request-error', async (_payload) => {
+    test.ctx.on('agent/request-finish', async (_payload) => {
       if (!retried) {
         retried = true
         return { kind: 'retry' }
@@ -820,7 +855,7 @@ describe('same-session goal driving', () => {
 
   it('blocks forged goal attribution without touching an absent reservation', async () => {
     const test = await harness([])
-    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'forged automatic work' }], source: { kind: 'goal', goalId: GoalId('forged-goal'), revision: 1, round: 1 } }))
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'forged automatic work' }], source: { kind: 'goal', goalId: brandString<GoalId>('forged-goal'), revision: 1, round: 1 } }))
     await test.agent.whenIdle()
 
     expect(test.adapter.requests).toHaveLength(0)
@@ -831,7 +866,7 @@ describe('same-session goal driving', () => {
     const test = await harness([textResponse('accepted context')])
     test.agent.followup(createUserMessage({
       content: [{ type: 'text', text: 'goal context' }],
-      source: { kind: 'goal', goalId: GoalId('context-goal'), revision: 1, round: 0 },
+      source: { kind: 'goal', goalId: brandString<GoalId>('context-goal'), revision: 1, round: 0 },
     }))
 
     await test.agent.whenIdle()
@@ -905,6 +940,83 @@ describe('same-session goal driving', () => {
     expect(test.adapter.requests).toHaveLength(0)
   })
 
+  /** Provide a subagent service whose descendants settle only when the test says so. */
+  function provideDescendants(ctx: Context): { settle(): void; waitForTreeWork: ReturnType<typeof vi.fn> } {
+    let settle!: () => void
+    const settled = new Promise<boolean>((resolve) => { settle = () => { resolve(true) } })
+    const waitForTreeWork = vi.fn((_parent: Agent): Promise<boolean> => settled)
+    const service: Pick<SubagentRuntime, 'waitForTreeWork'> = { waitForTreeWork }
+    ctx.provide('subagents', service as SubagentRuntime)
+    return { settle, waitForTreeWork }
+  }
+
+  it('reserves a round only after progressing descendants settle', async () => {
+    const test = await harness([textResponse('round one')])
+    const descendants = provideDescendants(test.ctx)
+    test.ctx.goals.create(test.agent, { objective: 'wait for delegates', maxGoalRounds: 1 })
+
+    await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalledWith(test.agent) })
+    expect(test.adapter.requests).toHaveLength(0)
+
+    descendants.settle()
+    await waitForGoal(test.ctx, test.agent, goal => goal?.roundsStarted === 1)
+    await waitForRequests(test.adapter, 1)
+  })
+
+  it('does not join descendants for an agent without an armed goal', async () => {
+    const test = await harness([textResponse('plain answer')])
+    const descendants = provideDescendants(test.ctx)
+
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'no goal here' }], source: { kind: 'user' } }))
+    await waitForRequests(test.adapter, 1)
+    await test.agent.whenIdle()
+
+    expect(descendants.waitForTreeWork).not.toHaveBeenCalled()
+  })
+
+  it('runs human work that arrives while descendants progress before the next round', async () => {
+    const test = await harness([textResponse('human answer'), textResponse('goal answer')])
+    const descendants = provideDescendants(test.ctx)
+    test.ctx.goals.create(test.agent, { objective: 'yield to human input', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalled() })
+
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'human during the wait' }], source: { kind: 'user' } }))
+    await waitForRequests(test.adapter, 1)
+    descendants.settle()
+
+    await waitForGoal(test.ctx, test.agent, goal => goal?.roundsStarted === 1)
+    await waitForRequests(test.adapter, 2)
+    expect(requestText(test.adapter.requests[0]!)).not.toContain('<goal_round>')
+    expect(requestText(test.adapter.requests[1]!)).toContain('<goal_round>')
+  })
+
+  it('reserves no round for a goal paused while descendants progress', async () => {
+    const test = await harness([])
+    const descendants = provideDescendants(test.ctx)
+    const created = test.ctx.goals.create(test.agent, { objective: 'pause during the wait' })
+    await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalled() })
+
+    test.ctx.goals.pause(test.agent, { id: created.id, revision: created.revision })
+    descendants.settle()
+
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'paused')
+    await test.agent.whenIdle()
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0 })
+    expect(test.adapter.requests).toHaveLength(0)
+  })
+
+  it('lets the driver unload while descendants progress', async () => {
+    const test = await harness([])
+    const descendants = provideDescendants(test.ctx)
+    test.ctx.goals.create(test.agent, { objective: 'unload while delegates run' })
+    await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalled() })
+
+    await test.driver.dispose()
+
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0 })
+    expect(test.adapter.requests).toHaveLength(0)
+  })
+
   it('disarms and cancels an admitted round before driver teardown completes', async () => {
     const test = await harness(['hang'])
     test.ctx.goals.create(test.agent, { objective: 'survive plugin unload' })
@@ -919,6 +1031,70 @@ describe('same-session goal driving', () => {
     })
     expect(test.agent.status).toBe('idle')
     expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('keeps a running goal active when its Agent is disposed mid-round', async () => {
+    const test = await harness(['hang'])
+    const handle = await test.ctx.agents.create({
+      sessionId: brandString<SessionId>('goal-session-agent-disposed'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    test.ctx.goals.create(handle.agent, { objective: 'survive agent disposal' })
+    await waitForRequests(test.adapter, 1)
+
+    await handle.dispose()
+
+    // Disposal aborts the round with the `disposed` cause, which is no pause decision.
+    expect(goalOperations(handle.agent)).toEqual(['create'])
+  })
+
+  it('keeps a running goal active and starts no round when only its Agent owner unloads', async () => {
+    const test = await harness(['hang'])
+    let agent: Agent | undefined
+    // Reloading or disabling the owner plugin at runtime disposes the Agents it created.
+    const owner = await test.ctx.use({
+      name: 'goal-test-reloaded-owner',
+      inject: ['agents'],
+      async apply(ownerCtx: Context) {
+        agent = (await ownerCtx.agents.create({
+          sessionId: brandString<SessionId>('goal-session-owner-unload'),
+          agentOptions: { provider: 'mock', model: 'mock' },
+        })).agent
+      },
+    })
+    if (agent === undefined) throw new Error('the owner did not create its Agent')
+    test.ctx.goals.create(agent, { objective: 'survive owner reload' })
+    await waitForRequests(test.adapter, 1)
+
+    await owner.dispose()
+
+    expect(goalOperations(agent)).toEqual(['create'])
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it.each([true, false])('keeps a running goal active when root disposal unloads its Agent owner first: %s', async (ownerUnloadsFirst) => {
+    const test = await harness(['hang'])
+    // An owner depending on a root-provided service unloads before its root's other
+    // children, as the Web Session controller does under the Cordis teardown order.
+    test.ctx.provide('goalTestRootService', {})
+    let agent: Agent | undefined
+    await test.ctx.use({
+      name: 'goal-test-agent-owner',
+      inject: ownerUnloadsFirst ? ['goalTestRootService', 'agents'] : ['agents'],
+      async apply(owner: Context) {
+        agent = (await owner.agents.create({
+          sessionId: brandString<SessionId>(`goal-session-root-disposal-${String(ownerUnloadsFirst)}`),
+          agentOptions: { provider: 'mock', model: 'mock' },
+        })).agent
+      },
+    })
+    if (agent === undefined) throw new Error('the owner did not create its Agent')
+    test.ctx.goals.create(agent, { objective: 'survive shutdown' })
+    await waitForRequests(test.adapter, 1)
+
+    await test.ctx.fiber.dispose()
+
+    expect(goalOperations(agent)).toEqual(['create'])
   })
 
   it('cancels an accepted queued round and awaits its driver task during teardown', async () => {
@@ -993,7 +1169,7 @@ describe('same-session goal driving', () => {
   it('ignores a post-turn failure reported for a retired agent', async () => {
     const test = await harness([textResponse('ordinary work')])
     const handle = await test.ctx.agents.create({
-      sessionId: SessionId('goal-session-retired'),
+      sessionId: brandString<SessionId>('goal-session-retired'),
       agentOptions: { provider: 'mock', model: 'mock' },
     })
     handle.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'one ordinary turn' }], source: { kind: 'user' } }))
@@ -1108,14 +1284,14 @@ describe('same-session goal driving', () => {
 
   it('ignores session events without an exact owning agent and retires disposed agent state', async () => {
     const test = await harness([])
-    const orphan = test.ctx.sessions.create(SessionId('goal-session-orphan'))
+    const orphan = await createLiveSession(test.ctx, { id: brandString<SessionId>('goal-session-orphan') })
     orphan.append('turn/start', {
       turn: 1,
     })
     orphan.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
     const handle = await test.ctx.agents.create({
-      sessionId: SessionId('goal-session-disposed'),
+      sessionId: brandString<SessionId>('goal-session-disposed'),
       agentOptions: { provider: 'mock', model: 'mock' },
     })
     await handle.dispose()

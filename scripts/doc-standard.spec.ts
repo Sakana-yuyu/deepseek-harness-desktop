@@ -1,6 +1,6 @@
 /**
  * Quick comprehensive documentation-standard tests: the reference example
- * stays valid, the consolidated `dsh-doc` skill carries no stale copied
+ * stays valid, the consolidated `dsh-doc-writing` skill carries no stale copied
  * website values or prototype-era language, and the kind system maps each
  * label to exactly one skill template. Session release records match the
  * writer bound, bilingual counterpart, and evidence links. These run in `pnpm run test` and
@@ -38,13 +38,14 @@ function packageReadmes(): string[] {
  * or a document whose kind does not match its position fails here.
  */
 const KIND_TEMPLATES: Readonly<Record<string, string>> = {
-  'package-group': '.agents/skills/dsh-doc/templates/package-group.md',
-  'package-reference': '.agents/skills/dsh-doc/templates/package-reference.md',
-  'package-library': '.agents/skills/dsh-doc/templates/package-library.md',
-  'package-bundle': '.agents/skills/dsh-doc/templates/package-bundle.md',
-  'persistence-change': '.agents/skills/dsh-doc/templates/persistence-change.md',
-  'persistence-release': '.agents/skills/dsh-doc/templates/persistence-release.md',
-  'persistence-format': '.agents/skills/dsh-doc/templates/persistence-format.md',
+  'package-group': '.agents/skills/dsh-doc-writing/templates/package-group.md',
+  'package-reference': '.agents/skills/dsh-doc-writing/templates/package-reference.md',
+  'package-library': '.agents/skills/dsh-doc-writing/templates/package-library.md',
+  'package-bundle': '.agents/skills/dsh-doc-writing/templates/package-bundle.md',
+  'persistence-change': '.agents/skills/dsh-doc-writing/templates/persistence-change.md',
+  'persistence-release': '.agents/skills/dsh-doc-writing/templates/persistence-release.md',
+  'persistence-format': '.agents/skills/dsh-doc-writing/templates/persistence-format.md',
+  'upgrade-guide': '.agents/skills/dsh-doc-writing/templates/upgrade-guide.md',
 }
 
 /**
@@ -54,21 +55,25 @@ const KIND_TEMPLATES: Readonly<Record<string, string>> = {
  * library; the check re-derives the entry shape so a stale entry fails loud.
  */
 const PACKAGE_LIBRARIES: Readonly<Record<string, string>> = {
+  'packages/util/file-drag': 'File naming and native transfer declarations without a plugin entry.',
   'packages/experimental/browser-use-runtime': 'Provider-owned browser resource management and MCP integration helpers; no plugin entry.',
   'packages/boot/app-boot': 'Boot library the app bins import; plain helper exports.',
   'packages/boot/cmdline': 'Command-line library the app bins import; plain module exports.',
+  'packages/util/official-bundles': 'Bundle-list data library the launcher and plugin manager import; plain constant exports.',
   'packages/client/store': 'Browser-side state primitives; plain function/type exports.',
-  'packages/client/ui-primitives': 'Browser-side UI component library; plain component exports.',
-  'packages/client/ui-slots': 'Browser-side slot-map declarations; plain type exports.',
   'packages/client/web': 'Browser application boot library; exports the app entry and static module table.',
   'packages/core/scope': 'Scoped-context primitives; exports functions and types without a plugin entry.',
+  'packages/core/session': 'Session types, type guards, validators, and pure log functions; dsh-session-store provides ctx.sessions.',
+  'packages/core/session-data': 'Session data interfaces, the array-backed implementation, and the abstract ctx.sessionData service; dsh-session-store and the provider plugins register everything.',
   'packages/experimental/webworker-packer': 'Build-time VFS image packer and command library.',
   'packages/experimental/webworker-runtime': 'Browser worker runtime library with explicit host entry points.',
-  'packages/hooks/hook-protocol': 'Shared wire-protocol library between the hook bridges.',
+  'packages/experimental/hook-protocol': 'Shared wire-protocol library between the hook bridges.',
+  'packages/experimental/liveshare-protocol': 'Shared wire frames and identity contract; plain module exports with no plugin entry.',
   'packages/identity/anonymous-user-id': 'Harness-home identity helper with no plugin registration.',
   'packages/sandbox/sandbox-windows-acl': 'Windows ACL sandbox library consumed by sandbox-local.',
   'packages/sdk/client': 'Client-process library; the spawned runtime owns plugin behavior.',
   'packages/sdk/protocol': 'Wire-protocol library with type declarations only.',
+  'packages/ssh/ssh-helper-runtime': 'Private executable entry consumed by the packaging pipeline; no Cordis plugin export.',
   'packages/session/session-format': 'Pure Session format planning, codec dispatch, and lossless JSON library.',
   'packages/session/session-format-catalog': 'Generated build-static Session format inventory with no plugin registration.',
   'packages/session/session-format-v0-to-v1': 'Pure released-v0 codec and adjacent migration library.',
@@ -76,28 +81,40 @@ const PACKAGE_LIBRARIES: Readonly<Record<string, string>> = {
   'packages/session/session-format-v3-to-v4': 'Released V3 codec reuse and adjacent migration library.',
   'packages/session/session-telemetry': 'Telemetry Service Definition and capture library; providers mount the backend.',
   'packages/session/session-title-llm': 'Shared LLM title-provider registration and request policy.',
-  'packages/subagent/subagent-in-process-driver': 'Shared one-shot child-agent driver used by provider plugins.',
+  'packages/shell/shell-local': 'Shared executor base and config fields. Only concrete shell providers register ctx.shell.',
   'packages/subprocess/win32-process': 'Low-level Win32 process and Job Object primitives.',
   'packages/test-support/session-snapshot': 'Test infrastructure; mounts nothing into a product composition.',
   'packages/test-support/agent-loop-testkit': 'Test helper library; mounts nothing into a product composition.',
+  'packages/test-support/tool-testkit': 'Tool fixture library; exports helpers without a plugin entry.',
   'packages/test-support/client-runtime': 'Browser-side test infrastructure.',
   'packages/test-support/llm-mock-server': 'Test server library; substitutes provider wire behavior.',
   'packages/test-support/loader-smoke': 'Test harness library; mounts nothing into a product composition.',
   'packages/test-support/remote-mock': 'Browser-side test infrastructure; mounts nothing into a product composition.',
+  'packages/typert/api-extractor': 'Build-time API-map evidence library; plain module exports without a plugin entry.',
   'packages/typert/generator': 'Build-time generator run outside any agent runtime.',
   'packages/typert/protocol': 'Compiler-independent protocol declarations.',
   'packages/util/atomic-write': 'Zero-dependency filesystem write utility.',
   'packages/util/brand': 'Stateless nominal-string and canonical-key constructors.',
   'packages/util/crypto': 'Zero-dependency identifier minting utility.',
+  'packages/util/error': 'Zero-dependency HarnessError base class.',
+  'packages/util/text-search': 'In-memory search filtering library.',
   'packages/util/deque': 'Zero-dependency circular deque utility.',
   'packages/util/chunked-list': 'Persistent collection operations and checkpoint validation without a plugin surface.',
   'packages/util/code-language': 'Zero-dependency file-extension to syntax-highlighting language table.',
+  'packages/util/text-detection': 'Text-or-binary decision and strict UTF-8 decoding over caller-supplied bytes; plain function exports.',
+  'packages/util/text-secrets': 'Credential scanner class over caller-supplied text; plain class export.',
+  'packages/fs/fs-patch': 'Pure patch parsing and hunk application without plugin registration or filesystem I/O.',
   'packages/util/home-paths': 'Zero-dependency harness-home path resolver.',
   'packages/util/launch-environment': 'Zero-dependency environment resolver.',
   'packages/util/lazy-require': 'Caller-relative CommonJS-compatible dependency loader.',
   'packages/util/native-command': 'Host-side subprocess runner utility.',
   'packages/util/output-retention': 'Zero-dependency retention utility.',
+  'packages/util/bwrap': 'Bubblewrap argument and diagnostic library consumed by sandbox-local.',
+  'packages/util/file-operations': 'Shared file-operation rules and FileSystem methods for providers; no plugin entry.',
   'packages/util/package-manifest': 'Shared package manifest declarations with type-only exports.',
+  'packages/util/plugin-detail': 'Plugin detail document library.',
+  'packages/util/plugin-market-index': 'Plugin market index validation library.',
+  'packages/util/ripgrep': 'Packaged executable resolution and caller-owned subprocess streaming without a plugin entry.',
   'packages/util/time': 'Zero-dependency time-zone canonicalization utility.',
   'packages/util/timeout': 'Zero-dependency timeout utility.',
   'packages/util/values': 'Stateless lossless-JSON and immutable-value helpers.',
@@ -296,15 +313,15 @@ describe('Session format release authority', () => {
   })
 })
 
-describe('dsh-doc skill consolidation', () => {
+describe('dsh-doc-writing skill consolidation', () => {
   it('carries no prototype-era language', () => {
     const files = [
-      '.agents/skills/dsh-doc/SKILL.md',
-      '.agents/skills/dsh-doc/references/metadata-links-i18n.md',
-      '.agents/skills/dsh-doc/references/structure-hierarchy.md',
-      '.agents/skills/dsh-doc/references/style.md',
-      '.agents/skills/dsh-doc/references/review.md',
-      '.agents/skills/dsh-doc/references/website-sync.md',
+      '.agents/skills/dsh-doc-writing/SKILL.md',
+      '.agents/skills/dsh-doc-writing/references/metadata-links-i18n.md',
+      '.agents/skills/dsh-doc-writing/references/structure-hierarchy.md',
+      '.agents/skills/dsh-doc-writing/references/style.md',
+      '.agents/skills/dsh-doc-writing/references/review.md',
+      '.agents/skills/dsh-doc-writing/references/website-sync.md',
     ]
     for (const file of files) {
       const source = readFileSync(resolve(root, file), 'utf8')
@@ -313,20 +330,20 @@ describe('dsh-doc skill consolidation', () => {
   })
 
   it('copies no stale website sidebar or section-owner values', () => {
-    const source = readFileSync(resolve(root, '.agents/skills/dsh-doc/references/website-sync.md'), 'utf8')
+    const source = readFileSync(resolve(root, '.agents/skills/dsh-doc-writing/references/website-sync.md'), 'utf8')
     expect(source).not.toContain('en-docs')
     expect(source).not.toContain('sectionOrder')
   })
 
   it('keeps the reference example linked from the skill', () => {
-    const skill = readFileSync(resolve(root, '.agents/skills/dsh-doc/SKILL.md'), 'utf8')
+    const skill = readFileSync(resolve(root, '.agents/skills/dsh-doc-writing/SKILL.md'), 'utf8')
     expect(skill).toContain('session-persistence-jsonl/README.md')
     expect(skill).toContain('session-persistence-jsonl/README.zh.md')
   })
 
   it('defines controlled English as a precision-preserving review discipline', () => {
-    const skill = readFileSync(resolve(root, '.agents/skills/dsh-doc/SKILL.md'), 'utf8')
-    const style = readFileSync(resolve(root, '.agents/skills/dsh-doc/references/style.md'), 'utf8')
+    const skill = readFileSync(resolve(root, '.agents/skills/dsh-doc-writing/SKILL.md'), 'utf8')
+    const style = readFileSync(resolve(root, '.agents/skills/dsh-doc-writing/references/style.md'), 'utf8')
     expect(skill).toContain('references/style.md#controlled-technical-english')
     expect(style).toContain('not certified ASD-STE100 compliance')
     expect(style).toContain('review prompts, not mechanical gates')
@@ -334,7 +351,7 @@ describe('dsh-doc skill consolidation', () => {
   })
 
   it('maps every kind label to exactly one skill template that exists', () => {
-    const templateFiles = globSync('.agents/skills/dsh-doc/templates/*.md', { cwd: root }).map(path => path.split(sep).join('/')).sort()
+    const templateFiles = globSync('.agents/skills/dsh-doc-writing/templates/*.md', { cwd: root }).map(path => path.split(sep).join('/')).sort()
     const registered = Object.values(KIND_TEMPLATES).sort()
     expect(templateFiles).toEqual(registered)
     for (const [kind, template] of Object.entries(KIND_TEMPLATES)) {

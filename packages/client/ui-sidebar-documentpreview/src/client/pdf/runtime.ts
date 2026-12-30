@@ -1,22 +1,32 @@
 /** One real module Worker and PDF.js loading task per mounted binary document. */
-import { getDocument, PDFWorker } from 'pdfjs-dist'
+import { getDocument, PDFWorker, type PDFDocumentProxy } from 'pdfjs-dist'
 import { createPdfBinaryDataFactory, workerSource } from './assets.ts'
-import type { PdfSession } from './document.ts'
 import { PdfWorkerFailure } from './errors.ts'
 
 const WORKER_READY = 'dsh-pdf-worker-ready'
+
+/** One in-flight PDF load and its complete cleanup operation. */
+export interface PdfSession {
+  readonly document: Promise<PDFDocumentProxy>
+  /**
+   * Destroy the document and release its Worker after the viewer detaches.
+   * Library teardown failures are logged after native resources are released.
+   * @returns cleanup completion without rejection.
+   */
+  dispose(): Promise<void>
+}
 
 /**
  * Open complete PDF bytes with an explicitly owned Worker. Startup failure
  * never falls back to main-thread PDF parsing. Disposal keeps the Worker alive
  * for PDF.js teardown, except after a fatal worker error, then terminates the
  * native Worker and revokes its source URL.
- * @param data - complete PDF bytes retained by the preview; the worker receives a copy.
+ * @param data - retained file snapshot. PDF.js takes ownership of the buffer read at startup.
  * @param signal - document/body lifetime.
  * @param reportFailure - reports a fatal Worker failure, including failures after document loading.
  * @returns the pending document and idempotent asynchronous cleanup.
  */
-export function openPdf(data: Uint8Array<ArrayBuffer>, signal: AbortSignal, reportFailure: (error: PdfWorkerFailure) => void): PdfSession {
+export function openPdf(data: Blob, signal: AbortSignal, reportFailure: (error: PdfWorkerFailure) => void): PdfSession {
   const lifetime = new AbortController()
   const stopped = AbortSignal.any([signal, lifetime.signal])
   const failed = Promise.withResolvers<never>()
@@ -68,7 +78,6 @@ export function openPdf(data: Uint8Array<ArrayBuffer>, signal: AbortSignal, repo
   const initialize = async () => {
     stopped.throwIfAborted()
     const BinaryDataFactory = createPdfBinaryDataFactory()
-    const bytes = data.slice()
     url = URL.createObjectURL(new Blob([
       workerSource,
       `\nself.postMessage({type:${JSON.stringify(WORKER_READY)}});\n`,
@@ -85,12 +94,13 @@ export function openPdf(data: Uint8Array<ArrayBuffer>, signal: AbortSignal, repo
     worker.addEventListener('message', ready)
     const port = worker
     removeReady = () => { port.removeEventListener('message', ready) }
-    await Promise.race([started.promise, failed.promise])
+    const inputsReady = Promise.all([data.arrayBuffer(), started.promise])
+    const [buffer] = await Promise.race([inputsReady, failed.promise])
     removeReady()
     stopped.throwIfAborted()
     bridge = PDFWorker.create({ port })
     const options = {
-      data: bytes,
+      data: new Uint8Array(buffer),
       worker: bridge,
       BinaryDataFactory,
       cMapPacked: true,

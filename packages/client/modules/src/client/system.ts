@@ -4,29 +4,16 @@
  * documented on the public interfaces in `./manifest.ts`; this file owns the
  * state tables and the load/materialize machinery.
  */
-import { stripClientSuffix } from './manifest.ts'
+import { CLIENT_CHUNK_FILE } from '../chunks.ts'
+import { NO_ISOLATION, stripClientSuffix } from './manifest.ts'
 import { ClientEntries } from './entries.ts'
-import { removeOwnedStyles } from './entry-lifecycle.ts'
+import { PackageRealms } from './isolated-realms.ts'
+import { MainScriptRealm } from './main-realm.ts'
+import { notifySubscribers } from './notify.ts'
 import type {
-  BootManifest, BootModuleRow, ClientBundleRegistration, ClientBundleRequire, ClientModuleLoader, ClientModuleRecord,
-  ClientModuleSystemOptions,
+  BootManifest, BootModuleRow, ClientAsyncRequireOptions, ClientBundleRegistration, ClientBundleRequire, ClientModuleLoader,
+  ClientModuleRecord, ClientModuleSystemOptions,
 } from './manifest.ts'
-
-/** Default bundle-load hook: same-origin external classic script. */
-const defaultLoadBundle = (url: string): Promise<void> => new Promise((resolve, reject) => {
-  const el = document.createElement('script')
-  el.async = true
-  el.src = url
-  el.addEventListener('load', () => {
-    el.remove()
-    resolve()
-  }, { once: true })
-  el.addEventListener('error', () => {
-    el.remove()
-    reject(new Error(`client-modules: bundle script ${url} failed to load`))
-  }, { once: true })
-  document.head.append(el)
-})
 
 /** Replace the rev query while preserving absolute, protocol-relative, or path-relative form. */
 function atRevision(url: string, rev: string): string {
@@ -36,11 +23,68 @@ function atRevision(url: string, rev: string): string {
   return url.replace(/([?&]rev=)[^&#]*/, `$1${encodeURIComponent(rev)}`)
 }
 
-const CLIENT_CHUNK = /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/
-
 /** The message of a thrown value: an Error's message, anything else stringified. */
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Leads this module's messages; a failure quoted inside another message drops it. */
+const MESSAGE_PREFIX = 'client-modules: '
+
+/**
+ * One failed transport attempt as it reads inside the import failure.
+ * @param url - the bundle URL the attempt requested.
+ * @param error - what the transport rejected with.
+ * @returns the rejection's message, led by the URL unless the message already names it.
+ */
+function describeAttempt(url: string, error: unknown): string {
+  const message = describeError(error)
+  const reason = message.startsWith(MESSAGE_PREFIX) ? message.slice(MESSAGE_PREFIX.length) : message
+  return reason.includes(url) ? reason : `${url}: ${reason}`
+}
+
+/**
+ * Join the failed attempts of one import in the order they first occurred.
+ * @param failures - one description per attempt.
+ * @returns the descriptions separated by `; `, a repeated one written once with its count.
+ */
+function describeAttempts(failures: readonly string[]): string {
+  const counts = new Map<string, number>()
+  for (const failure of failures) counts.set(failure, (counts.get(failure) ?? 0) + 1)
+  return [...counts].map(([failure, count]) => count === 1 ? failure : `${failure} (${count} attempts)`).join('; ')
+}
+
+/** File name of a package-local chunk specifier (`./client.<name>.js`), or undefined for any other specifier. */
+function chunkFileOf(specifier: string): string | undefined {
+  const fileName = specifier.slice(2)
+  return specifier.startsWith('./') && CLIENT_CHUNK_FILE.test(fileName) ? fileName : undefined
+}
+
+/**
+ * Chunk file names of a `deps` list.
+ * @param specifiers - `./client.<name>.js` specifiers.
+ * @param subject - Registration or request named in the error.
+ * @returns The file names, in list order.
+ * @throws {Error} when an entry names no package-local chunk.
+ */
+function chunkFilesOf(specifiers: readonly string[], subject: string): string[] {
+  return specifiers.map((specifier) => {
+    const fileName = chunkFileOf(specifier)
+    if (fileName === undefined) throw new Error(`client-modules: invalid chunk dependency ${JSON.stringify(specifier)} of ${subject}`)
+    return fileName
+  })
+}
+
+/**
+ * Wait for every started task to end, then reject with the first failure in list order. A failure therefore never
+ * leaves a sibling task running past the caller's wait.
+ * @param tasks - Started tasks.
+ * @throws The reason of the first task in the list that rejected.
+ */
+async function settleAll(tasks: readonly Promise<void>[]): Promise<void> {
+  for (const result of await Promise.allSettled(tasks)) {
+    if (result.status === 'rejected') throw result.reason
+  }
 }
 
 /** Internal module-table key for one package-local chunk. */
@@ -63,21 +107,12 @@ function chunkUrl(row: BootModuleRow, fileName: string, rev: string): string {
   return `${url.slice(0, resourceStart)}/${row.id}/${fileName}?${url.slice(revisionStart + 1)}`
 }
 
-/**
- * Claim and inventory the <style> tags a factory injected during
- * materialization: preset-emitted tags arrive pre-tagged with data-plugin;
- * any untagged tag is claimed for the materializing plugin (HMR bookkeeping).
- */
-const claimStyles = (id: string): string[] => {
-  if (typeof document === 'undefined') return []
-  for (const el of document.querySelectorAll('style:not([data-plugin])')) {
-    el.setAttribute('data-plugin', id)
-  }
-  const owned: string[] = []
-  for (const el of document.querySelectorAll(`style[data-plugin=${JSON.stringify(id)}]`)) {
-    owned.push(el.getAttribute('data-plugin-css') ?? id)
-  }
-  return owned
+/** One registered function with the registration, isolation, and revision of its owning package. */
+interface RegisteredFactory {
+  manifest: ClientBundleRegistration
+  factory: ClientBundleRegistration['factory']
+  isolation: BootModuleRow['isolation']
+  rev: string | undefined
 }
 
 /**
@@ -92,11 +127,21 @@ export class ClientModuleSystem implements ClientModuleLoader {
   manifest: BootManifest
   readonly entries: ClientEntries
   readonly loadCache = new Map<string, ClientModuleRecord>()
-
-  private readonly seed: Map<string, unknown>
-  private readonly factories = new Map<string, { factory: ClientBundleRegistration['factory']; rev: string | undefined }>()
+  readonly mainRealm: MainScriptRealm
+  private readonly packageRealms: PackageRealms
+  readonly installRealmRegistry: PackageRealms['installRealmRegistry']
+  /** Previous records of packages under replacement, by package id, until their old runtime is released. */
+  private readonly replaced = new Map<string, ClientModuleRecord[]>()
+  private readonly moduleListeners = new Set<() => void>()
+  private readonly factories = new Map<string, RegisteredFactory>()
+  /**
+   * Functions of the `provides` field of entry registrations, by provided module id. Each `manifest` names the
+   * providing package, so a provided module materializes with that package's `require` and as its record.
+   */
+  private readonly provided = new Map<string, RegisteredFactory>()
   private readonly bootstrapIds = new Set<string>()
-  /** In-flight script transport per URL; every row in one batch shares it. */
+  private readonly staticIds = new Set<string>()
+  /** In-flight script transport per URL. */
   private readonly pendingArrival = new Map<string, Promise<void>>()
   /** Owner generation captured by in-flight chunk requests and advanced on invalidation. */
   private readonly generations = new Map<string, number>()
@@ -105,7 +150,7 @@ export class ClientModuleSystem implements ClientModuleLoader {
   /** Materialization re-entrancy guard: factory-form CJS cannot deliver partial exports, so a cycle is fatal. */
   private readonly materializing = new Set<string>()
   private readonly graphRows = new Map<string, BootModuleRow>()
-  private readonly loadBundle: (url: string) => Promise<void>
+  readonly resolveAsset: (reference: string) => string
   /** Last import or prefetch failure per graph row, cleared by a later success or invalidation. */
   private readonly importErrors = new Map<string, Error>()
   /** Batch URLs whose transport or execution already failed; rows still missing from them go straight to their one-resource URL. */
@@ -115,20 +160,25 @@ export class ClientModuleSystem implements ClientModuleLoader {
 
   /**
    * Build the module system over the parsed boot rows.
-   * @param options - Parsed graph, platform seed, bootstrap module, registration facade, and transport.
+   * @param options - Parsed graph, delivered manifests, bootstrap module, registration facade, and transport.
    */
   constructor(options: ClientModuleSystemOptions) {
     this.manifest = options.manifest
+    this.mainRealm = new MainScriptRealm(options.loadBundle)
+    this.packageRealms = new PackageRealms(this.mainRealm, { __ModuleLoader__: options.registrationTarget })
+    this.installRealmRegistry = this.packageRealms.installRealmRegistry
     this.entries = new ClientEntries(this, {
       update: (manifest, managed) => { this.updateManifest(manifest, managed) },
       invalidateForReplacement: (id, rev) => {
         if (this.bootstrapIds.has(id)) throw new Error(`client-modules: replacing bootstrap module ${id} requires a page reload`)
-        this.invalidate(id, rev)
+        this.drop(id, rev, true)
+      },
+      releaseReplaced: (id) => {
+        if (this.replaced.delete(this.resolveModuleId(id))) this.publishModules()
       },
       prune: (roots) => { this.prune(roots) },
     })
-    this.seed = new Map(Object.entries(options.staticModules))
-    this.loadBundle = options.loadBundle ?? defaultLoadBundle
+    this.resolveAsset = options.resolveAsset ?? (reference => reference)
 
     for (const row of options.manifest.modules) {
       this.graphRows.set(row.id, row)
@@ -138,8 +188,9 @@ export class ClientModuleSystem implements ClientModuleLoader {
     this.bootstrapIds.add(bootstrapId)
     this.loadCache.set(bootstrapId, {
       id: bootstrapId,
+      ownerId: bootstrapId,
+      isolation: NO_ISOLATION,
       exports: options.bootstrapModule.exports,
-      styles: [],
       edges: new Set(),
     })
 
@@ -152,31 +203,117 @@ export class ClientModuleSystem implements ClientModuleLoader {
     // must register live rather than append behind the drain.
     target.mode = 'live'
     target.load = (registration) => { this.register(registration) }
+    for (const registration of options.staticModules) {
+      this.staticIds.add(registration.id)
+      if (registration.id === bootstrapId && registration.chunk === undefined) continue
+      target.load(registration)
+    }
     for (const registration of pending) target.load(registration)
   }
 
-  /** Register one bundle factory, rejecting a script that executes twice without invalidation. */
+  subscribeModules(listener: () => void): () => void {
+    this.moduleListeners.add(listener)
+    return () => { this.moduleListeners.delete(listener) }
+  }
+
+  * activeRecords(): Iterable<ClientModuleRecord> {
+    for (const records of this.replaced.values()) yield * records
+    yield * this.loadCache.values()
+  }
+
+  private publishModules(): void {
+    notifySubscribers(this.moduleListeners, 'modules')
+  }
+
+  /** Close the script environments and wait for any script already in flight. */
+  async dispose(): Promise<void> {
+    const [main, packages] = await Promise.allSettled([
+      this.mainRealm.dispose(), this.packageRealms.dispose(), ...this.pendingArrival.values(),
+    ])
+    for (const result of [main, packages]) if (result.status === 'rejected') throw result.reason
+  }
+
+  /**
+   * Module-table id of a specifier. A specifier that is registered or provided keeps its exact text; otherwise
+   * `<package>/client` names the entry of `<package>`. A provided id names one module and has no `/client` form.
+   */
+  private resolveModuleId(specifier: string): string {
+    if (this.staticIds.has(specifier) || this.factories.has(specifier) || this.loadCache.has(specifier)
+      || this.provided.has(specifier)) return specifier
+    const stripped = stripClientSuffix(specifier)
+    if (this.provided.has(stripped)) return specifier
+    return stripped
+  }
+
+  /**
+   * Register one bundle factory and the module ids its registration provides, rejecting a script that executes
+   * twice without invalidation. A rejected registration registers nothing.
+   */
   private register(registration: ClientBundleRegistration): void {
-    const ownerId = stripClientSuffix(registration.id)
-    if (registration.chunk !== undefined && !CLIENT_CHUNK.test(registration.chunk)) {
+    const ownerId = registration.id
+    if (registration.chunk !== undefined && !CLIENT_CHUNK_FILE.test(registration.chunk)) {
       throw new Error(`client-modules: invalid package-local chunk ${JSON.stringify(registration.chunk)}`)
     }
     const id = registration.chunk === undefined ? ownerId : chunkId(ownerId, registration.chunk)
-    if (this.bootstrapIds.has(id) || this.factories.has(id)) {
+    // A malformed dependency list fails the registering script instead of a later arrival.
+    chunkFilesOf(registration.deps ?? [], `"${id}"`)
+    const provider = this.provided.get(id)?.manifest.id
+    if (provider !== undefined) throw new Error(`client-modules: cannot register "${id}": "${provider}" already provides that id`)
+    if (this.loadCache.has(id) || this.factories.has(id)) {
       const registrationName = registration.chunk === undefined ? registration.id : id
       throw new Error(`client-modules: duplicate factory registration for "${registrationName}" (bundle executed twice without invalidate?)`)
     }
-    this.factories.set(id, {
+    if (registration.provides !== undefined) this.assertMayProvide(registration, Object.keys(registration.provides))
+    const row = this.graphRows.get(ownerId)
+    if (row !== undefined) this.packageRealms.registered(ownerId)
+    const registered: RegisteredFactory = {
+      manifest: registration,
       factory: registration.factory,
-      rev: this.reloadTargets.get(ownerId)?.rev ?? this.graphRows.get(ownerId)?.rev,
-    })
+      isolation: this.staticIds.has(ownerId) || this.bootstrapIds.has(ownerId) ? NO_ISOLATION
+        : this.factories.get(ownerId)?.isolation ?? row?.isolation ?? NO_ISOLATION,
+      rev: this.reloadTargets.get(ownerId)?.rev ?? row?.rev,
+    }
+    this.factories.set(id, registered)
+    if (registration.provides !== undefined) {
+      for (const [provided, factory] of Object.entries(registration.provides)) {
+        this.provided.set(provided, { ...registered, manifest: { id: ownerId, factory }, factory })
+      }
+    }
   }
 
-  /** Run one bundle transport per URL; every row waiting on the same URL shares the in-flight request. */
-  private loadShared(url: string): Promise<void> {
+  /**
+   * Check the `provides` field of one registration. Providing is a restricted mechanism of the module system: a
+   * consumer requires a provided id synchronously and names no supplier, so only a package of the stage-one
+   * (`immediately`) tier, whose script runs before any other bundle is imported, may provide.
+   * @param registration - Registration that carries the field.
+   * @param ids - Provided module ids.
+   * @throws {Error} when the registration is a chunk, its package is not an `immediately` row of the current boot
+   * graph, or an id already names a module, a boot graph row, or an id that another package provides.
+   */
+  private assertMayProvide(registration: ClientBundleRegistration, ids: readonly string[]): void {
+    const ownerId = registration.id
+    if (registration.chunk !== undefined || this.manifest.plugins.find(row => row.id === ownerId)?.immediately !== true) {
+      const subject = registration.chunk === undefined ? `"${ownerId}"` : `chunk ${registration.chunk} of "${ownerId}"`
+      throw new Error(
+        `client-modules: ${subject} cannot provide module ids: only the entry registration of a package whose boot graph row is immediately may`,
+      )
+    }
+    for (const id of ids) {
+      const provider = this.provided.get(id)?.manifest.id
+      if (provider !== undefined) {
+        throw new Error(`client-modules: "${ownerId}" cannot provide "${id}": "${provider}" already provides it`)
+      }
+      if (this.loadCache.has(id) || this.factories.has(id) || this.graphRows.has(id)) {
+        throw new Error(`client-modules: "${ownerId}" cannot provide "${id}": that id already names a registered module or a boot graph row`)
+      }
+    }
+  }
+
+  /** Run one shared script transport per URL. */
+  private loadShared(url: string, row: BootModuleRow): Promise<void> {
     let transport = this.pendingArrival.get(url)
     if (transport === undefined) {
-      transport = this.loadBundle(url)
+      transport = this.packageRealms.execute(row, url)
         .then(() => { this.executedBundleUrls.add(url) })
         .finally(() => { this.pendingArrival.delete(url) })
       this.pendingArrival.set(url, transport)
@@ -184,33 +321,51 @@ export class ClientModuleSystem implements ClientModuleLoader {
     return transport
   }
 
+  /** Dependencies and transport retries can outlast the graph row that requested them. */
+  private arrivalRow(id: string): BootModuleRow {
+    const row = this.graphRows.get(id)
+    if (!row) throw new Error(`client-modules: package "${id}" was removed before its script could load`)
+    return row
+  }
+
   /**
-   * Load one graph row so its factory is registered (idempotent per in-flight
-   * arrival). A batch script is one classic script that registers every
-   * package in sequence, and {@link register} rejects a second registration,
-   * so the two failure kinds differ: a transport failure (`error` event, nothing
-   * executed) is retried once on the same URL; a script that loaded without
-   * registering this row (a parse error registered nothing, or a runtime throw
-   * stopped it after registering others) is never re-executed, because a replay
-   * would stop again at the first duplicate registration; that holds even when
-   * the row that first imports from the batch is one it did register, because
-   * every executed batch URL is remembered. Either way the row then falls back
-   * to its own one-resource URL, which the Host serves for every package, so one
-   * failed batch costs at most three requests per missing row and never fails
-   * the rows that were registered.
+   * Register one graph row's entry and every package-local chunk its
+   * registration requires. A batch script can register the entry without this
+   * row's own download, so the chunk step runs for an entry that was already
+   * registered as well. An owner invalidation while the chunks download drops
+   * the entry and the chunks registered so far, so the arrival restarts from
+   * the entry under the new revision.
    */
   private async arrive(row: BootModuleRow): Promise<void> {
+    await this.arriveScript(row)
+    const deps = this.factories.get(row.id)?.manifest.deps
+    if (deps === undefined) return
+    const generation = this.generations.get(row.id) ?? 0
+    await this.arriveChunks(row.id, chunkFilesOf(deps, `"${row.id}"`), generation)
+    if ((this.generations.get(row.id) ?? 0) !== generation) await this.arrive(this.arrivalRow(row.id))
+  }
+
+  /**
+   * Retry transport errors once. Never rerun an executed batch, even when it registered only some
+   * factories, because duplicate registration throws. Fetch missing rows individually and reuse
+   * successful registrations.
+   */
+  private async arriveScript(row: BootModuleRow): Promise<void> {
     const { id } = row
+    if (row.isolation.script && this.staticIds.has(id)) {
+      throw new Error(`client-modules: "${id}" is loaded by the page shell and cannot isolate its scripts`)
+    }
     if (this.loadCache.has(id) || this.factories.has(id)) return
     const reload = this.reloadTargets.get(id)
     const preferred = reload?.url ?? row.initialUrl
     const fallback = reload === undefined && row.url !== preferred ? row.url : undefined
     const failures: string[] = []
     const attempt = async (url: string): Promise<'registered' | 'transport-failed' | 'not-registered'> => {
+      this.arrivalRow(id)
       try {
-        await this.loadShared(url)
+        await this.loadShared(url, row)
       } catch (error) {
-        failures.push(`${url}: ${describeError(error)}`)
+        failures.push(describeAttempt(url, error))
         return 'transport-failed'
       }
       if (this.factories.has(id)) return 'registered'
@@ -236,7 +391,7 @@ export class ClientModuleSystem implements ClientModuleLoader {
     }
     if (outcome !== 'registered' && fallback !== undefined) outcome = await attempt(fallback)
     if (outcome !== 'registered') {
-      throw new Error(`client-modules: could not load "${id}": ${failures.join('; ')}`)
+      throw new Error(`client-modules: could not load "${id}": ${describeAttempts(failures)}`)
     }
     if (reload !== undefined && this.reloadTargets.get(id) === reload) {
       this.reloadTargets.delete(id)
@@ -260,8 +415,8 @@ export class ClientModuleSystem implements ClientModuleLoader {
     visited.add(row.id)
     const next = [...open, row.id]
     for (const request of row.external) {
-      const id = stripClientSuffix(request)
-      if (this.seed.has(request) || this.loadCache.has(id)) continue
+      const id = this.resolveModuleId(request)
+      if (this.loadCache.has(id) || this.factories.has(id) && !this.graphRows.has(id)) continue
       const dependency = this.graphRows.get(id)
       if (dependency !== undefined) await this.arriveDependency(row.id, dependency, next, visited)
     }
@@ -269,7 +424,7 @@ export class ClientModuleSystem implements ClientModuleLoader {
       const dependency = this.graphRows.get(packageName)
       if (dependency !== undefined) await this.arriveDependency(row.id, dependency, [], visited)
     }
-    await this.arrive(row)
+    await this.arrive(this.arrivalRow(row.id))
   }
 
   /** Arrive one dependency, naming the consumer it failed for so a cascade reads as a chain, not as 44 unrelated failures. */
@@ -289,97 +444,191 @@ export class ClientModuleSystem implements ClientModuleLoader {
     }
   }
 
-  /** Materialize a registered factory (synchronous; memoized in loadCache). */
-  private materialize(id: string, ownerId = id): ClientModuleRecord {
+  /** Materialize a registered factory or a provided module (synchronous; memoized in loadCache). */
+  private materialize(id: string): ClientModuleRecord {
     const existing = this.loadCache.get(id)
     if (existing !== undefined) return existing
-    const registered = this.factories.get(id)
-    /* v8 ignore next -- callers check the factory branch before dispatching here. */
+    const registered = this.factories.get(id) ?? this.provided.get(id)
+    /* v8 ignore next -- callers check the factory and provided branches before dispatching here. */
     if (registered === undefined) throw new Error(`client-modules: no registered factory for "${id}"`)
     if (this.materializing.has(id)) {
       throw new Error(`client-modules: require cycle through "${id}" (factory-form CJS cannot deliver partial exports)`)
     }
     this.materializing.add(id)
+    let record: ClientModuleRecord
     try {
       const edges = new Set<string>()
-      const exports = registered.factory(this.makeRequire(ownerId, edges))
-      const record: ClientModuleRecord = { id, exports, styles: claimStyles(ownerId), edges }
+      const exports = registered.factory(this.makeRequire(registered.manifest.id, edges, () => {
+        if (this.loadCache.get(id)?.edges === edges) this.publishModules()
+      }))
+      record = { id, ownerId: registered.manifest.id, isolation: registered.isolation, exports, edges,
+        ...(registered.manifest.meta === undefined ? {} : { meta: registered.manifest.meta }) }
       this.loadCache.set(id, record)
-      return record
-    } catch (error) {
-      removeOwnedStyles(ownerId)
-      throw error
     } finally {
       this.materializing.delete(id)
     }
+    this.publishModules()
+    return record
   }
 
-  /** Build the synchronous module-table require and its asynchronous chunk operation. */
-  private makeRequire(ownerId: string, edges: Set<string>): ClientBundleRequire {
-    const require = (spec: string): unknown => {
-      edges.add(spec)
-      if (this.seed.has(spec)) return this.seed.get(spec)
-      const id = stripClientSuffix(spec)
+  /**
+   * Build the synchronous module-table require, its asynchronous chunk operation, and its asset resolver. A
+   * synchronous `./client.<name>.js` request resolves only a chunk of the same package that is already registered.
+   */
+  private makeRequire(
+    ownerId: string,
+    edges: Set<string>,
+    onEdgesChanged: () => void,
+  ): ClientBundleRequire {
+    const resolve = (spec: string): unknown => {
+      if (spec.startsWith('./')) return this.requireChunk(ownerId, spec)
+      const id = this.resolveModuleId(spec)
       const record = this.loadCache.get(id)
       if (record !== undefined) return record.exports
-      if (this.factories.has(id)) return this.materialize(id).exports
+      if (this.factories.has(id) || this.provided.has(id)) return this.materialize(id).exports
       throw new Error(
-        `client-modules: require("${spec}") missed the module table — not a platform seed word, not a materialized module, `
+        `client-modules: require("${spec}") missed the module table — not a materialized module, `
         + 'and no registered package factory (a build-time externals drift, or a dynamic dependency that did not arrive)',
       )
     }
-    require.async = async (spec: string): Promise<unknown> => {
+    const recordEdge = (spec: string): void => {
+      if (edges.has(spec)) return
       edges.add(spec)
-      if (!spec.startsWith('./')) return await this.import(spec)
-      const fileName = spec.slice(2)
-      if (!CLIENT_CHUNK.test(fileName)) {
+      // A relative chunk request stays inside its package; the chunk's own record is published when it materializes.
+      if (!spec.startsWith('./')) onEdgesChanged()
+    }
+    const require = (spec: string): unknown => {
+      const exports = resolve(spec)
+      recordEdge(spec)
+      return exports
+    }
+    require.asset = (reference: string): string => this.resolveAsset(reference)
+    require.async = async (spec: string, options?: ClientAsyncRequireOptions): Promise<unknown> => {
+      if (!spec.startsWith('./')) {
+        const exports = await this.import(spec)
+        recordEdge(spec)
+        return exports
+      }
+      const fileName = chunkFileOf(spec)
+      if (fileName === undefined) {
         throw new Error(`client-modules: invalid relative chunk request ${JSON.stringify(spec)}`)
       }
-      return await this.importChunk(ownerId, fileName)
+      const preload = chunkFilesOf(options?.deps ?? [], `require.async(${JSON.stringify(spec)})`)
+      const exports = await this.importChunk(ownerId, fileName, preload)
+      recordEdge(spec)
+      return exports
     }
     return require
   }
 
-  /** Load, register, and materialize one package-local dynamic chunk. */
-  private async importChunk(ownerId: string, fileName: string): Promise<unknown> {
+  /**
+   * Load, register, and materialize one package-local dynamic chunk. The prefetch hint downloads in parallel with the
+   * requested chunk, and the request waits for those downloads to end; the requested chunk's registration `deps`
+   * decide what the chunk needs, and their arrival reports a failure with its dependency chain, so a failed hinted
+   * download that no registration requires does not fail the request.
+   */
+  private async importChunk(ownerId: string, fileName: string, preload: readonly string[]): Promise<unknown> {
     const id = chunkId(ownerId, fileName)
     const existing = this.loadCache.get(id)
     if (existing !== undefined) return existing.exports
+    const generation = this.generations.get(ownerId) ?? 0
+    const arrival = this.arriveChunk(ownerId, fileName, generation, new Set())
+    // Each hint arrives with its own visited set, so the requested chunk's arrival still waits for every chunk its
+    // registrations require and reports their failures; the hinted arrival only shares the downloads and discards a
+    // factory registered after an owner invalidation, and its own failure is ignored.
+    const hints = preload.map(hinted => this.arriveChunk(ownerId, hinted, generation, new Set()).catch(() => undefined))
+    try {
+      await arrival
+    } finally {
+      // The request ends, or retries, only after every arrival it started has ended, so a hinted arrival of a dropped
+      // generation cannot discard the chunks that the retry registers.
+      await Promise.all(hints)
+    }
+    // An owner invalidation during arrival dropped every chunk registered so far.
+    if ((this.generations.get(ownerId) ?? 0) !== generation) return await this.importChunk(ownerId, fileName, preload)
+    return this.materialize(id).exports
+  }
+
+  /**
+   * Register one package-local chunk, downloading it unless a script already registered it, then the chunks its
+   * registration requires. A script requested before an owner invalidation can register a factory of the dropped
+   * generation; that factory is discarded, and the caller restarts the arrival under the new generation.
+   * @throws {Error} naming the dependency chain when a required chunk fails to arrive, once every dependency arrival
+   * it started has ended.
+   */
+  private async arriveChunk(ownerId: string, fileName: string, generation: number, visited: Set<string>): Promise<void> {
+    if (visited.has(fileName)) return
+    visited.add(fileName)
+    const id = chunkId(ownerId, fileName)
+    if (this.loadCache.has(id)) return
     if (!this.factories.has(id)) {
-      const generation = this.generations.get(ownerId) ?? 0
       const row = this.graphRows.get(ownerId)
       if (row === undefined) throw new Error(`client-modules: chunk owner "${ownerId}" is not a boot graph entry`)
       /* v8 ignore next -- the final fallback needs an impossible graph-owned factory with no recorded revision. */
       const revision = this.factories.get(ownerId)?.rev ?? this.reloadTargets.get(ownerId)?.rev ?? row.rev
       const url = chunkUrl(row, fileName, revision)
-      let transport = this.pendingArrival.get(url)
-      if (transport === undefined) {
-        transport = this.loadBundle(url).finally(() => { this.pendingArrival.delete(url) })
-        this.pendingArrival.set(url, transport)
-      }
-      await transport
+      await this.loadShared(url, row)
       if ((this.generations.get(ownerId) ?? 0) !== generation) {
         this.factories.delete(id)
-        this.loadCache.delete(id)
-        return await this.importChunk(ownerId, fileName)
+        if (this.loadCache.delete(id)) this.publishModules()
+        return
       }
       if (!this.factories.has(id)) {
         throw new Error(`client-modules: bundle ${url} loaded without registering "${id}" via __ModuleLoader__.load`)
       }
     }
-    return this.materialize(id, ownerId).exports
+    const deps = chunkFilesOf(this.factories.get(id)?.manifest.deps ?? [], `"${id}"`)
+    await settleAll(deps.map(async (dependency) => {
+      try {
+        await this.arriveChunk(ownerId, dependency, generation, visited)
+      } catch (error) {
+        throw new Error(
+          `client-modules: "${id}" not loaded because dependency "${chunkId(ownerId, dependency)}" failed: ${describeError(error)}`,
+          { cause: error },
+        )
+      }
+    }))
+  }
+
+  /**
+   * Register package-local chunks and, transitively, every chunk their registrations require, in parallel, and fail
+   * only after all of them have ended. One call requests each chunk at most once, so a shared or cyclic dependency
+   * does not repeat or stall it.
+   * @param ownerId - Package that owns the chunks.
+   * @param fileNames - Chunk file names.
+   * @param generation - Owner generation the arrival belongs to.
+   */
+  private async arriveChunks(ownerId: string, fileNames: readonly string[], generation: number): Promise<void> {
+    const visited = new Set<string>()
+    await settleAll(fileNames.map(fileName => this.arriveChunk(ownerId, fileName, generation, visited)))
+  }
+
+  /**
+   * Resolve a synchronous package-local chunk request from the registered chunks.
+   * @param ownerId - Package whose factory requests the chunk.
+   * @param spec - `./client.<name>.js` specifier.
+   * @returns The chunk's exports, materializing it on first request.
+   * @throws {Error} when the specifier names no chunk, or no script has registered the chunk yet.
+   */
+  private requireChunk(ownerId: string, spec: string): unknown {
+    const fileName = chunkFileOf(spec)
+    if (fileName === undefined) throw new Error(`client-modules: invalid relative chunk request ${JSON.stringify(spec)}`)
+    const id = chunkId(ownerId, fileName)
+    const record = this.loadCache.get(id)
+    if (record !== undefined) return record.exports
+    if (this.factories.has(id)) return this.materialize(id).exports
+    throw new Error(`client-modules: "${ownerId}" required chunk ${fileName} before it was registered`)
   }
 
   async import(specifier: string): Promise<unknown> {
-    if (this.seed.has(specifier)) return this.seed.get(specifier)
-    const id = stripClientSuffix(specifier)
+    const id = this.resolveModuleId(specifier)
     const existing = this.loadCache.get(id)
     if (existing !== undefined) return existing.exports
     const row = this.graphRows.get(id)
     if (row === undefined) {
-      if (this.factories.has(id)) return this.materialize(id).exports
+      if (this.factories.has(id) || this.provided.has(id)) return this.materialize(id).exports
       throw new Error(
-        `client-modules: cannot resolve "${specifier}" — not a seed word, not a materialized module, `
+        `client-modules: cannot resolve "${specifier}" — not a materialized module, `
         + 'and not a row in the boot graph (the runtime mirror of the bundle purity gate)',
       )
     }
@@ -390,9 +639,10 @@ export class ClientModuleSystem implements ClientModuleLoader {
   }
 
   async prefetch(id: string): Promise<void> {
-    const normalized = stripClientSuffix(id)
+    const normalized = this.resolveModuleId(id)
     if (this.loadCache.has(normalized)) return
     const row = this.graphRows.get(normalized)
+    if (row === undefined && this.factories.has(normalized)) return
     if (row === undefined) throw new Error(`client-modules: prefetch("${id}") — not a graph entry`)
     await this.recordingImportError(normalized, () => this.arriveGraphRow(row))
   }
@@ -413,7 +663,7 @@ export class ClientModuleSystem implements ClientModuleLoader {
       this.importErrors.delete(id)
       return result
     } catch (error) {
-      this.importErrors.set(id, error instanceof Error ? error : new Error(describeError(error)))
+      if (this.graphRows.has(id)) this.importErrors.set(id, error instanceof Error ? error : new Error(describeError(error)))
       throw error
     }
   }
@@ -431,7 +681,6 @@ export class ClientModuleSystem implements ClientModuleLoader {
       const cachedRevision = this.factories.get(row.id)?.rev ?? this.reloadTargets.get(row.id)?.rev
       if (!owned.has(row.id) && cachedRevision !== undefined && cachedRevision !== row.rev) {
         this.invalidate(row.id, row.rev)
-        removeOwnedStyles(row.id)
       }
     }
     this.manifest = manifest
@@ -441,27 +690,42 @@ export class ClientModuleSystem implements ClientModuleLoader {
   private prune(roots: Iterable<string>): void {
     const retained = new Set<string>(this.bootstrapIds)
     const visit = (specifier: string): void => {
-      const id = stripClientSuffix(specifier)
+      const id = this.resolveModuleId(specifier)
       if (retained.has(id)) return
       retained.add(id)
+      // A requested provided module keeps the package that provides it.
+      const provider = this.provided.get(id)?.manifest.id
+      if (provider !== undefined) visit(provider)
       const row = this.graphRows.get(id)
-      for (const request of [...row?.external ?? [], ...row?.inject ?? [], ...this.loadCache.get(id)?.edges ?? []]) {
+      // A replaced runtime that is still mounted keeps the modules its previous records requested.
+      const observed = [this.loadCache.get(id), ...this.replaced.get(id) ?? []].flatMap(record => [...record?.edges ?? []])
+      for (const request of [...row?.external ?? [], ...row?.inject ?? [], ...observed]) {
         visit(request)
       }
     }
+    for (const id of this.staticIds) visit(id)
     for (const row of this.manifest.modules) visit(row.id)
     for (const id of roots) visit(id)
     for (const id of this.graphRows.keys()) {
       if (retained.has(id)) continue
       this.graphRows.delete(id)
+      this.packageRealms.evict(id)
       this.invalidate(id)
-      removeOwnedStyles(id)
     }
   }
 
   invalidate(id: string, rev?: string): void {
-    const normalized = stripClientSuffix(id)
-    if (this.bootstrapIds.has(normalized)) return
+    this.drop(id, rev, false)
+  }
+
+  /**
+   * Reset one package's code. With `retain`, its materialized records stay in {@link activeRecords}
+   * until `releaseReplaced`, because the runtime created from them is still running.
+   */
+  private drop(id: string, rev: string | undefined, retain: boolean): void {
+    const normalized = this.resolveModuleId(id)
+    if (this.bootstrapIds.has(normalized)) throw new Error(`client-modules: replacing bootstrap module ${normalized} requires a page reload`)
+    if (this.staticIds.has(normalized)) return
     this.importErrors.delete(normalized)
     this.generations.set(normalized, (this.generations.get(normalized) ?? 0) + 1)
     const row = this.graphRows.get(normalized)
@@ -472,8 +736,21 @@ export class ClientModuleSystem implements ClientModuleLoader {
     for (const key of this.factories.keys()) {
       if (key === normalized || key.startsWith(`${normalized}/client.`)) this.factories.delete(key)
     }
-    for (const key of this.loadCache.keys()) {
-      if (key === normalized || key.startsWith(`${normalized}/client.`)) this.loadCache.delete(key)
+    for (const [key, provided] of this.provided) {
+      if (provided.manifest.id === normalized) this.provided.delete(key)
     }
+    const removed: ClientModuleRecord[] = []
+    for (const [key, record] of this.loadCache) {
+      // The entry, the package-local chunks, and the provided modules of the package.
+      if (record.ownerId === normalized) {
+        this.loadCache.delete(key)
+        removed.push(record)
+      }
+    }
+    if (retain) {
+      if (removed.length > 0) this.replaced.set(normalized, [...this.replaced.get(normalized) ?? [], ...removed])
+      return
+    }
+    if (this.replaced.delete(normalized) || removed.length > 0) this.publishModules()
   }
 }

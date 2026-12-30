@@ -1,18 +1,11 @@
 /**
- * Cross-platform native path and text-document openers for Host UI
- * integrations.
- *
- * The default intent prefers the default browser for documents it renders when
- * the platform can name one, then falls back to the default application. WSL
- * translates every path for the Windows desktop instead of assuming a Linux
- * GUI. The text-editor intent never consults the browser. Windows hands every
- * intent to Explorer: the shell's own default-application resolution, the one
- * a double-click uses, selects the application, while a process that resolves
- * the association itself reads a narrower record and reports none.
+ * Opens paths using desktop associations. WSL translates paths for Windows Explorer. Text-editor requests
+ * skip browser selection.
+ * @see [Opening a Host path](../README.md#opening-a-host-path)
  * @module @deepseek-ai/dsh-native-command/path-opener
  */
 
-import { release as osRelease } from 'node:os'
+import { isWsl } from './host-environment.ts'
 import { dirname, extname } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runNativeCommand, type NativeCommandRunner } from './runner.ts'
@@ -90,26 +83,9 @@ function present(value: string | undefined): boolean {
   return value !== undefined && value !== ''
 }
 
-/** Distinguish WSL from desktop Linux using its process and kernel markers. */
-function isWsl(internals: PathOpenerInternals): boolean {
-  const env = internals.env ?? process.env
-  if (present(env.WSL_DISTRO_NAME) || present(env.WSL_INTEROP)) return true
-  return (internals.osRelease ?? osRelease()).toLowerCase().includes('microsoft')
-}
-
 /**
- * Encode one Windows path as the target Explorer can receive intact.
- *
- * Explorer parses its own command line and splits fields at commas and equals
- * signs, so a raw path loses everything after the first separator and the shell
- * opens a different target without reporting it; both separators are escaped.
- * Nothing else is: Explorer rejects percent-encoded non-ASCII in a file URI and
- * opens the user's Documents folder instead, while it resolves the literal
- * characters, so Node's non-ASCII escapes are decoded back and its ASCII escapes
- * stand. Node resolves the path before encoding it, so a verbatim `\\?\` or
- * `\\?\UNC\` prefix reaches Explorer as the ordinary drive or UNC URI; a `\\.\`
- * device path keeps that same UNC handling and names a device rather than a
- * shell item, which this opener does not open.
+ * Explorer splits raw commas and equals signs but mishandles percent-encoded non-ASCII paths. Keep
+ * ASCII escapes and restore literal non-ASCII characters. Device paths are not shell items.
  * @param windowsPath - path already translated for the Windows desktop.
  * @returns the target for an open, or the object of a `/select,` reveal.
  */

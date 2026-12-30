@@ -17,20 +17,24 @@ permissions:
   contents: read
 
 concurrency:
-  # Pack runs per ref so concurrent pull requests never displace each other.
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
-  PRIMARY_NODE_VERSION: '24'
+  # Resolved against RUNNER_TEMP by scripts/ci-results/results.mjs.
+  DSH_CI_RESULTS_DIR: ci-results
+  PRIMARY_NODE_VERSION: '^24.22.3'
   DSH_TELEMETRY_DISABLED: '1'
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
 
 jobs:
   dependencies:
     name: Dependency layout
     # Persistent runners accept only trusted, credential-free rehearsals.
     runs-on: >-
-      ${{ vars.DSH_CI_FAILOVER_LINUX == 'selfhosted'
+      ${{ vars.DSH_CI_FAILOVER_LINUX == 'blacksmith' && 'blacksmith-4vcpu-ubuntu-2404'
+        || vars.DSH_CI_FAILOVER_LINUX == 'selfhosted'
         && github.repository == 'deepseek-harness/deepseek-harness'
         && github.actor != 'dependabot[bot]'
         && ((github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -41,7 +45,7 @@ jobs:
         && fromJSON('["self-hosted", "linux", "x64", "vm-backup"]')
         || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           clean: true
@@ -52,11 +56,11 @@ jobs:
           echo "npm_config_devdir=${{ runner.temp }}/node-gyp" >> "$GITHUB_ENV"
           echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
@@ -69,7 +73,7 @@ jobs:
           store_path=$(PNPM_CONFIG_STORE_DIR="$store_root" pnpm store path --silent)
           echo "path=$store_path" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6.1.0
         if: runner.environment == 'github-hosted'
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -80,15 +84,26 @@ jobs:
       - name: Install (immutable)
         run: pnpm install --frozen-lockfile
 
-      - name: Verify dependency policy
-        run: pnpm run verify-package-dependencies
-
-      - name: Verify npm install layout
-        run: pnpm run verify-npm-install-layout
+      # The two verifications read different inputs (manifests versus an npm
+      # install in a scratch directory), so they run beside each other.
+      - name: Verify dependency policy and npm install layout
+        run: |
+          pnpm run verify-package-dependencies &
+          dependencies_pid=$!
+          pnpm run verify-npm-install-layout &
+          layout_pid=$!
+          dependencies_status=0
+          wait "$dependencies_pid" || dependencies_status=$?
+          layout_status=0
+          wait "$layout_pid" || layout_status=$?
+          if (( dependencies_status != 0 )); then exit "$dependencies_status"; fi
+          exit "$layout_status"
 
   pack:
     name: Pack npm tarballs
     # Persistent runners accept only trusted, credential-free rehearsals.
+    # Outside pull requests the build also runs the Host aggregate check, which
+    # needs more memory than a standard runner has.
     runs-on: >-
       ${{ vars.DSH_CI_FAILOVER_LINUX == 'selfhosted'
         && github.repository == 'deepseek-harness/deepseek-harness'
@@ -99,12 +114,13 @@ jobs:
             && github.event.pull_request.head.repo.fork == false
             && github.event.pull_request.user.login != 'dependabot[bot]'))
         && fromJSON('["self-hosted", "linux", "x64", "vm-backup"]')
-        || 'ubuntu-24.04' }}
+        || github.event_name == 'pull_request' && 'ubuntu-24.04'
+        || 'dsh-ubuntu-24-04-8core' }}
     steps:
-      # Complete history: the release scripts read tags.
-      - uses: actions/checkout@v6
+      # One commit is enough: the release steps read the working tree, not Git history or tags.
+      - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
           clean: true
 
@@ -114,11 +130,11 @@ jobs:
           echo "npm_config_devdir=${{ runner.temp }}/node-gyp" >> "$GITHUB_ENV"
           echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
@@ -131,7 +147,7 @@ jobs:
           store_path=$(PNPM_CONFIG_STORE_DIR="$store_root" pnpm store path --silent)
           echo "path=$store_path" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6.1.0
         if: runner.environment == 'github-hosted'
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
@@ -145,11 +161,13 @@ jobs:
       - name: Verify release version
         run: pnpm run release:verify --family dsh
 
+      # Both lanes stage the @deepseek-ai/dsh documentation tree the tarball publishes;
+      # release:pack refuses to run without it.
       - name: Build
-        run: pnpm run build:official
+        run: ${{ github.event_name == 'pull_request' && 'pnpm run build:artifacts --profile official --stage-dsh-docs' || 'pnpm run build:official' }}
 
-      # Concurrency here is rehearsal-only: the credentialed publish workflows
-      # invoke release:pack without the flag and keep the strictly serial path.
+      # Concurrency bounds pnpm's scheduler; the recorded publish order, not the
+      # packing order, drives publication.
       - name: Pack release tarballs
         run: pnpm run release:pack --family dsh --out dist/npm --concurrency 8
 
@@ -172,9 +190,16 @@ jobs:
       - name: Verify packed install
         run: pnpm run release:verify-packed-install --family dsh --from dist/npm --from dist/npm-vendor --from dist/npm-landlock
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.1
         with:
           name: dsh-npm-tarballs
           path: dist/npm/*
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload CI results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-results
+        with:
+          job-index: ${{ strategy.job-index || 0 }}

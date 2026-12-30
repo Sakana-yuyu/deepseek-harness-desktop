@@ -1,16 +1,8 @@
 /**
- * Wire types of the `workspaceFiles` Remote namespace. Types only: generated
- * Remote clients consume this module without Host runtime code.
- *
- * Two path vocabularies leave here, and each method uses exactly one:
- *
- * - `read`, `readBytes`, `stat`, and `changes` name a file by its absolute path in the
- *   filesystem's execution world, because their consumer is the Client
- *   resource system, whose `dsh-resource://file/session/<id>/<path>` address carries that
- *   same path.
- * - `list` speaks workspace paths — the same syntax its `path` argument accepts —
- *   because its consumer is a tree rooted at the workspace root.
- *
+ * Shares path types with generated Clients without importing Host code. File resources use absolute
+ * execution-host paths, listings use workspace paths and search uses slash-separated paths relative to the
+ * workspace.
+ * @see [Addressing and paths](../README.md#addressing-and-paths)
  * @module @deepseek-ai/dsh-api-workspace-files/types
  */
 
@@ -18,14 +10,21 @@
 // augments its error map rather than defining an unrelated ambient module.
 import type {} from '@deepseek-ai/dsh-typert-protocol'
 
+/** File or directory coordinates on the local filesystem or an execution host. */
+export interface WorkspaceLocation {
+  /** Non-local execution host identifier; omit for the local filesystem. */
+  readonly hostId?: string
+  /** Absolute path on `hostId` (or relative to `options.baseFile` for `readBytes`). */
+  readonly path: string
+}
+
 /** Identity and freshness of one workspace file, without its content. */
 export interface WorkspaceFileStat {
   /**
    * Absolute path of the file in the filesystem's execution world, symlinks
    * resolved: `/`-separated on POSIX, drive-rooted with the platform separator
-   * on Windows. What a `dsh-resource://file/absolute/…` address carries, and
-   * what a `dsh-resource://file/session/<sessionId>/…` address's
-   * workspace-relative path resolves to against that Session's root.
+   * on Windows. What a `dsh-resource://file/absolute/…` or
+   * `dsh-resource://file/session/<sessionId>/…` address carries.
    */
   readonly absolutePath: string
   /** Opaque freshness token at the time of the stat; never parsed. */
@@ -73,13 +72,13 @@ export interface WorkspaceByteRange {
 export interface WorkspaceByteReadOptions {
   /** Byte window; omit to read the complete file under the configured `maxFileBytes` cap. */
   readonly range?: WorkspaceByteRange
-  /** Base file, absolute or workspace-relative; resolve the relative target from its directory. */
+  /** Absolute base file; the relative target resolves from its directory. */
   readonly baseFile?: string
 }
 
 /**
- * One byte window of a workspace file as a Client reads it: raw bytes, no text
- * decoding and no binary rejection. `bytes` is the complete file's size.
+ * Host byte window before Remote encoding. The browser receives a Blob in the data field.
+ * `bytes` is the complete file's size.
  */
 export interface WorkspaceFileBytes<Data extends Uint8Array = Uint8Array> extends WorkspaceFileStat {
   /** First byte of the window, as requested. */
@@ -108,9 +107,10 @@ export interface WorkspaceDirectoryEntry {
 /** Direct children of one workspace directory. */
 export interface WorkspaceDirectoryListing {
   /**
-   * The listed directory as a workspace path, relative to the workspace root
-   * and empty for the root itself. A child's path is this value joined with
-   * {@link WorkspaceDirectoryEntry.name} by `/`.
+   * The listed directory relative to the most specific matching authorized root
+   * on the selected host, empty for the root itself. If a link resolves outside
+   * that root, the path retains the child names below it. Join this path with
+   * {@link WorkspaceDirectoryEntry.name} using `/` for a child's path.
    */
   readonly path: string
   /**
@@ -120,6 +120,56 @@ export interface WorkspaceDirectoryListing {
   readonly entries: readonly WorkspaceDirectoryEntry[]
   /** Whether the entry cap dropped children from {@link entries}. */
   readonly truncated: boolean
+}
+
+/** Search a directory by entry name or relative path. */
+export interface WorkspaceFileSearchRequest {
+  /**
+   * Case-insensitive substring to find. Surrounding whitespace is trimmed, and
+   * an empty result is refused. Without `/` it matches entry names; with `/` it
+   * matches `/`-joined paths relative to the searched directory (`location.path`).
+   */
+  readonly query: string
+  /**
+   * Literal exclusions passed as escaped rg globs. A value without `/` excludes
+   * that name at any depth. A value with `/` excludes the exact path relative to
+   * the searched directory (`location.path`). Glob metacharacters are literal.
+   */
+  readonly excludedPaths: readonly string[]
+  /** Whether rg includes hidden files and directories; VCS metadata remains excluded. */
+  readonly includeHidden: boolean
+  /**
+   * Whether native rg ignore rules apply, including repository detection,
+   * nested and parent `.gitignore`, `.git/info/exclude`, global Git excludes
+   * and `.ignore`. The service does not read `core.ignorecase`; false passes
+   * `--no-ignore`.
+   */
+  readonly respectGitignore: boolean
+}
+
+/** One entry a workspace search found. */
+export interface WorkspaceFileSearchMatch {
+  /** Nonempty `/`-joined path relative to the searched directory (`location.path`). */
+  readonly path: string
+  /** What the entry resolves to, as {@link WorkspaceDirectoryEntry.type} reports it. */
+  readonly type: WorkspaceDirectoryEntry['type']
+}
+
+/** The outcome of one workspace search. */
+export interface WorkspaceFileSearchResult {
+  /**
+   * Matching files and inferred ancestor directories from the bounded set of
+   * listed files, sorted by depth then relative path and cut to the
+   * configured result cap.
+   */
+  readonly matches: readonly WorkspaceFileSearchMatch[]
+  /** Whether matches exceeded the result cap after scanning the bounded file set. */
+  readonly truncated: boolean
+  /**
+   * Whether rg listed more files than the file cap and was terminated early,
+   * or exited with code 2 to report partial discovery.
+   */
+  readonly incomplete: boolean
 }
 
 /**
@@ -152,14 +202,25 @@ export type WorkspaceFileWatchFrame =
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
+    /** Search cannot run: missing subprocess, launch/execution failure, or configured timeout. */
+    'workspace-file/search-failed': Record<string, never>
     /** The filesystem provider cannot initialize a watch for this target. */
     'workspace-file/watch-unsupported': { readonly path: string }
+    /** The Session's selected execution host cannot be reached, or no execution-host registry is loaded. */
+    'workspace-file/host-unavailable': { readonly host?: string }
+    /** The requested execution host is not authorized for the addressed Session. */
+    'workspace-file/host-not-authorized': { readonly host?: string }
     /** No entry exists at that path inside the workspace. */
     'workspace-file/not-found': { readonly path: string }
-    /** The directory listing or watch path resolves outside the Session's workspace root. */
+    /**
+     * The directory listing or watch path resolves outside the Session's
+     * workspace root, and the path the backend resolved does not descend from that root.
+     */
     'workspace-file/outside-workspace': { readonly path: string }
     /** The requested page exceeds the configured byte cap; nothing is returned. */
     'workspace-file/too-large': { readonly path: string; readonly limit: number }
+    /** The file changed, moved, or disappeared while being read. */
+    'workspace-file/changed': { readonly path: string }
     /** The content read so far is not decodable UTF-8 text, or the page carries NUL bytes. */
     'workspace-file/not-text': { readonly path: string }
     /** The path is not a regular file, so it has no text to read. */
@@ -174,3 +235,20 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     }
   }
 }
+
+/** Request to open or reveal one Host path on the Host desktop. */
+export interface DesktopFileOpenRequest {
+  /** File-manager navigation when requested; omission uses the default application. */
+  readonly action?: 'reveal'
+  /** Registered application identifier; ignored for reveal. Omission preserves the operating system default. */
+  readonly application?: string
+  /** Host filesystem path; Session-aware callers resolve workspace-relative paths first. */
+  readonly path: string
+}
+
+/** Confirmation that the Host handed a path to its native opener. */
+export interface DesktopFileOpenValue {
+  readonly opened: true
+}
+
+export type { NativeFileApplication } from '@deepseek-ai/dsh-native-command/types'

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef, ImageRequestTarget, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
-import { createToolResultMessage, createUserMessage, ToolCallId, CONTEXT_WINDOW_EXCEEDED_CODE, EMPTY_RESPONSE_CODE, createMessage } from '@deepseek-ai/dsh-llm'
+import { createToolResultMessage, createUserMessage, type ToolCallId, CONTEXT_WINDOW_EXCEEDED_CODE, EMPTY_RESPONSE_CODE, createMessage, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, AssistantMessageEvent, Usage } from '@earendil-works/pi-ai'
 import { transformMessages } from '@earendil-works/pi-ai/api/transform-messages'
@@ -9,6 +9,7 @@ import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
 import { toPiContext } from '../src/context.ts'
 import { toPiReplayState } from '../src/replay.ts'
 import { mapStopReason, mapUsage, toStreamChunks } from '../src/stream.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 function usage(input = 0, output = 0, cacheRead = 0, cacheWrite = 0): Usage {
   return {
@@ -47,7 +48,7 @@ async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[
 
 function requestVersion(ref: ImageAttachmentRef): RequestImageAttachment {
   return {
-    variantId: ImageVariantId(`sha256:${'e'.repeat(64)}`),
+    variantId: brandString<ImageVariantId>(`sha256:${'e'.repeat(64)}`),
     attachment: ref,
     data: Uint8Array.of(1, 2, 3),
     mediaType: ref.mediaType,
@@ -84,22 +85,21 @@ describe('toPiContext', () => {
       })],
       tools: [{ name: 'f', description: 'F', parameters: { type: 'object', properties: {} } }],
     })
-    expect(context.systemPrompt).toBe('be helpful')
-    expect(context.messages).toEqual([{ role: 'user', content: 'hi', timestamp: 0 }])
-    expect(context.tools).toEqual([
-      { name: 'f', description: 'F', parameters: { type: 'object', properties: {} } },
-    ])
+    expect(context).toEqual({
+      systemPrompt: 'be helpful',
+      tools: [{ name: 'f', description: 'F', parameters: { type: 'object', properties: {} } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }], timestamp: 0 }],
+    })
   })
 
   it('omits empty tools and absent system prompt', () => {
     const context = toPiContext({ provider: 'deepseek', model: 'm', messages: [], tools: [] })
-    expect(context.systemPrompt).toBeUndefined()
-    expect(context.tools).toBeUndefined()
+    expect(context).toEqual({ messages: [] })
   })
 
   it('resolves durable image references into native pi-ai image content', async () => {
     const attachment = {
-      attachmentId: AttachmentId(`sha256:${'a'.repeat(64)}`),
+      attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
       mediaType: 'image/png' as const,
       bytes: 3,
       width: 1,
@@ -119,7 +119,7 @@ describe('toPiContext', () => {
 
     expect(readImageRequest).toHaveBeenCalledWith(
       attachment,
-      { width: 1, height: 1, maxBytes: 1024 * 1024 },
+      { width: 1, height: 1, maxImageBytes: 1024 * 1024, imageTargetBytes: 1024 * 1024 },
       undefined,
     )
     expect(context.messages[0]).toEqual({
@@ -133,22 +133,21 @@ describe('toPiContext', () => {
     })
   })
 
-  it('converts a tool message with text and images on the image path', async () => {
+  it('limits a tool image and preserves text order when no route policy is supplied', async () => {
     const attachment = {
-      attachmentId: AttachmentId(`sha256:${'c'.repeat(64)}`),
+      attachmentId: brandString<AttachmentId>(`sha256:${'c'.repeat(64)}`),
       mediaType: 'image/png' as const,
       bytes: 3,
-      width: 1,
-      height: 1,
+      width: 430,
+      height: 8192,
     }
-    const readImageRequest = vi.fn((value: ImageAttachmentRef, _target: ImageRequestTarget) => (
-      Promise.resolve(requestVersion(value))
-    ))
+    const readImageRequest = (value: ImageAttachmentRef, target: ImageRequestTarget) =>
+      Promise.resolve({ ...requestVersion(value), width: target.width, height: target.height })
     const context = await toPiContext({
       provider: 'openai',
       model: 'gpt-4.1',
       messages: [createToolResultMessage({
-        callId: ToolCallId('outer'),
+        callId: brandString<ToolCallId>('outer'),
         content: [
           { type: 'text', text: 'before' },
           { type: 'text', text: 'middle' },
@@ -166,7 +165,7 @@ describe('toPiContext', () => {
       content: [
         { type: 'text', text: 'before' },
         { type: 'text', text: 'middle' },
-        { type: 'text', text: expect.stringContaining(`Image ${attachment.attachmentId}`) as string },
+        { type: 'text', text: expect.stringContaining(`Image ${attachment.attachmentId}; request preview 105x2000px`) as string },
         { type: 'image', data: 'AQID', mimeType: 'image/png' },
         { type: 'text', text: 'after' },
       ],
@@ -182,7 +181,7 @@ describe('toPiContext', () => {
         content: [{
           type: 'image',
           attachment: {
-            attachmentId: AttachmentId(`sha256:${'b'.repeat(64)}`),
+            attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
             mediaType: 'image/png', bytes: 1, width: 1, height: 1,
           },
         }],
@@ -200,7 +199,7 @@ describe('toPiContext', () => {
         content: [
           { type: 'reasoning', text: 'hmm' },
           { type: 'text', text: 'calling' },
-          { type: 'tool-call', id: ToolCallId('c1'), name: 'f', arguments: '{"a":1}' },
+          { type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'f', arguments: '{"a":1}' },
         ],
         source: { kind: 'model', provider: 'deepseek', model: 'm' },
       })],
@@ -251,7 +250,7 @@ describe('toPiContext', () => {
       model: 'm',
       messages: [createMessage({
         role: 'assistant',
-        content: [{ type: 'tool-call', id: ToolCallId('c1'), name: 'f', arguments: '{broken' }],
+        content: [{ type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'f', arguments: '{broken' }],
         source: { kind: 'model', provider: 'deepseek', model: 'm' },
       })],
     })
@@ -265,7 +264,7 @@ describe('toPiContext', () => {
       model: 'm',
       messages: [createMessage({
         role: 'assistant',
-        content: [{ type: 'tool-call', id: ToolCallId('c1'), name: 'f', arguments: '[1,2]' }],
+        content: [{ type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'f', arguments: '[1,2]' }],
         source: { kind: 'model', provider: 'deepseek', model: 'm' },
       })],
     })
@@ -279,11 +278,11 @@ describe('toPiContext', () => {
       messages: [
         createMessage({
           role: 'assistant',
-          content: [{ type: 'tool-call', id: ToolCallId('c1'), name: 'get_weather', arguments: '{}' }],
+          content: [{ type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'get_weather', arguments: '{}' }],
           source: { kind: 'model', provider: 'deepseek', model: 'm' },
         }),
         createToolResultMessage({
-          callId: ToolCallId('c1'),
+          callId: brandString<ToolCallId>('c1'),
           content: [
             { type: 'text', text: 'Sunny' },
             { type: 'text', text: '!' },
@@ -297,7 +296,7 @@ describe('toPiContext', () => {
       role: 'toolResult',
       toolCallId: 'c1',
       toolName: 'get_weather',
-      content: [{ type: 'text', text: 'Sunny!' }],
+      content: [{ type: 'text', text: 'Sunny' }, { type: 'text', text: '!' }],
       isError: false,
       timestamp: 0,
     })
@@ -307,7 +306,7 @@ describe('toPiContext', () => {
     const context = toPiContext({
       provider: 'deepseek',
       model: 'm',
-      messages: [createToolResultMessage({ callId: ToolCallId('zz'), content: [], isError: true })],
+      messages: [createToolResultMessage({ callId: brandString<ToolCallId>('zz'), content: [], isError: true })],
     })
     expect(context.messages[0]).toMatchObject({
       role: 'toolResult',
@@ -317,7 +316,7 @@ describe('toPiContext', () => {
     })
   })
 
-  it('splits mixed user text + tool results and lifts a leading system message into systemPrompt', () => {
+  it('preserves the leading system message ahead of user text and tool results', () => {
     const context = toPiContext({
       provider: 'deepseek',
       model: 'm',
@@ -331,7 +330,7 @@ describe('toPiContext', () => {
           source: { kind: 'model', provider: 'deepseek', model: 'm' },
         }),
         createToolResultMessage({
-          callId: ToolCallId('c1'),
+          callId: brandString<ToolCallId>('c1'),
           content: [{ type: 'text', text: 'ok' }],
           isError: false,
         }),
@@ -368,7 +367,7 @@ describe('toPiContext', () => {
       content: [
         { type: 'thinking', thinking: 'private reasoning', thinkingSignature: 'think-sig', redacted: true },
         { type: 'text', text: 'calling', textSignature: 'text-sig' },
-        { type: 'toolCall', id: 'c1', name: 'f', arguments: { a: 1 }, thoughtSignature: 'tool-sig' },
+        { type: 'toolCall', id: 'c1', name: 'f', arguments: { a: 1 }, thoughtSignature: 'tool-sig', namespace: 'functions' },
       ],
     }))
     const context = toPiContext({
@@ -379,7 +378,7 @@ describe('toPiContext', () => {
         content: [
           { type: 'reasoning', text: 'private reasoning' },
           { type: 'text', text: 'calling' },
-          { type: 'tool-call', id: ToolCallId('c1'), name: 'f', arguments: '{"a":1}' },
+          { type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'f', arguments: '{"a":1}' },
         ],
         source: {
           kind: 'model',
@@ -399,7 +398,7 @@ describe('toPiContext', () => {
       content: [
         { type: 'thinking', thinking: 'private reasoning', thinkingSignature: 'think-sig', redacted: true },
         { type: 'text', text: 'calling', textSignature: 'text-sig' },
-        { type: 'toolCall', id: 'c1', name: 'f', arguments: { a: 1 }, thoughtSignature: 'tool-sig' },
+        { type: 'toolCall', id: 'c1', name: 'f', arguments: { a: 1 }, thoughtSignature: 'tool-sig', namespace: 'functions' },
       ],
     })
   })
@@ -443,6 +442,33 @@ describe('toPiContext', () => {
     expect(onDegrade).not.toHaveBeenCalled()
   })
 
+  it('replays saved v2 Anthropic alias metadata with the requested model and signed thinking', () => {
+    const requestedModel = 'claude-haiku-4-5'
+    const responseModel = 'claude-haiku-4-5-20251001'
+    const replayState = {
+      response: {
+        kind: 'pi-ai', version: 2, api: 'anthropic-messages', provider: 'anthropic',
+        model: requestedModel, responseModel, stopReason: 'stop',
+      },
+      blocks: [{ type: 'reasoning', thinkingSignature: 'saved-signature' }],
+    }
+    const onDegrade = vi.fn()
+    const context = toPiContext({
+      provider: 'anthropic', model: requestedModel,
+      messages: [createMessage({
+        role: 'assistant', content: [{ type: 'reasoning', text: 'saved reasoning' }],
+        source: { kind: 'model', provider: 'anthropic', model: requestedModel, replayState },
+      })],
+    }, undefined, onDegrade)
+    const model = getBuiltinModels('anthropic').find(candidate => candidate.id === requestedModel)
+    if (model === undefined) throw new Error('missing Anthropic catalog model')
+    expect(onDegrade).not.toHaveBeenCalled()
+    expect(context.messages[0]).toMatchObject({ model: requestedModel, responseModel })
+    expect(transformMessages(context.messages, model)[0]).toMatchObject({
+      content: [{ type: 'thinking', thinking: 'saved reasoning', thinkingSignature: 'saved-signature' }],
+    })
+  })
+
   it('replays all native block kinds when optional metadata is absent', () => {
     const state = toPiReplayState(assistant({
       content: [
@@ -459,7 +485,7 @@ describe('toPiContext', () => {
         content: [
           { type: 'reasoning', text: 'private reasoning' },
           { type: 'text', text: 'calling' },
-          { type: 'tool-call', id: ToolCallId('c1'), name: 'f', arguments: '{"a":1}' },
+          { type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'f', arguments: '{"a":1}' },
         ],
         source: {
           kind: 'model',
@@ -644,12 +670,14 @@ describe('toPiContext', () => {
     ['non-string response id', { ...validReplay, response: { ...validResponse, responseId: 1 } }, 'responseId must be a string'],
     ['non-string provider thinking level', { ...validReplay, response: { ...validResponse, providerThinkingLevel: 1 } }, 'providerThinkingLevel must be a string'],
     ['null provider thinking level', { ...validReplay, response: { ...validResponse, providerThinkingLevel: null } }, 'providerThinkingLevel must be a string'],
+    ['non-string prefix digest', { ...validReplay, response: { ...validResponse, prefixDigest: 1 } }, 'prefixDigest must be a string'],
     ['missing blocks', { response: validResponse }, 'blocks must be an array'],
     ['non-array blocks', { ...validReplay, blocks: 'text' }, 'blocks must be an array'],
     ['number block', { ...validReplay, blocks: [1] }, 'block 0 must be an object'],
     ['null block', { ...validReplay, blocks: [null] }, 'block 0 must be an object'],
     ['array block', { ...validReplay, blocks: [[]] }, 'block 0 must be an object'],
     ['unknown block type', { ...validReplay, blocks: [{ type: 'audio' }] }, 'block 0 has an unknown type'],
+    ['non-string namespace', { ...validReplay, blocks: [{ type: 'tool-call', namespace: 1 }] }, 'namespace must be a string'],
     ['non-string signature', { ...validReplay, blocks: [{ type: 'text', textSignature: 1 }] }, 'textSignature must be a string'],
     ['non-boolean redaction', { ...validReplay, blocks: [{ type: 'reasoning', redacted: 'yes' }] }, 'redacted must be boolean'],
   ])('degrades malformed replay state: %s', (_name, replayState, message) => {
@@ -660,11 +688,12 @@ describe('toPiContext', () => {
 describe('toStreamChunks', () => {
   it.each([
     ['claude-haiku-4-5', 'claude-haiku-4-5-20251001'],
-    ['claude-fable-5', 'claude-opus-5'],
-    ['claude-opus-5', 'claude-opus-5'],
-  ])('replays Anthropic request %s with native response model %s', async (requestedModel, returnedModel) => {
+    ['claude-opus-5', 'kimi-for-coding'],
+    ['claude-opus-5', undefined],
+  ])('retains signed thinking for Anthropic request %s reported as %s', async (requestedModel, reportedModel) => {
     const native = assistant({
-      api: 'anthropic-messages', provider: 'anthropic', model: returnedModel,
+      api: 'anthropic-messages', provider: 'anthropic', model: requestedModel,
+      ...reportedModel === undefined ? {} : { responseModel: reportedModel },
       providerThinkingLevel: 'high',
       content: [{ type: 'thinking', thinking: 'reason', thinkingSignature: 'signed' }],
     })
@@ -674,8 +703,10 @@ describe('toStreamChunks', () => {
     const finish = chunks.find(chunk => chunk.type === 'finish')
     const replayState: unknown = JSON.parse(JSON.stringify(finish?.replayState))
     expect(replayState).toMatchObject({ response: { model: requestedModel } })
-    if (requestedModel !== returnedModel) {
-      expect(replayState).toMatchObject({ response: { responseModel: returnedModel } })
+    if (reportedModel === undefined) {
+      expect(finish?.replayState?.response).not.toHaveProperty('responseModel')
+    } else {
+      expect(replayState).toMatchObject({ response: { responseModel: reportedModel } })
     }
     const onDegrade = vi.fn()
     const context = toPiContext({
@@ -687,16 +718,14 @@ describe('toStreamChunks', () => {
     }, undefined, onDegrade)
     expect(onDegrade).not.toHaveBeenCalled()
     expect(context.messages[0]).toMatchObject({
-      api: 'anthropic-messages', model: returnedModel, providerThinkingLevel: 'high',
+      api: 'anthropic-messages', model: requestedModel, providerThinkingLevel: 'high',
       content: native.content,
     })
-    const catalog = getBuiltinModels('anthropic')
-    const requested = catalog.find(model => model.id === requestedModel)
-    const returned = catalog.find(model => model.id === returnedModel)
-    if (requested === undefined || returned === undefined) throw new Error('missing Anthropic catalog model')
-    expect(transformMessages(context.messages, returned)[0]).toMatchObject({ content: native.content })
-    expect(transformMessages(context.messages, requested)[0]).toMatchObject({
-      content: requestedModel === returnedModel ? native.content : [{ type: 'text', text: 'reason' }],
+    const requested = getBuiltinModels('anthropic').find(model => model.id === requestedModel)
+    if (requested === undefined) throw new Error('missing Anthropic catalog model')
+    expect(transformMessages(context.messages, requested)[0]).toMatchObject({ content: native.content })
+    expect(transformMessages(context.messages, { ...requested, id: 'other-model' })[0]).toMatchObject({
+      content: [],
     })
   })
 
@@ -900,6 +929,11 @@ describe('mapStopReason / mapUsage', () => {
     }))).toMatchObject({ kind: 'error', failure: { code: 'INVALID_REQUEST' } })
     expect(mapStopReason(assistant({ stopReason: 'error', errorMessage: 'HTTP 413: Payload Too Large' })))
       .toMatchObject({ kind: 'error', failure: { code: 'INVALID_REQUEST' } })
+    // pi-ai treats a provider response whose own status is 413 as a request too large for the model.
+    expect(mapStopReason(assistant({ stopReason: 'error', errorMessage: '413 {"error":{"message":"Request Entity Too Large"}}' })))
+      .toMatchObject({ kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } })
+    expect(mapStopReason(assistant({ stopReason: 'error', errorMessage: 'OpenAI API error (413): {"message":"failed to parse request"}' })))
+      .toMatchObject({ kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } })
     expect(mapStopReason(assistant({
       stopReason: 'error',
       errorMessage: 'Failed to buffer the request body: length limit exceeded',
@@ -908,6 +942,165 @@ describe('mapStopReason / mapUsage', () => {
       stopReason: 'error',
       errorMessage: 'vector length limit exceeded',
     }))).toMatchObject({ kind: 'error', failure: { code: 'PI_AI_ERROR' } })
+  })
+
+  it.each([
+    // The gateway body as the Anthropic SDK renders it: the gateway's own 500 leads.
+    ['a gateway 500 relaying an upstream 401', '500 {"error":{"origin":"upstream","message":"upstream returned an error response: User not found.","type":"upstream_error","code":"upstream_response_error","upstream":{"provider":"custom","status":401,"body":{"error":{"type":"<nil>","message":"User not found."},"type":"error"}}}}', 'SERVER'],
+    ['a 502 quoting a non-retryable 400', '502 {"error":{"message":"upstream status 400"}}', 'SERVER'],
+    ['a 400 quoting a retryable 429', '400 {"error":{"message":"upstream returned 429 Too Many Requests"}}', 'INVALID_REQUEST'],
+    ['a 404 quoting a 403', '404 {"error":{"message":"upstream status 403"}}', 'PI_AI_ERROR'],
+    ['a leading 401', '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', 'AUTH'],
+    ['a leading 429', '429 Too Many Requests: slow down', 'RATE_LIMIT'],
+  ] as const)('classifies %s by its leading response status', (_label, errorMessage, code) => {
+    expect(mapStopReason(assistant({ stopReason: 'error', errorMessage })))
+      .toEqual({ kind: 'error', failure: { message: errorMessage, code } })
+  })
+
+  it.each([
+    ['Provider stopped with: MALFORMED_RESPONSE', 'MALFORMED_RESPONSE', 'SERVER'],
+    // The same Gemini stop relayed by OpenRouter as a completed turn without visible output.
+    ['OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)', 'stop.MALFORMED_RESPONSE', EMPTY_RESPONSE_CODE],
+    ['Provider stopped with: MALFORMED_FUNCTION_CALL', 'MALFORMED_FUNCTION_CALL', 'PI_AI_ERROR'],
+    ['Throttling error: Too many tokens, please wait before trying again.', undefined, 'RATE_LIMIT'],
+    // Claude 5.6 and later could not match a strict tool schema or output format.
+    ['Claude\'s output did not match a strict schema (schema_enforcement_failed); the request can be sent again', 'schema_enforcement_failed', 'SERVER'],
+    // A Responses `response.failed` event, a Responses `error` event, and a Chat Completions SSE error.
+    ['upstream_error: upstream SSE stream failed', undefined, 'TRANSPORT'],
+    ['Error Code upstream_error: upstream SSE stream failed', undefined, 'TRANSPORT'],
+    ['upstream SSE stream failed', undefined, 'TRANSPORT'],
+    ['400 decoded body exceeds 50331648 bytes', undefined, CONTEXT_WINDOW_EXCEEDED_CODE],
+  ] as const)('maps the provider failure %s', (errorMessage, rawStopReason, code) => {
+    expect(mapStopReason(assistant({ stopReason: 'error', errorMessage, ...rawStopReason === undefined ? {} : { rawStopReason } })))
+      .toMatchObject({ kind: 'error', failure: { code } })
+  })
+
+  it.each([
+    ['Provider stopped with: MALFORMED_RESPONSE', 'MALFORMED_RESPONSE'],
+    ['OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)', 'stop.MALFORMED_RESPONSE'],
+  ])('retries %s under the default policy', (errorMessage, rawStopReason) => {
+    const policy = resolveRetryPolicy(undefined, 'llm-pi-ai')
+    const reason = mapStopReason(assistant({ stopReason: 'error', errorMessage, rawStopReason }))
+    expect(policy.mode === 'normal' && reason.kind === 'error' && policy.retryableCodes.includes(reason.failure.code)).toBe(true)
+  })
+
+  describe('with the last HTTP response pi-ai reported', () => {
+    const failure = (errorMessage: string, response: { status: number; headers?: Record<string, string> }) =>
+      mapStopReason(assistant({ stopReason: 'error', errorMessage }), undefined, { headers: {}, ...response })
+
+    it.each([
+      // `openai-responses` puts the status in the middle of the text, so the text alone reads the quoted 401.
+      ['an openai-responses 500 relaying an upstream 401', 'gateway API error (500): {"message":"upstream returned an error response: status 401"}', 500, 'SERVER'],
+      // Gemini renders the JSON body alone.
+      ['a Gemini 500 relaying an upstream 401', '{"error":{"message":"upstream status 401","code":500}}', 500, 'SERVER'],
+      ['a 400 carrying an upstream SSE error', 'upstream_error: upstream SSE stream failed', 400, 'INVALID_REQUEST'],
+      ['a 429 the body does not name', '{"error":{"message":"slow down"}}', 429, 'RATE_LIMIT'],
+      ['a 403 quoting a 500', 'gateway API error (403): {"message":"upstream status 500"}', 403, 'AUTH'],
+      ['a 400 quoting a 429', '{"error":{"message":"upstream returned 429 Too Many Requests"}}', 400, 'INVALID_REQUEST'],
+      // pi-ai reads a text that names 413 as a context overflow; this body does not name it.
+      ['a 413 the body does not name', '{"error":{"message":"body rejected"}}', 413, 'INVALID_REQUEST'],
+      ['a 404 quoting a 403', 'gateway API error (404): {"message":"upstream status 403"}', 404, 'PI_AI_ERROR'],
+      ['a 429 whose body reports an exhausted quota', 'gateway API error (429): insufficient_quota', 429, 'QUOTA'],
+    ] as const)('classifies %s by the reported status', (_label, errorMessage, status, code) => {
+      expect(failure(errorMessage, { status })).toEqual({ kind: 'error', failure: { message: errorMessage, code, status } })
+    })
+
+    it.each([
+      ['retry-after-ms in milliseconds', { 'retry-after-ms': '1500', 'retry-after': '9' }, 1500],
+      ['retry-after in seconds', { 'retry-after': '7' }, 7000],
+      ['retry-after as an HTTP date', { 'retry-after': 'Thu, 01 Jan 2099 00:00:10 GMT' }, 10_000],
+      ['a non-positive retry-after-ms', { 'retry-after-ms': '0', 'retry-after': '7' }, undefined],
+      ['a retry-after in the past', { 'retry-after': 'Thu, 01 Jan 1970 00:00:00 GMT' }, undefined],
+      ['an unreadable retry-after', { 'retry-after': 'soon' }, undefined],
+      ['no retry header', {}, undefined],
+    ] as const)('reads %s as the provider retry delay', (_label, headers, providerRetryAfterMs) => {
+      vi.useFakeTimers({ now: Date.parse('Thu, 01 Jan 2099 00:00:00 GMT') })
+      try {
+        expect(failure('429 slow down', { status: 429, headers })).toEqual({
+          kind: 'error',
+          failure: {
+            message: '429 slow down',
+            code: 'RATE_LIMIT',
+            status: 429,
+            ...providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs },
+          },
+        })
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each([
+      ['request-id', { 'request-id': 'req_anthropic', 'x-request-id': 'req_other' }, 'req_anthropic'],
+      ['x-request-id', { 'x-request-id': 'req_openai' }, 'req_openai'],
+      ['x-amzn-requestid under its documented capitalization', { 'x-amzn-RequestId': 'req_bedrock' }, 'req_bedrock'],
+      ['an empty request-id', { 'request-id': '' }, undefined],
+    ] as const)('reads %s as the request identifier', (_label, headers, requestId) => {
+      expect(failure('500 down', { status: 500, headers })).toEqual({
+        kind: 'error',
+        failure: { message: '500 down', code: 'SERVER', status: 500, ...requestId === undefined ? {} : { requestId } },
+      })
+    })
+
+    it('keeps only the request identifier of a successful response whose stream then failed', () => {
+      expect(failure('terminated: other side closed (UND_ERR_SOCKET)', {
+        status: 200,
+        headers: { 'x-request-id': 'req_ok', 'retry-after': '7' },
+      })).toEqual({
+        kind: 'error',
+        failure: { message: 'terminated: other side closed (UND_ERR_SOCKET)', code: 'TRANSPORT', requestId: 'req_ok' },
+      })
+    })
+
+    it.each([
+      ['a refused connection', 'Connection error.: connect ECONNREFUSED 127.0.0.1:9', 'TRANSPORT'],
+      ['an expired deadline', 'Request timed out.', 'TIMEOUT'],
+    ] as const)('reads %s after an earlier error response as the later failure', (_label, errorMessage, code) => {
+      // The Anthropic thread fallback resends after a 400; the resend then fails without a response.
+      expect(failure(errorMessage, { status: 400, headers: { 'request-id': 'req_first', 'retry-after': '7' } }))
+        .toEqual({ kind: 'error', failure: { message: errorMessage, code } })
+    })
+
+    it('classifies transport wording that names the reported status by that status', () => {
+      const errorMessage = '503 upstream connect error or disconnect/reset before headers. reset reason: connection termination'
+      expect(failure(errorMessage, { status: 503 }))
+        .toEqual({ kind: 'error', failure: { message: errorMessage, code: 'SERVER', status: 503 } })
+    })
+
+    it('adds the response facts to an overflow the provider rejected', () => {
+      const errorMessage = '413 {"error":{"message":"Request Entity Too Large"}}'
+      expect(failure(errorMessage, { status: 413, headers: { 'request-id': 'req_big' } })).toEqual({
+        kind: 'error',
+        failure: { message: errorMessage, code: CONTEXT_WINDOW_EXCEEDED_CODE, status: 413, requestId: 'req_big' },
+      })
+    })
+
+    it('adds nothing to an overflow detected from usage', () => {
+      const silent = assistant({ stopReason: 'stop', usage: usage(101, 0), content: [{ type: 'text', text: 'x' }] })
+      expect(mapStopReason(silent, 100, { status: 200, headers: { 'request-id': 'req_ok' } })).toEqual({
+        kind: 'error',
+        failure: {
+          message: 'pi-ai detected context overflow for model "deepseek-v4-flash"',
+          code: CONTEXT_WINDOW_EXCEEDED_CODE,
+        },
+      })
+    })
+
+    it('reads the response when the stream ends in an error event', async () => {
+      const error = assistant({ stopReason: 'error', errorMessage: 'gateway API error (500): quoted 401', usage: usage(1, 0) })
+      const chunks = await collect(toStreamChunks(
+        feed({ type: 'error', reason: 'error', error }),
+        undefined, undefined, undefined, undefined,
+        () => ({ status: 500, headers: { 'x-request-id': 'req_stream' } }),
+      ))
+      expect(chunks.at(-1)).toEqual({
+        type: 'finish',
+        reason: {
+          kind: 'error',
+          failure: { message: 'gateway API error (500): quoted 401', code: 'SERVER', status: 500, requestId: 'req_stream' },
+        },
+      })
+    })
   })
 
   it.each([

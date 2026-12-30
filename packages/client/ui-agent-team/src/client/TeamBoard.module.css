@@ -1,0 +1,34 @@
+.details {
+  padding: 0 6px 8px 30px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.description {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.owner {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.description + .owner {
+  margin-top: 6px;
+}
+
+.ownerLabel {
+  flex: none;
+}
+
+.ownerValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

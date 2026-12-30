@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
+import { assertNever, type JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { WatchToolResult } from './watch-tool-result.ts'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   CodeBlock,
@@ -21,11 +23,12 @@ import {
   StateDot,
   Tooltip,
   writeClipboard,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { JsonTreeLabels, JsonTreeProps, MarkdownLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { JsonTreeLabels, JsonTreeProps, MarkdownLabels } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { structuredPatch } from 'diff'
 import type {
-  AssistantRequestConfig, ConversationPromptSnapshot, RenderMessageImages,
+  AssistantRequestConfig, ConversationPromptSnapshot, EffectiveSystemSection, MessageImageLoader, SystemMessageSections,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
   AssistantMetricDetail, TrajectoryCellKind, TrajectoryCellProps, TrajectorySourceBlock,
@@ -39,7 +42,7 @@ import type { TrajectoryTurnModel } from './layout.ts'
 import { trajectoryPreviewText } from './trajectory-preview.ts'
 import type { TrajectoryKey, TrajectoryTranslate } from './locales.ts'
 import { COMPACTION_INTERRUPTED_ERROR } from './copy-codes.ts'
-import { codeProgram, PTC_TOOL_NAME, type CodeProgram } from './code-program.ts'
+import { codeProgram, isProgramTool, type CodeProgram } from './code-program.ts'
 import css from './TrajectoryTable.module.css'
 
 const BOTTOM_FOLLOW_THRESHOLD_PX = 2
@@ -139,7 +142,13 @@ interface TableRecord {
   cell: TrajectoryCellProps
   turnEnd: boolean
   collapsedSummary?: string
-  collapsedSummaryKind?: 'turn' | 'assistant'
+  collapsedSummaryKind?: 'turn' | 'assistant' | 'tool'
+}
+
+const COLLAPSED_SUMMARY_LABEL_KEY: Record<NonNullable<TableRecord['collapsedSummaryKind']>, TrajectoryKey> = {
+  turn: 'request.collapsedTurn',
+  assistant: 'request.collapsedAssistant',
+  tool: 'request.collapsedTool',
 }
 
 interface VirtualRowStructure {
@@ -179,7 +188,7 @@ type DetailTab =
   | 'options'
   | 'usage'
   | 'timing'
-  | 'diff'
+  | 'update'
 type RecordState = 'complete' | 'running' | 'error'
 
 interface DetailTabItem {
@@ -219,14 +228,9 @@ const TOOL_REQUEST_MIN_WIDTH = 180
 const TOOL_REQUEST_MAX_WIDTH = 480
 const DEFAULT_TOOL_REQUEST_SHARE = 0.36
 const DEFAULT_TOOL_REQUEST_OFFSET = 56
-const SYSTEM_PROMPT_TABS: readonly DetailTabItem[] = [
-  { id: 'system-prompt', labelKey: 'tab.systemPrompt' },
-  { id: 'tools', labelKey: 'tab.tools' },
-]
-const SYSTEM_UPDATE_TABS: readonly DetailTabItem[] = [
-  { id: 'diff', labelKey: 'tab.diff' },
-  ...SYSTEM_PROMPT_TABS,
-]
+const SYSTEM_UPDATE_TAB: DetailTabItem = { id: 'update', labelKey: 'tab.update' }
+const SYSTEM_PROMPT_TAB: DetailTabItem = { id: 'system-prompt', labelKey: 'tab.systemPrompt' }
+const SYSTEM_TOOLS_TAB: DetailTabItem = { id: 'tools', labelKey: 'tab.tools' }
 const REQUEST_TABS: readonly DetailTabItem[] = [
   { id: 'overview', labelKey: 'tab.summary' },
   { id: 'options', labelKey: 'tab.options' },
@@ -387,12 +391,16 @@ function AssistantTimingPanel({
 
 /** Props for the trajectory ledger. */
 export interface TrajectoryTableProps {
+  /** Observe the selected result while the Result tab is open. */
+  watchToolResult?: WatchToolResult | undefined
   /** Wrapping control shared by all JSON inspectors. */
   stringWrapping?: JsonTreeProps['stringWrapping']
   /** Trajectory locale seat. */
   t: TrajectoryTranslate
   /** Slot-backed durable image renderer shared with the Chat gallery. */
-  renderImages: RenderMessageImages
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  /** Session-bound loader for durable message image attachments. */
+  loadImage: MessageImageLoader
   /** Session-global request numbers for the request groups visible in this context. */
   requestNumbers?: readonly TrajectoryRequestNumber[]
   /** Grouped records in display order. */
@@ -431,8 +439,14 @@ export interface TrajectoryTableProps {
   collapsedAssistants: ReadonlySet<string>
   /** Toggle tool calls under one assistant record. */
   onToggleAssistant: (id: string) => void
+  /** Stable tool record ids whose nested calls are folded. */
+  collapsedTools: ReadonlySet<string>
+  /** Toggle nested calls under one tool record. */
+  onToggleTool: (id: string) => void
   /** One-shot cross-view inspect: open and scroll to this call's record. */
   inspectCallId?: string | null
+  /** One-shot cross-view inspect: open this model request's record. */
+  inspectRequest?: { readonly turn: number; readonly step: number } | null
   /** Acknowledge a consumed (or unresolvable) inspect request. */
   onInspectApplied?: (() => void) | undefined
 }
@@ -555,7 +569,7 @@ function indexRequestBoundaries(
     const key = requestKey(record.turn, record.group)
     if (!requestGroups.has(key)) continue
     if (boundaries.has(key)) continue
-    if (record.cell.kind === 'user' || record.cell.kind === 'context') continue
+    if (record.cell.kind === 'user' || record.cell.kind === 'context' || record.cell.kind === 'system') continue
     boundaries.set(key, record.cell.index)
   }
   return boundaries
@@ -670,7 +684,7 @@ function assistantToolCalls(
   return calls
 }
 
-function summarizeAssistantTools(
+function summarizeCalls(
   records: readonly TableRecord[],
   t: TrajectoryTranslate,
 ): string {
@@ -683,9 +697,10 @@ function summarizeAssistantTools(
   return names.length > 0 ? `${summary} · ${names.join(', ')}` : summary
 }
 
-function collapseAssistantRecords(
+function collapseCallRecords(
   records: readonly TableRecord[],
-  collapsedAssistants: ReadonlySet<string>,
+  collapsedIds: ReadonlySet<string>,
+  kind: 'assistant' | 'tool',
   t: TrajectoryTranslate,
 ): TableRecord[] {
   const out: TableRecord[] = []
@@ -694,8 +709,9 @@ function collapseAssistantRecords(
     if (record === undefined) continue
     out.push(record)
     if (
-      record.cell.kind !== 'message'
-      || !collapsedAssistants.has(trajectoryRecordId(record.cell))
+      record.collapsedSummary !== undefined
+      || record.cell.kind !== (kind === 'assistant' ? 'message' : 'tool')
+      || !collapsedIds.has(trajectoryRecordId(record.cell))
     ) continue
     const calls: TableRecord[] = []
     for (let j = i + 1; j < records.length; j++) {
@@ -704,6 +720,7 @@ function collapseAssistantRecords(
         candidate === undefined
         || candidate.collapsedSummary !== undefined
         || (candidate.cell.kind !== 'tool' && candidate.cell.kind !== 'subtool')
+        || (kind === 'tool' && candidate.cell.kind !== 'subtool')
       ) break
       calls.push(candidate)
     }
@@ -715,8 +732,8 @@ function collapseAssistantRecords(
       groupStart: false,
       turnStart: false,
       turnEnd: last?.turnEnd ?? false,
-      collapsedSummary: summarizeAssistantTools(calls, t),
-      collapsedSummaryKind: 'assistant',
+      collapsedSummary: summarizeCalls(calls, t),
+      collapsedSummaryKind: kind,
     })
     i += calls.length
   }
@@ -726,6 +743,7 @@ function collapseAssistantRecords(
 function stateOf(record: TableRecord): RecordState {
   if (record.cell.isError) return 'error'
   if (record.cell.kind === 'compacted' && record.cell.timeSeconds === null) return 'running'
+  if (record.cell.assistantMetrics?.completedTime === null) return 'running'
   if (
     (record.cell.kind === 'tool' || record.cell.kind === 'subtool')
     && record.cell.outputDetail === undefined
@@ -744,6 +762,7 @@ function requestErrorMessage(
   t: TrajectoryTranslate,
 ): string | undefined {
   if (request.errorCode === 'AUTH') return t('details.failure.auth')
+  if (request.errorCode === 'ACCOUNT_TOKEN_INVALID') return t('details.failure.accountTokenInvalid')
   if (request.error === COMPACTION_INTERRUPTED_ERROR) return t('layout.compactionInterrupted')
   return request.error
 }
@@ -969,14 +988,75 @@ function markdownSource(record: TableRecord): string | undefined {
   return undefined
 }
 
+/** Stable identity of one tool definition, so a changed definition reads as a removal plus an addition. */
+function toolKey(tool: ConversationPromptSnapshot['tools'][number]): string {
+  return JSON.stringify(tool)
+}
+
+/** What a SYSTEM record changed, in the order the Update tab lists it. */
+interface PromptUpdate {
+  /** Per-source reading of the appended system message. */
+  message?: SystemMessageSections
+  /** Retained system text before and after, for a change without section metadata. */
+  systemText?: { before: string; after: string }
+  added: ConversationPromptSnapshot['tools']
+  removed: ConversationPromptSnapshot['tools']
+  /** The catalog changed only in order. */
+  toolOrderOnly: boolean
+}
+
+/**
+ * Derive what a SYSTEM record changed. The initial prompt has nothing to compare against; a rebuilt prompt presents
+ * only its tool changes, because the model read the rebuilt history rather than a system update.
+ * @param cell - SYSTEM record.
+ * @returns The record's changes, or undefined when it presents none.
+ */
+function promptUpdate(cell: TrajectoryCellProps): PromptUpdate | undefined {
+  const before = cell.previousPromptDetail
+  const after = cell.promptDetail
+  const rebuilt = cell.promptRebuilt === true
+  const message = rebuilt ? undefined : cell.promptMessageDetail
+  const systemText = !rebuilt && message === undefined && before !== undefined && after !== undefined
+    && before.system !== after.system
+    ? { before: before.system, after: after.system }
+    : undefined
+  // Tools are compared only when both catalogs are known.
+  let added: ConversationPromptSnapshot['tools'] = []
+  let removed: ConversationPromptSnapshot['tools'] = []
+  let toolOrderOnly = false
+  if (before !== undefined && after !== undefined) {
+    const beforeTools = new Set(before.tools.map(toolKey))
+    const afterTools = new Set(after.tools.map(toolKey))
+    added = after.tools.filter(tool => !beforeTools.has(toolKey(tool)))
+    removed = before.tools.filter(tool => !afterTools.has(toolKey(tool)))
+    toolOrderOnly = added.length === 0 && removed.length === 0
+      && JSON.stringify(before.tools) !== JSON.stringify(after.tools)
+  }
+  if (message === undefined && systemText === undefined && added.length === 0 && removed.length === 0 && !toolOrderOnly) {
+    return undefined
+  }
+  return {
+    ...(message === undefined ? {} : { message }),
+    ...(systemText === undefined ? {} : { systemText }),
+    added,
+    removed,
+    toolOrderOnly,
+  }
+}
+
+/** Whether the model received this record's system prompt as updates; the initial and a rebuilt prompt were sent whole. */
+function deliveredIncrementally(cell: TrajectoryCellProps): boolean {
+  return cell.promptRebuilt !== true && (cell.previousPromptDetail !== undefined || cell.promptMessageDetail !== undefined)
+}
+
 function detailTabs(record: TableRecord): readonly DetailTabItem[] {
   if (record.cell.kind === 'system') {
-    if (record.cell.promptDetail === undefined && record.cell.systemPromptDetail !== undefined) {
-      return SYSTEM_PROMPT_TABS.filter(tab => tab.id === 'system-prompt')
-    }
-    return record.cell.previousPromptDetail === undefined
-      ? SYSTEM_PROMPT_TABS
-      : SYSTEM_UPDATE_TABS
+    return [
+      ...(promptUpdate(record.cell) === undefined ? [] : [SYSTEM_UPDATE_TAB]),
+      SYSTEM_PROMPT_TAB,
+      // A standalone prompt without a loaded request header has no known tool catalog.
+      ...(record.cell.promptDetail === undefined ? [] : [SYSTEM_TOOLS_TAB]),
+    ]
   }
   if (record.cell.kind === 'compacted') {
     return [
@@ -1009,7 +1089,7 @@ function detailTabs(record: TableRecord): readonly DetailTabItem[] {
 function recordDisplayText(cell: TrajectoryCellProps, t: TrajectoryTranslate): string {
   if (isToolCallOnly(cell, t)) return ''
   const program = codeProgram(cell)
-  if (program !== undefined) return `${PTC_TOOL_NAME} · ${program.description.replace(/\s+/g, ' ')}`
+  if (program !== undefined) return `${cell.toolName} · ${program.description.replace(/\s+/g, ' ')}`
   if (cell.previewMarkdown !== undefined) {
     const preview = trajectoryPreviewText(cell.previewMarkdown)
     if (cell.text === '') return preview
@@ -1035,7 +1115,7 @@ function toolCallTextParts(
   text: string,
 ): ToolCallTextParts | undefined {
   if (cell.kind !== 'tool' && cell.kind !== 'subtool') return undefined
-  const program = cell.toolName === PTC_TOOL_NAME
+  const program = isProgramTool(cell.toolName)
   const separator = text.indexOf(' · ')
   if (separator === -1) return { name: text, program }
   return {
@@ -1237,12 +1317,14 @@ function recordAttachments(
 function RecordAttachments({
   blocks,
   preview,
-  renderImages,
+  renderSlot,
+  loadImage,
   t,
 }: {
   blocks: readonly TrajectorySourceBlock[] | undefined
   preview: boolean
-  renderImages: RenderMessageImages
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  loadImage: MessageImageLoader
   t: TrajectoryTranslate
 }) {
   const attachments = recordAttachments(blocks, t)
@@ -1255,10 +1337,11 @@ function RecordAttachments({
       {attachments.map(({ block, index, name, metadata }) => (
         <li className={css.attachmentRow} key={index}>
           {block.attachment !== undefined
-            ? renderImages({
+            ? renderSlot('conversation.trajectory.images', {
               images: [{ attachment: block.attachment, label: name }],
               align: 'start',
               thumbnail: true,
+              loadImage,
             })
             : <span className={css.attachmentIcon}><FileTypeIcon path={name} /></span>}
           <div className={css.attachmentInfo}>
@@ -1363,6 +1446,23 @@ function ToolCatalog({
   if (tools.length === 0) return <p className={css.noPayload}>{t('record.toolsMissing')}</p>
   return (
     <div className={css.toolCatalog}>
+      <ToolCatalogItems tools={tools} stringWrapping={stringWrapping} t={t} />
+    </div>
+  )
+}
+
+/** One collapsible row per tool: name and description, expanding to its full description and parameters. */
+function ToolCatalogItems({
+  tools,
+  stringWrapping,
+  t,
+}: {
+  tools: ConversationPromptSnapshot['tools']
+  stringWrapping: JsonTreeProps['stringWrapping']
+  t: TrajectoryTranslate
+}) {
+  return (
+    <>
       {tools.map((tool, index) => (
         <details className={css.toolCatalogItem} key={`${tool.name}:${index}`}>
           <summary className={css.toolCatalogSummary}>
@@ -1385,7 +1485,7 @@ function ToolCatalog({
           </div>
         </details>
       ))}
-    </div>
+    </>
   )
 }
 
@@ -1411,59 +1511,152 @@ function promptDiffLines(before: string, after: string): readonly PromptDiffLine
   ])
 }
 
-function PromptDiffSection({
-  title,
-  before,
-  after,
-}: {
-  title: string
-  before: string
-  after: string
-}) {
+/** Line diff of two texts, or nothing when they are equal. */
+function PromptDiff({ before, after }: { before: string; after: string }) {
   const lines = promptDiffLines(before, after)
   if (lines.length === 0) return null
   return (
-    <section className={css.promptDiffSection}>
-      <h3 className={css.promptDiffTitle}>{title}</h3>
-      <pre className={css.promptDiff}>
-        {lines.map((line, index) => (
-          <span className={css[`promptDiffLine${line.kind}`]} key={index}>
-            {line.text || ' '}
-            {'\n'}
-          </span>
-        ))}
-      </pre>
+    <pre className={css.promptDiff}>
+      {lines.map((line, index) => (
+        <span className={css[`promptDiffLine${line.kind}`]} key={index}>
+          {line.text || ' '}
+          {'\n'}
+        </span>
+      ))}
+    </pre>
+  )
+}
+
+/** One titled group of the Update view. */
+function PromptUpdateGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className={css.promptGroup}>
+      <h3 className={css.promptGroupTitle}>{title}</h3>
+      {children}
     </section>
   )
 }
 
-function SystemPromptDiff({
-  before,
-  after,
+/**
+ * One source of a per-source prompt view. The name and state label are presentation only: they are
+ * excluded from selection so a copied prompt contains just the text the model read.
+ */
+function PromptSourceSection({
+  name,
+  label,
+  notices = [],
+  text,
   t,
 }: {
-  before: ConversationPromptSnapshot
-  after: ConversationPromptSnapshot
+  name: string
+  label?: string | undefined
+  notices?: readonly string[]
+  text: string
   t: TrajectoryTranslate
 }) {
-  const toolsBefore = JSON.stringify(before.tools, null, 2)
-  const toolsAfter = JSON.stringify(after.tools, null, 2)
   return (
-    <div className={css.promptDiffSections}>
-      {before.system !== after.system && (
-        <PromptDiffSection
-          title={t('record.systemPrompt')}
-          before={before.system}
-          after={after.system}
-        />
+    <section className={css.promptSource} data-prompt-source={name}>
+      <h4 className={css.promptSourceTitle}>
+        <code className={css.promptSourceName}>{name}</code>
+        {label !== undefined && <span className={css.promptSourceLabel}>{label}</span>}
+      </h4>
+      {notices.map((notice, index) => (
+        <p className={css.promptSourceNotice} key={index}>{notice}</p>
+      ))}
+      {text !== '' && (
+        <div className={`${css.markdownPayload} ${css.promptSourceText}`}>
+          <MarkdownText text={text} labels={markdownLabels(t)} />
+        </div>
       )}
-      {toolsBefore !== toolsAfter && (
-        <PromptDiffSection
-          title={t('record.tools')}
-          before={toolsBefore}
-          after={toolsAfter}
-        />
+    </section>
+  )
+}
+
+/**
+ * What one SYSTEM record changed, independent of whether the model's route accepts in-history deltas:
+ * the system message by source (or a text diff when it lacks section metadata), then added and removed tools.
+ */
+function SystemPromptUpdate({
+  update,
+  stringWrapping,
+  t,
+}: {
+  update: PromptUpdate
+  stringWrapping: JsonTreeProps['stringWrapping']
+  t: TrajectoryTranslate
+}) {
+  const { message, systemText, added, removed, toolOrderOnly } = update
+  return (
+    <div className={css.promptView}>
+      {message !== undefined && (
+        <PromptUpdateGroup title={t('record.systemUpdates')}>
+          <div className={css.promptGroupBody}>
+            {message.reset && <p className={css.promptSourceCaption}>{t('record.systemUpdateReset')}</p>}
+            {message.notices.map((notice, index) => (
+              <p className={css.promptSourceNotice} key={index}>{notice}</p>
+            ))}
+            {message.changes.map(change => (
+              <PromptSourceSection
+                key={change.name}
+                name={change.name}
+                label={t(`record.systemSection.${change.change}`)}
+                notices={change.notices}
+                text={change.text}
+                t={t}
+              />
+            ))}
+          </div>
+        </PromptUpdateGroup>
       )}
+      {systemText !== undefined && (
+        <PromptUpdateGroup title={t('record.systemUpdates')}>
+          <div className={css.promptGroupBody}>
+            <PromptDiff before={systemText.before} after={systemText.after} />
+          </div>
+        </PromptUpdateGroup>
+      )}
+      {added.length > 0 && (
+        <PromptUpdateGroup title={t('record.toolsAdded')}>
+          <div><ToolCatalogItems tools={added} stringWrapping={stringWrapping} t={t} /></div>
+        </PromptUpdateGroup>
+      )}
+      {removed.length > 0 && (
+        <PromptUpdateGroup title={t('record.toolsRemoved')}>
+          <div><ToolCatalogItems tools={removed} stringWrapping={stringWrapping} t={t} /></div>
+        </PromptUpdateGroup>
+      )}
+      {toolOrderOnly && (
+        <div className={css.promptGroupBody}>
+          <p className={css.promptSourceCaption}>{t('record.toolOrderChanged')}</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Instructions in force per source, combined as if the prompt were rebuilt at this point. After an update the note
+ * explains that the model received them as incremental messages; the initial and a rebuilt prompt were sent as shown.
+ */
+function EffectiveSystemPrompt({
+  sections,
+  updated,
+  t,
+}: {
+  sections: readonly EffectiveSystemSection[]
+  updated: boolean
+  t: TrajectoryTranslate
+}) {
+  return (
+    <div className={css.promptView}>
+      <div className={css.promptGroupBody}>
+        {updated && (
+          <p className={`${css.promptSourceCaption} ${css.promptSourceCaptionStatic}`}>{t('record.effectivePromptNote')}</p>
+        )}
+        {sections.filter(section => section.text !== '').map(section => (
+          <PromptSourceSection key={section.name} name={section.name} text={section.text} t={t} />
+        ))}
+      </div>
     </div>
   )
 }
@@ -1473,14 +1666,16 @@ function ToolOutputBlocks({
   error,
   errorDetail,
   preview,
-  renderImages,
+  renderSlot,
+  loadImage,
 }: {
   blocks: readonly TrajectorySourceBlock[]
   error: boolean
-  /** Failure name and code preserved beside image-only error content. */
+  /** Failure name and code shown only when no recorded text block is non-empty. */
   errorDetail?: string | undefined
   preview: boolean
-  renderImages: RenderMessageImages
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  loadImage: MessageImageLoader
 }) {
   return (
     <div className={[
@@ -1490,12 +1685,13 @@ function ToolOutputBlocks({
     ].filter((value): value is string => value !== undefined).join(' ')}
     >
       {error && errorDetail !== undefined && errorDetail !== ''
+        && !blocks.some(block => block.type === 'text' && block.content !== '')
         && <pre className={css.resultBlockText}>{errorDetail}</pre>}
       {blocks.map((block, index) => (
         block.attachment !== undefined
           ? (
             <div className={css.messageImages} key={index}>
-              {renderImages({ images: [{ attachment: block.attachment }], align: 'start' })}
+              {renderSlot('conversation.trajectory.images', { images: [{ attachment: block.attachment }], align: 'start', loadImage })}
             </div>
           )
           : block.content !== ''
@@ -1513,7 +1709,8 @@ function MarkdownRecordContent({
   thinkingExpanded,
   onThinkingExpandedChange,
   onOpenCall,
-  renderImages,
+  renderSlot,
+  loadImage,
   t,
 }: {
   record: TableRecord
@@ -1522,7 +1719,8 @@ function MarkdownRecordContent({
   thinkingExpanded: boolean
   onThinkingExpandedChange: (expanded: boolean) => void
   onOpenCall: (callId: string) => void
-  renderImages: RenderMessageImages
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  loadImage: MessageImageLoader
   t: TrajectoryTranslate
 }) {
   if (record.cell.sourceBlocks?.length && record.cell.sourceBlocks.every(block =>
@@ -1592,7 +1790,8 @@ function MarkdownRecordContent({
         <RecordAttachments
           blocks={record.cell.sourceBlocks}
           preview={preview}
-          renderImages={renderImages}
+          renderSlot={renderSlot}
+          loadImage={loadImage}
           t={t}
         />
       </div>
@@ -1622,7 +1821,8 @@ function MarkdownRecordContent({
           t={t}
         />
       )}
-      <RecordAttachments blocks={record.cell.sourceBlocks} preview={preview} renderImages={renderImages} t={t} />
+      <RecordAttachments blocks={record.cell.sourceBlocks} preview={preview}
+        renderSlot={renderSlot} loadImage={loadImage} t={t} />
     </div>
   )
 }
@@ -1691,14 +1891,16 @@ function RecordPayload({
   record,
   direction,
   preview = false,
-  renderImages,
+  renderSlot,
+  loadImage,
   stringWrapping,
   t,
 }: {
   record: TableRecord
   direction: 'input' | 'output'
   preview?: boolean
-  renderImages: RenderMessageImages
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  loadImage: MessageImageLoader
   stringWrapping: JsonTreeProps['stringWrapping']
   t: TrajectoryTranslate
 }) {
@@ -1711,7 +1913,7 @@ function RecordPayload({
   const payloadClass = preview ? css.jsonPreview : css.jsonPayload
   const payloadClassName = error ? `${payloadClass} ${css.errorPayload}` : payloadClass
 
-  const json = parseJsonContainer(value)
+  const json = error ? undefined : parseJsonContainer(value)
   const singleTextResult = direction === 'output'
     && record.cell.outputBlocks?.length === 1
     && record.cell.outputBlocks[0]?.type === 'text'
@@ -1739,7 +1941,8 @@ function RecordPayload({
         error={error}
         errorDetail={error ? value : undefined}
         preview={preview}
-        renderImages={renderImages}
+        renderSlot={renderSlot}
+        loadImage={loadImage}
       />
     )
   }
@@ -1994,15 +2197,7 @@ function ProgramOutput({ record, stringWrapping, onOpen, t }: {
     </div>
   )
   return onOpen === undefined
-    ? (
-      <section className={css.programPanel}>
-        <header className={css.overviewHeading}>
-          <span>{t('code.output')}</span>
-          {actions}
-        </header>
-        {body}
-      </section>
-    )
+    ? body
     : <OverviewSection label={t('code.output')} onOpen={onOpen} actions={actions}>{body}</OverviewSection>
 }
 
@@ -2061,15 +2256,78 @@ function OverviewSection({
 }
 
 /**
+ * One record's overview sections: the rendered preview of a markdown record, and otherwise its payload,
+ * result, and schema.
+ * @param props - the record, the wrapping and image seats, its thinking disclosure, and the tab openers.
+ * @returns the sections the overview lists for that record.
+ */
+function RecordOverview({
+  record, renderSlot, loadImage, stringWrapping, thinkingExpanded, onThinkingExpandedChange,
+  onOpenRendered, onOpenInput, onOpenOutput, onOpenSchema, onOpenCall, t,
+}: {
+  record: TableRecord
+  renderSlot: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot']
+  loadImage: MessageImageLoader
+  stringWrapping: JsonTreeProps['stringWrapping']
+  thinkingExpanded: boolean
+  onThinkingExpandedChange: (expanded: boolean) => void
+  onOpenRendered: () => void
+  onOpenInput: () => void
+  onOpenOutput: () => void
+  onOpenSchema: () => void
+  onOpenCall: (callId: string) => void
+  t: TrajectoryTranslate
+}) {
+  if (isMarkdownRecord(record)) {
+    return (
+      <OverviewSection label={t('tab.preview')} onOpen={onOpenRendered}>
+        <MarkdownRecordContent
+          record={record}
+          renderSlot={renderSlot}
+          loadImage={loadImage}
+          rendered
+          preview
+          thinkingExpanded={thinkingExpanded}
+          onThinkingExpandedChange={onThinkingExpandedChange}
+          onOpenCall={onOpenCall}
+          t={t}
+        />
+      </OverviewSection>
+    )
+  }
+  return (
+    <>
+      {record.cell.inputDetail && (
+        <OverviewSection label={t('tab.payload')} onOpen={onOpenInput}>
+          <RecordPayload record={record} direction="input" preview renderSlot={renderSlot} loadImage={loadImage}
+            stringWrapping={stringWrapping} t={t} />
+        </OverviewSection>
+      )}
+      {record.cell.outputDetail && (
+        <OverviewSection label={t('tab.result')} onOpen={onOpenOutput}>
+          <RecordPayload record={record} direction="output" preview renderSlot={renderSlot} loadImage={loadImage}
+            stringWrapping={stringWrapping} t={t} />
+        </OverviewSection>
+      )}
+      <OverviewSection label={t('tab.schema')} onOpen={onOpenSchema}>
+        <RecordSchema record={record} preview stringWrapping={stringWrapping} t={t} />
+      </OverviewSection>
+    </>
+  )
+}
+
+/**
  * Render trajectory events as a dense ledger with turn and step separators.
  * Clicking ledger whitespace clears the active record or request selection.
  * @param props - Grouped trajectory data and whole-ledger fold state.
  * @returns The ledger and an optional local record inspector.
  */
 export function TrajectoryTable({
+  watchToolResult,
   t,
   stringWrapping,
-  renderImages,
+  renderSlot,
+  loadImage,
   requestNumbers: sessionRequestNumbers,
   turns,
   streamingCells = [],
@@ -2089,7 +2347,10 @@ export function TrajectoryTable({
   onToggleTurn,
   collapsedAssistants,
   onToggleAssistant,
+  collapsedTools,
+  onToggleTool,
   inspectCallId = null,
+  inspectRequest = null,
   onInspectApplied,
 }: TrajectoryTableProps) {
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null)
@@ -2102,6 +2363,7 @@ export function TrajectoryTable({
   const detailsResizeDrag = useRef<DetailsResizeDrag | null>(null)
   const appliedRecordSelection = useRef<TrajectoryTableProps['recordSelection']>(null)
   const appliedRecordFocus = useRef<TrajectoryTableProps['recordFocus']>(null)
+  const appliedRequestFocus = useRef<TrajectoryTableProps['inspectRequest']>(null)
   const tabHistory = useRef<Set<DetailTab>>(new Set(['overview']))
   const rootRef = useRef<HTMLDivElement>(null)
   const tablePaneRef = useRef<HTMLDivElement>(null)
@@ -2128,16 +2390,28 @@ export function TrajectoryTable({
   const selected = selectedTemplate === undefined
     ? undefined
     : currentRecord(selectedTemplate)
+  const resultSeq = activeTab === 'output' ? selected?.cell.resultSeq : undefined
+  const [liveResult, setLiveResult] = useState<{ seq: number; owner: WatchToolResult; value: JsonValue | undefined }>()
+  useEffect(() => {
+    setLiveResult(undefined)
+    if (resultSeq === undefined || watchToolResult === undefined) return
+    let active = true
+    const dispose = watchToolResult(resultSeq, (value) => {
+      if (active) setLiveResult({ seq: resultSeq, owner: watchToolResult, value })
+    })
+    return () => { active = false; dispose() }
+  }, [resultSeq, watchToolResult])
+  const resultValue = liveResult?.seq === resultSeq && liveResult?.owner === watchToolResult ? liveResult?.value : undefined
   const selectedProgram = selected === undefined ? undefined : codeProgram(selected.cell)
   const thinkingExpanded = thinkingDisclosure?.recordId === selectedRecordId
     ? thinkingDisclosure.expanded
     : selected?.cell.kind === 'message'
       && Boolean(selected.cell.thinkingDetail?.trim())
-  const setThinkingExpanded = (expanded: boolean) => {
+  const setThinkingExpanded = useCallback((expanded: boolean) => {
     if (selectedRecordId !== null) {
       setThinkingDisclosure({ recordId: selectedRecordId, expanded })
     }
-  }
+  }, [selectedRecordId])
   const selectedIndex = selected?.cell.index ?? null
   useEffect(() => {
     onSelectedIndexChange?.(selectedIndex)
@@ -2158,10 +2432,13 @@ export function TrajectoryTable({
     const turnRecords = collapsedTurns.size === 0
       ? allRecords
       : collapseTurnRecords(allRecords, collapsedTurns, requestGroups, t)
-    return collapsedAssistants.size === 0
+    const assistantRecords = collapsedAssistants.size === 0
       ? turnRecords
-      : collapseAssistantRecords(turnRecords, collapsedAssistants, t)
-  }, [allRecords, collapsedAssistants, collapsedTurns, requestGroups, searchMatchIndexes, t])
+      : collapseCallRecords(turnRecords, collapsedAssistants, 'assistant', t)
+    return collapsedTools.size === 0
+      ? assistantRecords
+      : collapseCallRecords(assistantRecords, collapsedTools, 'tool', t)
+  }, [allRecords, collapsedAssistants, collapsedTools, collapsedTurns, requestGroups, searchMatchIndexes, t])
   const projectedVirtualRows = useMemo(
     () => groupTrajectoryVirtualRows(records),
     [records],
@@ -2239,10 +2516,12 @@ export function TrajectoryTable({
   const selectedPrompt = selected?.cell.kind === 'system'
     ? selected.cell.promptDetail
     : undefined
-  const selectedPreviousPrompt = selected?.cell.kind === 'system'
-    ? selected.cell.previousPromptDetail
-    : undefined
   const selectedSystemPrompt = selectedPrompt?.system ?? selected?.cell.systemPromptDetail
+  const selectedPromptUpdate = selected?.cell.kind === 'system'
+    ? promptUpdate(selected.cell)
+    : undefined
+  const selectedSections = selectedPrompt?.sections
+    ?? (selected?.cell.kind === 'system' ? selected.cell.systemSectionsDetail : undefined)
   const promptSelected = selectedSystemPrompt !== undefined
   const selectedState = selected === undefined ? undefined : stateOf(selected)
   const selectedRequestInfo = selectedRequest === null
@@ -2257,7 +2536,7 @@ export function TrajectoryTable({
     ), [allRecords, selectedRequestInfo])
   const selectedRequestRecords = selectedRequestRecordTemplates.map(currentRecord)
   const selectedRequestAssistant = selectedRequestRecords.find(
-    record => record.cell.kind === 'message',
+    record => record.cell.kind === 'message' && record.cell.requestOnly !== true,
   )
   const selectedRequestAnchor = selectedRequestAssistant ?? selectedRequestRecords[0]
   const selectedRequestNumber = selectedRequestInfo?.number
@@ -2337,12 +2616,20 @@ export function TrajectoryTable({
       '--trajectory-tool-request-width': `calc(58cqw - ${toolRequestOffset}px)`,
     }
 
-  const activateTab = (tab: DetailTab) => {
+  const activateTab = useCallback((tab: DetailTab) => {
     setCodeWrappingOnOpen(stringWrapping?.getDefault() ?? false)
     tabHistory.current.delete(tab)
     tabHistory.current.add(tab)
     setActiveTab(tab)
-  }
+  }, [stringWrapping])
+
+  const openOptionsTab = useCallback(() => { activateTab('options') }, [activateTab])
+  const openUsageTab = useCallback(() => { activateTab('usage') }, [activateTab])
+  const openTimingTab = useCallback(() => { activateTab('timing') }, [activateTab])
+  const openInputTab = useCallback(() => { activateTab('input') }, [activateTab])
+  const openOutputTab = useCallback(() => { activateTab('output') }, [activateTab])
+  const openRenderedTab = useCallback(() => { activateTab('rendered') }, [activateTab])
+  const openSchemaTab = useCallback(() => { activateTab('schema') }, [activateTab])
 
   const clearInspectorSelection = () => {
     setSelectedRecordId(null)
@@ -2387,18 +2674,29 @@ export function TrajectoryTable({
       : trajectoryRecordId(record.cell)
   }, [allRecords, recordFocus])
 
-  const selectRequest = (
+  const selectRequest = useCallback((
     request: SelectedRequest,
     tab: 'overview' | 'timing' = 'overview',
   ) => {
     setSelectedRecordId(null)
     setSelectedRequest(request)
     activateTab(tab)
-  }
+  }, [activateTab])
 
-  const openRecordSummary = (target: TableRecord) => {
+  const openRecordSummary = useCallback((target: TableRecord) => {
     const targetAt = allRecords.findIndex(record => record.cell.index === target.cell.index)
     if (target.turn !== null && collapsedTurns.has(target.turn)) onToggleTurn(target.turn)
+    if (target.cell.kind === 'subtool') {
+      for (let i = targetAt - 1; i >= 0; i--) {
+        const candidate = allRecords[i]
+        if (candidate === undefined || candidate.cell.kind === 'subtool') continue
+        if (candidate.cell.kind === 'tool') {
+          const toolId = trajectoryRecordId(candidate.cell)
+          if (collapsedTools.has(toolId)) onToggleTool(toolId)
+        }
+        break
+      }
+    }
     if (target.cell.kind === 'tool' || target.cell.kind === 'subtool') {
       for (let i = targetAt - 1; i >= 0; i--) {
         const candidate = allRecords[i]
@@ -2412,12 +2710,51 @@ export function TrajectoryTable({
     setSelectedRequest(null)
     setSelectedRecordId(trajectoryRecordId(target.cell))
     activateTab('overview')
-  }
+  }, [activateTab, allRecords, collapsedAssistants, collapsedTools, collapsedTurns, onToggleAssistant, onToggleTool, onToggleTurn])
 
-  const openCallSummary = (callId: string) => {
+  const openCallSummary = useCallback((callId: string) => {
     const target = allRecords.find(record => record.cell.callId === callId)
     if (target !== undefined) openRecordSummary(target)
+  }, [allRecords, openRecordSummary])
+
+  const openRequestTiming = useCallback(() => {
+    if (selectedAssistantRequestInfo !== undefined) {
+      selectRequest({ identity: requestIdentity(selectedAssistantRequestInfo) }, 'timing')
+    }
+  }, [selectRequest, selectedAssistantRequestInfo])
+
+  const expandSummary = (record: TableRecord, kind: NonNullable<TableRecord['collapsedSummaryKind']>) => {
+    switch (kind) {
+      case 'turn':
+        if (record.turn !== null) onToggleTurn(record.turn)
+        return
+      case 'tool':
+        onToggleTool(trajectoryRecordId(record.cell))
+        return
+      case 'assistant':
+        onToggleAssistant(trajectoryRecordId(record.cell))
+        return
+      default:
+        assertNever(kind)
+    }
   }
+
+  // Cross-view request handoff: select the requested model request and
+  // scroll to its first record. A request whose record has not rendered yet
+  // stays pending; `allRecords` in the deps retries as the history window grows.
+  useEffect(() => {
+    if (inspectRequest === null || appliedRequestFocus.current === inspectRequest) return
+    const request = sessionRequestNumbers?.find(candidate =>
+      candidate.purpose !== 'compaction' && candidate.turn === inspectRequest.turn && candidate.step === inspectRequest.step)
+    const firstIndex = request === undefined ? undefined : requestBoundaries.get(requestKey(request.turn, request.group))
+    const first = allRecords.find(record => record.cell.index === firstIndex)
+    if (request === undefined || first === undefined) return
+    appliedRequestFocus.current = inspectRequest
+    if (request.turn !== null && collapsedTurns.has(request.turn)) onToggleTurn(request.turn)
+    selectRequest({ identity: requestIdentity(request) })
+    pendingScrollRecordId.current = trajectoryRecordId(first.cell)
+    onInspectApplied?.()
+  }, [inspectRequest, sessionRequestNumbers, requestBoundaries, allRecords, collapsedTurns, onToggleTurn, onInspectApplied])
 
   // Cross-view inspect handoff: resolve the requested call to its record,
   // open its summary, and remember the row to scroll once the un-collapsed
@@ -2666,7 +3003,8 @@ export function TrajectoryTable({
                 t={t}
               >
                 {({ displayText, listDisplayText, resultText, toolCallOnly, toolCallText }) => {
-                  const isCollapsedSummary = record.collapsedSummary !== undefined
+                  const summaryKind = record.collapsedSummaryKind
+                  const isCollapsedSummary = summaryKind !== undefined
                   const isRequestOnly = record.cell.requestOnly === true
                   const isInitialSystem = record.cell.kind === 'system'
                 && record.cell.index === allRecords[0]?.cell.index
@@ -2704,9 +3042,7 @@ export function TrajectoryTable({
                       aria-rowindex={position + 1 + historyRowOffset}
                       aria-label={isCollapsedSummary
                         ? t('request.collapsedSummary', {
-                          kind: t(record.collapsedSummaryKind === 'turn'
-                            ? 'request.collapsedTurn'
-                            : 'request.collapsedAssistant'),
+                          kind: t(COLLAPSED_SUMMARY_LABEL_KEY[summaryKind]),
                           summary: record.collapsedSummary,
                         })
                         : isRequestOnly
@@ -2738,11 +3074,7 @@ export function TrajectoryTable({
                       onClick={isRequestOnly || singleToolNotice
                         ? undefined
                         : isCollapsedSummary
-                          ? () => {
-                            if (record.collapsedSummaryKind === 'turn' && record.turn !== null) {
-                              onToggleTurn(record.turn)
-                            } else onToggleAssistant(trajectoryRecordId(record.cell))
-                          }
+                          ? () => { expandSummary(record, summaryKind) }
                           : () => { selectRecord(record.cell.index) }}
                       onDoubleClick={(event) => {
                         if (isCollapsedSummary || isRequestOnly || singleToolNotice) return
@@ -2773,9 +3105,7 @@ export function TrajectoryTable({
                         if (event.key !== 'Enter' && event.key !== ' ') return
                         event.preventDefault()
                         if (isCollapsedSummary) {
-                          if (record.collapsedSummaryKind === 'turn' && record.turn !== null) {
-                            onToggleTurn(record.turn)
-                          } else onToggleAssistant(trajectoryRecordId(record.cell))
+                          expandSummary(record, summaryKind)
                           return
                         }
                         selectRecord(record.cell.index)
@@ -3092,7 +3422,7 @@ export function TrajectoryTable({
             id="trajectory-detail-panel"
             className={activeTab === 'overview'
               ? `${css.detailBody} ${css.detailBodySummary}`
-              : selectedProgram !== undefined && (activeTab === 'input' || activeTab === 'output')
+              : selectedProgram !== undefined && activeTab === 'input'
                 ? `${css.detailBody} ${css.detailBodyProgram}`
                 : css.detailBody}
             role="tabpanel"
@@ -3150,15 +3480,19 @@ export function TrajectoryTable({
                   )}
                   {selectedRequestInfo.error !== undefined && (
                     <div>
-                      <dt>{t('details.error')}</dt>
-                      <dd className={css.error}>{requestErrorMessage(selectedRequestInfo, t)}</dd>
+                      <dt>{t(selectedRequestState !== 'error' && selectedRequestInfo.retry !== undefined
+                        ? 'details.lastAttemptError'
+                        : 'details.error')}</dt>
+                      <dd className={selectedRequestState === 'error' ? css.error : undefined}>
+                        {requestErrorMessage(selectedRequestInfo, t)}
+                      </dd>
                     </div>
                   )}
                   {selectedRequestInfo.retry !== undefined && (
                     <div>
                       <dt>{t('details.retry')}</dt>
                       <dd>
-                        {t('details.scheduled')} {selectedRequestInfo.maxRetries === undefined
+                        {selectedRequestInfo.maxRetries === undefined
                           ? selectedRequestInfo.retry
                           : t('request.retryProgress', {
                             retry: selectedRequestInfo.retry,
@@ -3200,14 +3534,14 @@ export function TrajectoryTable({
                 </dl>
                 <div className={css.overviewSections}>
                   {selectedRequestOptions !== undefined && (
-                    <OverviewSection label={t('tab.options')} onOpen={() => { activateTab('options') }}>
+                    <OverviewSection label={t('tab.options')} onOpen={openOptionsTab}>
                       <RequestOptions options={selectedRequestOptions} preview stringWrapping={stringWrapping} t={t} />
                     </OverviewSection>
                   )}
-                  <OverviewSection label={t('tab.usage')} onOpen={() => { activateTab('usage') }}>
+                  <OverviewSection label={t('tab.usage')} onOpen={openUsageTab}>
                     <UsageRows usage={selectedRequestUsage} t={t} />
                   </OverviewSection>
-                  <OverviewSection label={t('tab.timing')} onOpen={() => { activateTab('timing') }}>
+                  <OverviewSection label={t('tab.timing')} onOpen={openTimingTab}>
                     <RequestTiming
                       assistant={selectedRequestAssistant}
                       anchor={selectedRequestAnchor}
@@ -3237,23 +3571,26 @@ export function TrajectoryTable({
                 t={t}
               />
             )}
-            {selectedPrompt !== undefined
-              && selectedPreviousPrompt !== undefined
-              && activeTab === 'diff' && (
-              <SystemPromptDiff
-                before={selectedPreviousPrompt}
-                after={selectedPrompt}
-                t={t}
-              />
+            {selectedPromptUpdate !== undefined && activeTab === 'update' && (
+              <SystemPromptUpdate update={selectedPromptUpdate} stringWrapping={stringWrapping} t={t} />
             )}
             {promptSelected && activeTab === 'system-prompt' && (
-              selectedSystemPrompt === ''
+              // Per-source instructions decide emptiness when known: a text-less update can leave sources in force.
+              (selectedSections === undefined ? selectedSystemPrompt === '' : selectedSections.every(section => section.text === ''))
                 ? <p className={css.noPayload}>{t('record.systemPromptMissing')}</p>
-                : (
-                  <div className={`${css.markdownPayload} ${css.systemPrompt}`}>
-                    <MarkdownText text={selectedSystemPrompt} labels={markdownLabels(t)} />
-                  </div>
-                )
+                : selectedSections === undefined
+                  ? (
+                    <div className={`${css.markdownPayload} ${css.systemPrompt}`}>
+                      <MarkdownText text={selectedSystemPrompt} labels={markdownLabels(t)} />
+                    </div>
+                  )
+                  : (
+                    <EffectiveSystemPrompt
+                      sections={selectedSections}
+                      updated={selected !== undefined && deliveredIncrementally(selected.cell)}
+                      t={t}
+                    />
+                  )
             )}
             {selectedPrompt !== undefined && activeTab === 'tools' && (
               <ToolCatalog tools={selectedPrompt.tools} stringWrapping={stringWrapping} t={t} />
@@ -3289,7 +3626,8 @@ export function TrajectoryTable({
                   >
                     <MarkdownRecordContent
                       record={selected}
-                      renderImages={renderImages}
+                      renderSlot={renderSlot}
+                      loadImage={loadImage}
                       rendered
                       thinkingExpanded={thinkingExpanded}
                       onThinkingExpandedChange={setThinkingExpanded}
@@ -3405,57 +3743,26 @@ export function TrajectoryTable({
                       <>
                         <ProgramInput key={`preview:${selectedRecordId}`} program={selectedProgram}
                           initialWrapped={codeWrappingOnOpen}
-                          stringWrapping={stringWrapping} onOpen={() => { activateTab('input') }} t={t} />
+                          stringWrapping={stringWrapping} onOpen={openInputTab} t={t} />
                         <ProgramOutput record={selected} stringWrapping={stringWrapping}
-                          onOpen={() => { activateTab('output') }} t={t} />
+                          onOpen={openOutputTab} t={t} />
                       </>
                     )
-                    : isMarkdownRecord(selected)
-                      ? (
-                        <>
-                          <OverviewSection label={t('tab.preview')} onOpen={() => { activateTab('rendered') }}>
-                            <MarkdownRecordContent
-                              record={selected}
-                              renderImages={renderImages}
-                              rendered
-                              preview
-                              thinkingExpanded={thinkingExpanded}
-                              onThinkingExpandedChange={setThinkingExpanded}
-                              onOpenCall={openCallSummary}
-                              t={t}
-                            />
-                          </OverviewSection>
-                        </>
-                      )
-                      : (
-                        <>
-                          {selected.cell.inputDetail && (
-                            <OverviewSection label={t('tab.payload')} onOpen={() => { activateTab('input') }}>
-                              <RecordPayload record={selected} direction="input" preview renderImages={renderImages} stringWrapping={stringWrapping} t={t} />
-                            </OverviewSection>
-                          )}
-                          {selected.cell.outputDetail && (
-                            <OverviewSection label={t('tab.result')} onOpen={() => { activateTab('output') }}>
-                              <RecordPayload record={selected} direction="output" preview renderImages={renderImages} stringWrapping={stringWrapping} t={t} />
-                            </OverviewSection>
-                          )}
-                          <OverviewSection label={t('tab.schema')} onOpen={() => { activateTab('schema') }}>
-                            <RecordSchema record={selected} preview stringWrapping={stringWrapping} t={t} />
-                          </OverviewSection>
-                        </>
-                      )}
+                    : <RecordOverview record={selected} renderSlot={renderSlot} loadImage={loadImage}
+                      stringWrapping={stringWrapping} thinkingExpanded={thinkingExpanded}
+                      onThinkingExpandedChange={setThinkingExpanded} onOpenRendered={openRenderedTab}
+                      onOpenInput={openInputTab} onOpenOutput={openOutputTab} onOpenSchema={openSchemaTab}
+                      onOpenCall={openCallSummary} t={t} />}
                   {selectedAssistantRequestTarget !== undefined && (
                     <OverviewSection
                       label={t('timing.request')}
-                      onOpen={() => {
-                        selectRequest(selectedAssistantRequestTarget, 'timing')
-                      }}
+                      onOpen={openRequestTiming}
                     >
                       <RecordTiming record={selected} preview t={t} />
                     </OverviewSection>
                   )}
                   {(selected.cell.kind === 'tool' || selected.cell.kind === 'subtool') && (
-                    <OverviewSection label={t('tab.timing')} onOpen={() => { activateTab('timing') }}>
+                    <OverviewSection label={t('tab.timing')} onOpen={openTimingTab}>
                       <RecordTiming record={selected} preview t={t} />
                     </OverviewSection>
                   )}
@@ -3465,7 +3772,8 @@ export function TrajectoryTable({
             {!promptSelected && selected !== undefined && activeTab === 'rendered' && (
               <MarkdownRecordContent
                 record={selected}
-                renderImages={renderImages}
+                renderSlot={renderSlot}
+                loadImage={loadImage}
                 rendered
                 thinkingExpanded={thinkingExpanded}
                 onThinkingExpandedChange={setThinkingExpanded}
@@ -3476,7 +3784,8 @@ export function TrajectoryTable({
             {!promptSelected && selected !== undefined && activeTab === 'raw' && (
               <MarkdownRecordContent
                 record={selected}
-                renderImages={renderImages}
+                renderSlot={renderSlot}
+                loadImage={loadImage}
                 rendered={false}
                 thinkingExpanded={thinkingExpanded}
                 onThinkingExpandedChange={setThinkingExpanded}
@@ -3489,15 +3798,36 @@ export function TrajectoryTable({
             )}
             {!promptSelected && selected !== undefined && activeTab === 'input' && (
               selectedProgram === undefined
-                ? <RecordPayload record={selected} direction="input" renderImages={renderImages} stringWrapping={stringWrapping} t={t} />
+                ? <RecordPayload record={selected} direction="input" renderSlot={renderSlot} loadImage={loadImage} stringWrapping={stringWrapping} t={t} />
                 : <ProgramInput key={`input:${selectedRecordId}`} program={selectedProgram}
                   initialWrapped={codeWrappingOnOpen}
                   stringWrapping={stringWrapping} t={t} />
             )}
             {!promptSelected && selected !== undefined && activeTab === 'output' && (
-              selectedProgram === undefined
-                ? <RecordPayload record={selected} direction="output" renderImages={renderImages} stringWrapping={stringWrapping} t={t} />
-                : <ProgramOutput record={selected} stringWrapping={stringWrapping} t={t} />
+              selected.cell.kind === 'tool' || selected.cell.kind === 'subtool'
+                ? <div className={css.resultSections}>
+                  <section className={css.resultSection} aria-label={t('record.rawResult')}>
+                    <header className={css.overviewHeading}>
+                      <h3 className={css.resultTitle}>{t('record.rawResult')}</h3>
+                    </header>
+                    {resultValue === undefined
+                      ? <p className={css.noPayload}>{t(stateOf(selected) === 'running' ? 'code.running' : 'record.rawResultUnavailable')}</p>
+                      : resultValue !== null && typeof resultValue === 'object'
+                        ? <JsonTree data={resultValue} label={t('record.resultJson')}
+                          labels={jsonTreeLabels(t)} stringWrapping={stringWrapping}
+                          collapsedStringLines={12} className={css.jsonPayload} />
+                        : <pre className={css.programOutput}>{JSON.stringify(resultValue)}</pre>}
+                  </section>
+                  <section className={css.resultSection} aria-label={t('record.renderedResult')}>
+                    <header className={css.overviewHeading}>
+                      <h3 className={css.resultTitle}>{t('record.renderedResult')}</h3>
+                    </header>
+                    {selectedProgram === undefined
+                      ? <RecordPayload record={selected} direction="output" renderSlot={renderSlot} loadImage={loadImage} stringWrapping={stringWrapping} t={t} />
+                      : <ProgramOutput record={selected} stringWrapping={stringWrapping} t={t} />}
+                  </section>
+                </div>
+                : <RecordPayload record={selected} direction="output" renderSlot={renderSlot} loadImage={loadImage} stringWrapping={stringWrapping} t={t} />
             )}
             {!promptSelected && selected !== undefined && activeTab === 'schema' && (
               <RecordSchema record={selected} stringWrapping={stringWrapping} t={t} />

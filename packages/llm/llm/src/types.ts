@@ -5,8 +5,9 @@
  */
 
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import type { MessageId, ToolCallId, ProviderRequestId, ReasoningEffortId } from './brand.ts'
+import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
+import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
+import type { MessageId, ToolCallId, ProviderRequestId, ProviderTraceId, ReasoningEffortId } from './brand.ts'
 import type { Message, UserMessage } from './message.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -21,6 +22,12 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'llm/adapters-updated'(): void
+    /**
+     * A provider's advertised models or display metadata changed; consumers reload `listModels()`.
+     * @mode emit
+     * @param provider - route whose model catalog changed.
+     */
+    'llm/models-updated'(provider: string): void
   }
 }
 
@@ -28,14 +35,18 @@ export type {
   AssistantMessage,
   DeveloperMessage,
   AssistantProviderMetadata,
+  ContextFormed,
   Message,
   MessageSource,
   MessageSourceMap,
   ModelMessageSource,
+  SystemMessage,
   ToolMessageSource,
   ToolResultMessage,
   UserMessage,
 } from './message.ts'
+export type { AssistantStreamRecord } from './assistant-stream.ts'
+export type { LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
 
 /** Serializable provider or transport failure facts; policy decides whether they are retryable. */
 export interface LlmFailure {
@@ -49,6 +60,8 @@ export interface LlmFailure {
   readonly providerRetryAfterMs?: number
   /** Opaque provider-issued request identifier for diagnostics. */
   readonly requestId?: ProviderRequestId
+  /** Opaque provider-issued trace identifier for diagnostics; a response can carry it without a request identifier. */
+  readonly traceId?: ProviderTraceId
   /**
    * With code `IMAGE_OFFLOAD_REQUIRED`: how many more of the oldest retained
    * image occurrences the route needs offloaded before the same request fits
@@ -156,7 +169,11 @@ export type ContentBlock = ContentBlockMap[ContentBlockType]
 export interface FinishReasonMap {
   'stop': { kind: 'stop' }
   'tool-calls': { kind: 'tool-calls' }
-  'max-tokens': { kind: 'max-tokens' }
+  /**
+   * The response reached its output cap. `maxTokens` is the cap the adapter received when `LlmRuntime`
+   * lowered it below the request's `maxTokens` to fit the context window; absent when it sent the request's cap.
+   */
+  'max-tokens': { kind: 'max-tokens'; maxTokens?: number }
   'aborted': { kind: 'aborted'; failure: LlmFailure }
   'error': { kind: 'error'; failure: LlmFailure }
 }
@@ -190,14 +207,14 @@ export interface TokenUsage {
 
 /**
  * Request price of one ordered image occurrence under one exact model route's
- * request projection. Every occurrence resolves to the pair the wire actually
- * carries: provider visual tokens for a retained image, plus the model-visible
+ * request projection. The adapter estimates the visual tokens for a retained
+ * image from provider rules or a heuristic and supplies the model-visible
  * text sent with or instead of it (request-preview handle, offload placeholder,
- * or text-only substitution). The caller prices `text` with its own text
- * estimator so provider pricing never fixes a text tokenization.
+ * or text-only substitution). The caller adds its own estimate for this text
+ * to the estimated visual tokens.
  */
 export interface LlmImageRequestPrice {
-  /** Provider visual tokens for the retained request image; 0 when only text represents this occurrence. */
+  /** Estimated visual tokens for a retained image, or 0 when only text represents this occurrence. */
   visualTokens: number
   /** Model-visible text sent for this occurrence, to be priced by the caller's text estimator. */
   text: string
@@ -263,8 +280,26 @@ export interface LlmConfigurableProvider {
    * from outside.
    */
   declared?: boolean
+  /**
+   * Route endpoint the adapter uses when the profile sets no `baseURL`; the
+   * adapter may still send an individual model to that model's own endpoint.
+   * Absent when the route has no fixed endpoint.
+   */
+  defaultBaseURL?: string
+  /** Environment variables used to construct a provider endpoint; absent when none are reported. */
+  baseURLEnv?: readonly string[]
+  /** Authentication the adapter performs when the profile names no credential reference; absent when it reports none. */
+  nativeAuth?: LlmNativeAuth
   /** Configuration diagnostic for repair; unaffected models may remain serviceable. */
   error?: string
+}
+
+/** Authentication a provider route performs without a credential reference in its profile. */
+export interface LlmNativeAuth {
+  /** Environment variables the route's authentication reads, in lookup order; empty when it reads none. */
+  env: readonly string[]
+  /** Whether a stored OAuth sign-in can authenticate the route. */
+  oauth: boolean
 }
 
 /**
@@ -326,6 +361,20 @@ export interface LlmDiscoveredModel {
   inputModalities?: readonly ModelModality[]
 }
 
+/**
+ * Emphasis of a model badge: `neutral` states a plain fact, `info` highlights
+ * the model, `success` marks a benefit, and `warning` asks for attention.
+ */
+export type LlmModelBadgeTone = 'neutral' | 'info' | 'success' | 'warning'
+
+/** Short provider-authored label a selector shows beside one advertised model name. */
+export interface LlmModelBadge {
+  /** One literal, or translations keyed by lowercase language id with a required English entry. */
+  text: LocalizedText
+  /** Emphasis of the label. */
+  tone: LlmModelBadgeTone
+}
+
 /** One adapter-discovered model; catalog membership is advisory, not request validation. */
 export interface LlmModelInfo {
   /** Provider route that owns this model entry. */
@@ -338,6 +387,11 @@ export interface LlmModelInfo {
   description?: string
   /** Accepted request modalities; absent means unknown, while an explicit omission is negative capability. */
   inputModalities?: readonly ModelModality[]
+  /**
+   * Selector label advertised by catalog discovery; exact-route resolution
+   * omits it, and no model request or Session event carries it.
+   */
+  badge?: LlmModelBadge
 }
 
 /** Provider-owned context capacity for one exact provider/model route. */
@@ -378,7 +432,7 @@ export interface LlmReasoningEffortInfo {
 
 /** Selectable reasoning efforts for one exact provider/model route. */
 export interface LlmModelReasoningInfo {
-  /** Supported efforts in adapter-preferred display order. */
+  /** Supported efforts from least to greatest selectable reasoning effort, not predicted token use or latency. */
   efforts: readonly LlmReasoningEffortInfo[]
   /**
    * Adapter-configured default materialized into requests when callers omit
@@ -388,10 +442,10 @@ export interface LlmModelReasoningInfo {
 }
 
 /**
- * How a model applies a system prompt that changes mid-conversation.
- * `'in-history'`: the model reads the latest `system` message at any position
- * of `messages` as the complete effective system prompt, so a changed prompt
- * can follow the cached history instead of rewriting message 0.
+ * Whether a model accepts native system updates within conversation history.
+ * `'in-history'` preserves later system messages as additions or explicit
+ * supersession notices. Without it, the adapter uses its supported prompt or
+ * reminder format. This capability does not select system-section admission.
  */
 export type SystemPromptUpdate = 'in-history'
 
@@ -461,6 +515,13 @@ export type StreamChunk =
     reason: FinishReason
     /** Replay metadata for a successful response; see {@link ReplayEnvelope}. */
     replayState?: ReplayEnvelope
+    /**
+     * Opaque provider-issued request identifier of a successful response, for diagnostics.
+     * An `error` or `aborted` finish carries its identifiers in `reason.failure`.
+     */
+    requestId?: ProviderRequestId
+    /** Opaque provider-issued trace identifier of a successful response, for diagnostics. */
+    traceId?: ProviderTraceId
   }
 
 /**
@@ -507,8 +568,17 @@ export interface ToolHistory {
   }[]
 }
 
-/** A single model request, fully assembled. */
-export interface GenerateOptions {
+/** Auxiliary request purposes declared by their producer packages. */
+export interface LlmRequestPurposeMap {}
+
+/** Declared auxiliary request purpose; ordinary conversation requests leave it absent. */
+export type LlmRequestPurpose = Extract<keyof LlmRequestPurposeMap, string>
+
+/**
+ * A single model request, fully assembled.
+ * @typeParam Purpose - declared purpose keys for callers; forwarding adapters may accept `string`.
+ */
+export interface GenerateOptions<Purpose extends string = LlmRequestPurpose> {
   /** Registered provider route selecting the adapter instance. */
   provider: string
   model: string
@@ -546,8 +616,10 @@ export interface GenerateOptions {
   sessionId?: Branded<'SessionId'>
   /**
    * Provider-neutral classification for an auxiliary model call. Adapters may
-   * map the purpose to model-hidden transport metadata or purpose-specific
-   * generation policy. Ordinary conversation requests leave it unset.
+   * map the purpose to model-hidden transport metadata. Ordinary conversation
+   * requests leave it unset.
    */
-  purpose?: 'compaction' | 'session-title'
+  purpose?: Purpose
 }
+
+export type { MessageId, ToolCallId, ProviderRequestId, ProviderTraceId, LlmAttemptId, ReasoningEffortId } from './brand.ts'

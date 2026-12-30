@@ -1,22 +1,13 @@
 /**
- * Trigger candidate menu: renders the InputTriggerService menu store into the
- * conversation.input.overlay anchor. Closed state renders null (the overlay
- * slot stays mounted); groups render in roster order under localized title
- * rows. A pending group keeps showing the items it already had (the reducer
- * retains them across a query refinement) and falls back to two skeleton
- * rows only while it has none; pointer picks route back through
- * the service (combobox pattern — focus never leaves the textarea, so rows
- * are mousedown-handled and the highlight is exposed via
- * aria-activedescendant on the listbox). A row reads title, then the
- * command-name alias when the title is not the name in another letter case
- * (a localized title), then the description right-aligned. A source publishing crumbs gets a breadcrumb
- * header pinned above the scrolling list.
+ * Keeps editor focus during pointer picks. Pending groups retain previous results and show placeholders
+ * only when empty. Closing the menu leaves its overlay mounted.
+ * @see [Keyboard and mouse](../../README.md#keyboard-and-mouse)
  */
-import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import clsx from 'clsx'
-import { IconChevronRightOutlineRegular, ReferenceIconRegular, useAnchoredMaxHeight } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { IconChevronRightOutlineRegular, ReferenceIconRegular, useAnchoredMaxHeight } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './MenuView.module.css'
 import type { MenuViewInjected } from './slots.ts'
 import type { MenuKey } from './locales.ts'
@@ -81,10 +72,10 @@ export function MenuView({ menu, headers, onPick, onCrumb, onHover, onDismiss, t
   useEffect(() => {
     if (!state.open) return
     const onPointerDown = (ev: PointerEvent): void => {
-      if (!(ev.target instanceof Node)) return
-      if (listRef.current?.contains(ev.target)) return
+      const target = ev.target as Node
+      if (listRef.current?.contains(target)) return
       const composerCard = listRef.current?.closest('[data-composer-card]')
-      if (composerCard?.contains(ev.target)) return
+      if (composerCard?.contains(target)) return
       onDismiss()
     }
     document.addEventListener('pointerdown', onPointerDown, true)

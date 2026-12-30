@@ -1,7 +1,7 @@
 /** Shared configuration forms and their Host describe mirror. */
 import type { Context } from '@deepseek-ai/cordis'
-// Type-only: the ctx.remote merge, the fixed Host facts, and the carrier's
-// `connection/reset` lifecycle event, all through the assembly package.
+// Type-only: the ctx.remote merge and the carrier's `connection/reset`
+// lifecycle event, all through the assembly package.
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 // Type-only pair supplying `$on` and its key face without dragging a build
 // artifact into the Host graph (rationale beside the same pair in
@@ -13,8 +13,9 @@ import { ConfigForms } from './config-form.ts'
 import { SettingsDescribeMirror } from './settings-mirror.ts'
 
 export type {
-  SettingsLauncherOwnerProps, SettingsGeneralItemOwnerProps, SettingsHeaderOwnerProps, SettingsOnboardingOwnerProps,
-  SettingsPluginsTabOwnerProps, SettingsSectionOwnerProps, SettingsTriggerOwnerProps,
+  SettingsLauncherOwnerProps, SettingsGeneralItemOwnerProps, SettingsGeneralGroupOwnerProps, SettingsGeneralGroupItemSlot,
+  SettingsHeaderOwnerProps, SettingsOnboardingOwnerProps, SettingsNoticeOwnerProps, SettingsSectionIconOwnerProps,
+  SettingsSectionOwnerProps, SettingsSectionViewProps, SettingsTriggerOwnerProps,
 } from './contract/slots.ts'
 export type { ConfigForms } from './config-form.ts'
 export type { ConfigForm, ConfigFormSnapshot } from './config-form-types.ts'
@@ -28,16 +29,15 @@ export type {
  * Required services: the Remote namespace the mirror reads through and the
  * forwarded settings invalidation it refreshes on.
  */
-export const inject = ['remote', 'remote.settings']
+export const inject = ['remote', 'remote:settings']
 
 /** Provide shared forms and refresh them on document changes and reconnects.
  * @param ctx Client provider context.
  */
 export function apply(ctx: Context): void {
   const schema = new SettingsSchemaService(ctx)
-  // Every form uses the persistence mode resolved from the connected Host.
-  const persistence = ctx.remote.$host.isLoopback ? 'host' : 'memory'
-  const mirror = new SettingsDescribeMirror(ctx, persistence)
+  // All authenticated browsers share the Host settings document.
+  const mirror = new SettingsDescribeMirror(ctx)
   ctx.effect(() => {
     const disposers = [
       ctx.remote.$on('settings/document-updated', () => { void mirror.load() }),
@@ -50,5 +50,5 @@ export function apply(ctx: Context): void {
     void mirror.ensure()
     return () => { for (const dispose of disposers) dispose() }
   }, 'ui-settings: describe mirror invalidations')
-  new ConfigForms(ctx, { mirror, schema, persistence })
+  new ConfigForms(ctx, { mirror, schema })
 }

@@ -1,78 +1,16 @@
-/* Skill toolview: ToolRow-matched summary line plus a bounded instructions disclosure. */
+/* Skill toolview: a DisclosureRow header plus a bounded instructions disclosure. */
 
 .card {
   display: flex;
   flex-direction: column;
 }
 
-.row {
-  position: relative;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  height: calc(24px + var(--dsh-content-font-delta, 0px));
-  min-width: 0;
-}
-
-.row[data-expandable] {
-  cursor: pointer;
-}
-
-.leading {
-  position: relative;
-  flex: none;
-  width: calc(16px + var(--dsh-content-font-delta, 0px));
-  height: calc(16px + var(--dsh-content-font-delta, 0px));
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 6px;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.leading svg {
-  width: calc(14px + var(--dsh-content-font-delta, 0px));
-  height: calc(14px + var(--dsh-content-font-delta, 0px));
-}
-
-.chevron {
-  color: var(--dsw-alias-label-secondary);
-}
-
-.iconIdle {
-  display: inline-flex;
-  opacity: 1;
-  transition: opacity 100ms ease;
-}
-
-.chevronHover {
-  position: absolute;
-  inset: 0;
-  margin: auto;
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-.row:hover .iconIdle {
-  opacity: 0;
-}
-
-.row:hover .chevronHover {
-  opacity: 1;
-}
-
-.title {
-  flex: none;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
-  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: var(--dsw-alias-label-secondary);
-}
-
 .separator {
   flex: none;
   width: 2px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: 999px;
+  corner-shape: round;
   margin: 0 8px;
   background: var(--dsw-alias-label-caption);
 }
@@ -85,7 +23,6 @@
   white-space: nowrap;
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
-  color: var(--dsw-alias-label-tertiary);
 }
 
 .errorSummary {
@@ -150,35 +87,6 @@
   margin: 6px 0;
 }
 
-.inspectButton {
-  display: inline-flex;
-  align-self: flex-start;
-  align-items: center;
-  gap: 4px;
-  margin: 4px 0 2px 4px;
-  padding: 2px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-secondary);
-  font-size: 11px;
-  line-height: 16px;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 100ms ease;
-}
-
-.card:hover .inspectButton,
-.inspectButton:focus-visible {
-  opacity: 1;
-}
-
-.inspectButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
-  color: var(--dsw-alias-label-primary);
-}
-
 .visuallyHidden {
   position: absolute;
   width: 1px;
@@ -186,12 +94,4 @@
   overflow: hidden;
   clip: rect(0 0 0 0);
   white-space: nowrap;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .iconIdle,
-  .chevronHover,
-  .inspectButton {
-    transition: none;
-  }
 }

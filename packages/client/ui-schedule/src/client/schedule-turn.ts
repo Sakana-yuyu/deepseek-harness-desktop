@@ -1,15 +1,10 @@
 /**
- * Turn-scoped created-task projection for the `schedule_create` card.
- *
- * This Definition publishes the task a settled call created against its Turn,
- * so the card renders as a turn-level element through ui-chat's
- * `conversation.chat.turnTail` list seat. The task is narrowed from
- * the persisted result JSON, so Session-log replay reproduces the card with no
- * Host change and no presentation metadata. The call's own Tool-group cell
- * belongs to ui-tool's generic keyed tool view, so this package contributes
- * only the Turn-level card.
+ * Derives the turn-level task card from the persisted schedule_create result for replay. Keep the tool
+ * group's own row on the generic renderer.
+ * @see [Understand the implementation](../../README.md#understand-the-implementation)
  */
-import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/types'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import type {
   ConversationMatch, ConversationNodeDefinition, ToolResultNode, TurnLocation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -112,6 +107,8 @@ function createdTask(match: ConversationMatch, call: ScheduleCall): ToolResultNo
     seq: match.event.seq,
     time: match.event.time,
     callId: String(match.event.data.message.source.callId),
+    name: call.name,
+    args: PartialArguments.fromText(call.argsRaw),
     call: { name: call.name, argsRaw: call.argsRaw },
     callTime: call.time,
     content: message.content,

@@ -3,20 +3,20 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/agent-team.md
 /agent-teams:
-  en: f571e223220bb616
-  zh: dd7e37fdf359eeae
-/agent-teams/identity-and-roster:
-  en: c6e6d2add95df5e8
-  zh: 36c0b25c3f4eb80b
-/agent-teams/durable-mailbox:
-  en: 75fb392a6ccfbdf9
-  zh: f80678b84bd1ea47
+  en: 7703991152e8518e
+  zh: ff25aabc8f8efc6a
+/agent-teams/identity-and-historical-roster:
+  en: 3a574287e378ecf9
+  zh: 818667289271c1af
+/agent-teams/messages-and-historical-mailbox:
+  en: e50b723dfffd6758
+  zh: 6e4d5891b5d913fc
 /agent-teams/shared-task-dag:
-  en: 4515005d07e4d2a3
-  zh: 26811b31f69009d6
+  en: c70f0fd199fc7db5
+  zh: c6b77cb5a5cfd1c2
 /agent-teams/web-projection:
-  en: 6af99eff8036597a
-  zh: f172f994e01f12c1
+  en: 21eaa50869bcb4b8
+  zh: 2d496ccfc50a991a
 /agent-teams/replay:
-  en: 4adfd7bad5c0e302
-  zh: 2d71ba065f44f2a1
+  en: 448d32856f87b067
+  zh: 7fafd96314c7e2c5

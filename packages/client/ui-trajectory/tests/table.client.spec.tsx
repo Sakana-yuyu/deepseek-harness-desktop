@@ -1,17 +1,29 @@
+import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { es, pt } from '../src/client/locales.ts'
 // @vitest-environment jsdom
 /** Trajectory ledger selection, details, status, and fold behavior. */
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { AttachmentId } from '@deepseek-ai/dsh-attachment'
-import type { ComponentProps } from 'react'
-import type { RenderMessageImages } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { useState, type ComponentProps, type ReactNode } from 'react'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
+import type {
+  ConversationPromptSnapshot, MessageImageLoader, MessageImagesOwnerProps,
+} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { TrajectoryTable as LocalizedTrajectoryTable } from '../src/client/TrajectoryTable.tsx'
 import { deriveTrajectoryLayout, type TrajectoryTurnModel } from '../src/client/layout.ts'
-import { trajectoryRecordId } from '../src/client/trajectory-record.ts'
+import { trajectoryRecordId, type TrajectoryCellProps } from '../src/client/trajectory-record.ts'
 import { t, tZh } from './locale.client.ts'
 
-const renderImagesStub: RenderMessageImages = ({ images }) => (
+const loadImage: MessageImageLoader = async () => 'blob:trajectory'
+const renderNoImages: PropsRenderSlots<'conversation.trajectory.images'>['renderSlot'] = () => null
+
+const RecordImages = ({ images }: MessageImagesOwnerProps) => (
   <div data-testid="record-images" data-count={images.length}>
     {images.map((image, index) => (
       <span
@@ -22,9 +34,38 @@ const renderImagesStub: RenderMessageImages = ({ images }) => (
   </div>
 )
 
+async function imageSlotFixture() {
+  const runtime = await SlotTestRuntime.create()
+  onTestFinished(() => runtime.dispose())
+  await runtime.sessions.add({ id: 'trajectory-images' })
+  const session = runtime.sessions.retainFor(runtime.ctx, brandString<SessionId>('trajectory-images'))
+  type Seats = PropsRenderSlots<'conversation.trajectory.images'>
+  const captured: { seats?: Seats; setContent?: (content: ReactNode) => void } = {}
+  await runtime.root.declare({ 'conversation.trajectory.images': { kind: 'single', scope: 'session' } }, function TestRoot(props) {
+    const [content, setContent] = useState<ReactNode>(null)
+    captured.seats = props
+    captured.setContent = setContent
+    const { SessionProvider } = props
+    return <SessionProvider session={session}>{content}</SessionProvider>
+  })
+  runtime.slots.register({ name: 'conversation.trajectory.images' }, RecordImages)
+  const view = runtime.renderRoot()
+  const { seats, setContent } = captured
+  if (seats === undefined || setContent === undefined) throw new Error('trajectory image fixture root did not render')
+  return {
+    renderSlot: seats.renderSlot,
+    render: (content: ReactNode) => {
+      act(() => { setContent(content) })
+      return view
+    },
+  }
+}
+
+type TableProps = ComponentProps<typeof LocalizedTrajectoryTable>
+
 function TrajectoryTable(
-  props: Omit<ComponentProps<typeof LocalizedTrajectoryTable>, 't' | 'renderImages'>
-    & { renderImages?: RenderMessageImages },
+  props: Omit<TableProps, 't' | 'renderSlot' | 'loadImage'>
+    & Partial<Pick<TableProps, 'renderSlot' | 'loadImage'>>,
 ) {
   const inferred: Array<NonNullable<typeof props.requestNumbers>[number] & { firstIndex: number }> = []
   for (const turn of props.turns) {
@@ -58,7 +99,7 @@ function TrajectoryTable(
     .map(({ firstIndex: _firstIndex, ...request }, index) => ({ ...request, number: index + 1 }))
   return (
     <LocalizedTrajectoryTable
-      renderImages={renderImagesStub}
+      renderSlot={renderNoImages} loadImage={loadImage}
       {...props}
       requestNumbers={requestNumbers}
       t={t}
@@ -122,6 +163,8 @@ const FOLD_PROPS = {
   onToggleTurn: () => {},
   collapsedAssistants: new Set<string>(),
   onToggleAssistant: () => {},
+  collapsedTools: new Set<string>(),
+  onToggleTool: () => {},
 }
 
 describe('TrajectoryTable', () => {
@@ -137,6 +180,142 @@ describe('TrajectoryTable', () => {
     fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
     expect(screen.getByRole('heading', { name: 'Known instructions' })).toBeTruthy()
     expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['System Prompt'])
+  })
+
+  it('presents a system update as source deltas plus tool changes, then the instructions in force and the tool catalog', () => {
+    const config = { provider: 'test', model: 'test' }
+    const bash = { name: 'bash', description: 'Run a command', parameters: { type: 'object' } }
+    const read = { name: 'read', description: 'Read a file', parameters: { type: 'object' } }
+    const write = { name: 'write', description: 'Write a file', parameters: { type: 'object' } }
+    const previous = {
+      config, system: 'Identity.\n\nPlan mode is on.', tools: [bash, read],
+      sections: [
+        { name: 'harness:identity', order: 0, text: 'Identity.' },
+        { name: 'plan:status', order: 5, text: 'Plan mode is on.' },
+        { name: 'tool:bash', order: 9, text: 'Use bash.' },
+      ],
+    }
+    const prompt = {
+      config, system: 'Identity.\n\nPlan mode is on.\n\nThe plan status changed.\n\nPlan mode is off.', tools: [read, write],
+      sections: [
+        { name: 'harness:identity', order: 0, text: 'Identity.' },
+        { name: 'memo', order: 3, text: '' },
+        { name: 'plan:status', order: 5, text: 'Plan mode is off.' },
+      ],
+    }
+    const message = {
+      reset: true,
+      notices: ['Earlier guidance is superseded.'],
+      changes: [
+        { name: 'plan:status', change: 'updated' as const, text: 'Plan mode is off.', notices: ['The plan status changed.'] },
+        { name: 'harness:identity', change: 'unchanged' as const, text: 'Identity.', notices: [] },
+        { name: 'tool:bash', change: 'removed' as const, text: '', notices: [] },
+      ],
+    }
+    const request = {
+      purpose: 'assistant' as const, turn: 1, step: 2, startSeq: 7, startedAt: 7, completedAt: 9, status: 'complete' as const,
+      prompt,
+    }
+    const layout = (change: Record<string, unknown>, value: ConversationPromptSnapshot = prompt) => deriveTrajectoryLayout({
+      nodes: [], partial: null, runningCalls: [],
+      requests: [{ ...request, prompt: value, promptChange: { seq: 8, time: 8, kind: 'system-and-tools', ...change } }],
+    }, t)
+    const turns = layout({ previous, message })
+    expect(turns.flatMap(turn => turn.groups.flatMap(group => group.cells)).find(cell => cell.kind === 'system'))
+      .toMatchObject({ promptMessageDetail: message, previousPromptDetail: previous })
+    const view = render(<TrajectoryTable turns={turns} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Update', 'System Prompt', 'Tools'])
+    const sources = () => [...view.container.querySelectorAll('[data-prompt-source]')].map(source => source.textContent)
+    const groups = () => screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)
+
+    expect(groups()).toEqual(['System message updates', 'Added tools', 'Removed tools'])
+    expect(sources()).toEqual([
+      'plan:statusUpdatedThe plan status changed.Plan mode is off.',
+      'harness:identityUnchangedIdentity.',
+      'tool:bashRemoved',
+    ])
+    expect(screen.getByText('Replaces all earlier instructions')).toBeTruthy()
+    expect(screen.getByText('Earlier guidance is superseded.')).toBeTruthy()
+    const toolNames = (heading: string) => [...screen.getByRole('heading', { level: 3, name: heading })
+      .parentElement!.querySelectorAll('summary')].map(summary => summary.textContent)
+    expect(toolNames('Added tools')).toEqual(['writeWrite a file'])
+    expect(toolNames('Removed tools')).toEqual(['bashRun a command'])
+
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    expect(screen.getByText(/Instructions in effect at this point/)).toBeTruthy()
+    expect(sources()).toEqual(['harness:identityIdentity.', 'plan:statusPlan mode is off.'])
+    fireEvent.click(screen.getByRole('tab', { name: 'Tools' }))
+    expect([...view.container.querySelectorAll('summary')].map(summary => summary.textContent))
+      .toEqual(['readRead a file', 'writeWrite a file'])
+    cleanup()
+
+    // A rebuilt prompt presents only its tool changes, and none when the tools are unchanged.
+    const rebuilt = render(<TrajectoryTable turns={layout({ previous, rebuilt: true, message })} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Update', 'System Prompt', 'Tools'])
+    expect(groups()).toEqual(['Added tools', 'Removed tools'])
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    // It was sent as shown, so it carries no note about incremental delivery.
+    expect(screen.queryByText(/Instructions in effect at this point/)).toBeNull()
+    expect([...rebuilt.container.querySelectorAll('[data-prompt-source]')].map(source => source.textContent))
+      .toEqual(['harness:identityIdentity.', 'plan:statusPlan mode is off.'])
+    cleanup()
+    render(<TrajectoryTable turns={layout({ previous: { ...previous, tools: prompt.tools }, rebuilt: true })} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['System Prompt', 'Tools'])
+    cleanup()
+
+    // A catalog that only changed order says so instead of leaving the Update tab blank.
+    render(<TrajectoryTable turns={layout({ previous: { ...prompt, tools: [write, read] } })} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(screen.getByText('Only the order of the tools changed.')).toBeTruthy()
+    expect(screen.queryAllByRole('heading', { level: 3 })).toEqual([])
+    cleanup()
+
+    // Per-source instructions decide emptiness: sources that are all blank leave no prompt.
+    render(<TrajectoryTable turns={layout({ previous }, { ...prompt, sections: [{ name: 'memo', order: 3, text: '' }] })} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    expect(screen.getByText('No system prompt in this request')).toBeTruthy()
+    cleanup()
+
+    // Without section metadata, the update diffs the retained prompt text and the System Prompt tab shows it whole.
+    const { sections: _previousSections, ...legacyPrevious } = previous
+    const { sections: _promptSections, ...legacyPrompt } = prompt
+    const legacyTurns = layout({ previous: { ...legacyPrevious, tools: prompt.tools } }, legacyPrompt)
+    const legacy = render(<TrajectoryTable turns={legacyTurns} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(groups()).toEqual(['System message updates'])
+    expect(legacy.container.textContent).toContain('+Plan mode is off.')
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    expect(screen.queryByText(/Instructions in effect at this point/)).toBeNull()
+    expect(legacy.container.querySelector('[data-prompt-source]')).toBeNull()
+    cleanup()
+
+    // An empty prompt without section metadata keeps its placeholder.
+    render(<TrajectoryTable turns={layout({ previous }, { ...legacyPrompt, system: '' })} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    expect(screen.getByText('No system prompt in this request')).toBeTruthy()
+  })
+
+  it('presents a standalone prompt update without a loaded request header by source, with no tool catalog', () => {
+    const message = { reset: false, notices: [], changes: [{ name: 'plan:status', change: 'updated' as const, text: 'off', notices: [] }] }
+    const turns = deriveTrajectoryLayout({
+      nodes: [], partial: null, runningCalls: [],
+      systemPrompts: [{
+        seq: 10, time: 10, turn: 2, step: 1, text: 'on\n\noff', update: true, message,
+        sections: [{ name: 'plan:status', order: 5, text: 'off' }],
+      }],
+    }, t)
+    const view = render(<TrajectoryTable turns={turns} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /SYSTEM/ }))
+    expect(screen.getAllByRole('tab').map(tab => tab.textContent)).toEqual(['Update', 'System Prompt'])
+    expect(screen.getAllByRole('heading', { level: 3 }).map(heading => heading.textContent)).toEqual(['System message updates'])
+    fireEvent.click(screen.getByRole('tab', { name: 'System Prompt' }))
+    expect([...view.container.querySelectorAll('[data-prompt-source]')].map(source => source.textContent))
+      .toEqual(['plan:statusoff'])
   })
 
   it('shows a muted placeholder for an assistant response containing only tool calls', () => {
@@ -166,12 +345,14 @@ describe('TrajectoryTable', () => {
     render(
       <LocalizedTrajectoryTable
         t={tZh}
-        renderImages={renderImagesStub}
+        renderSlot={renderNoImages} loadImage={loadImage}
         turns={TURNS}
         collapsedTurns={new Set<number>()}
         onToggleTurn={() => {}}
         collapsedAssistants={new Set([trajectoryRecordId(assistant)])}
         onToggleAssistant={() => {}}
+        collapsedTools={new Set()}
+        onToggleTool={() => {}}
       />,
     )
 
@@ -496,6 +677,49 @@ describe('TrajectoryTable', () => {
     expect(screen.getByRole('button', { name: 'Request #1' })
       .getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByText('Request #1')).toBeTruthy()
+  })
+
+  it('opens a request addressed from another view and acknowledges it once', () => {
+    const turns: readonly TrajectoryTurnModel[] = [{
+      turn: 1,
+      groups: [{ title: 'Step 1', cells: [{ index: 1, kind: 'message', sourceSeq: 10, text: 'response', timeSeconds: 1 }] }],
+    }]
+    const requests = [{ turn: 1, step: 1, seq: 10, group: 'Step 1', number: 1 }] as const
+    const onInspectApplied = vi.fn()
+    const onToggleTurn = vi.fn()
+    const view = render(
+      <TrajectoryTable turns={turns} requestNumbers={requests} {...FOLD_PROPS} collapsedTurns={new Set([1])}
+        onToggleTurn={onToggleTurn} inspectRequest={{ turn: 1, step: 2 }} onInspectApplied={onInspectApplied} />,
+    )
+    // An unknown request stays pending without acknowledgement.
+    expect(onInspectApplied).not.toHaveBeenCalled()
+
+    const focus = { turn: 1, step: 1 }
+    view.rerender(
+      <TrajectoryTable turns={turns} requestNumbers={requests} {...FOLD_PROPS}
+        inspectRequest={focus} onInspectApplied={onInspectApplied} />,
+    )
+    expect(screen.getByRole('button', { name: 'Request #1' }).getAttribute('aria-pressed')).toBe('true')
+    expect(onInspectApplied).toHaveBeenCalledOnce()
+    view.rerender(
+      <TrajectoryTable turns={turns} requestNumbers={requests} {...FOLD_PROPS}
+        inspectRequest={focus} onInspectApplied={onInspectApplied} />,
+    )
+    expect(onInspectApplied).toHaveBeenCalledOnce()
+  })
+
+  it('expands a folded turn before opening its addressed request', () => {
+    const turns: readonly TrajectoryTurnModel[] = [{
+      turn: 1,
+      groups: [{ title: 'Step 1', cells: [{ index: 1, kind: 'message', sourceSeq: 10, text: 'response', timeSeconds: 1 }] }],
+    }]
+    const requests = [{ turn: 1, step: 1, seq: 10, group: 'Step 1', number: 1 }] as const
+    const onToggleTurn = vi.fn()
+    render(
+      <TrajectoryTable turns={turns} requestNumbers={requests} {...FOLD_PROPS} collapsedTurns={new Set([1])}
+        onToggleTurn={onToggleTurn} inspectRequest={{ turn: 1, step: 1 }} />,
+    )
+    expect(onToggleTurn).toHaveBeenCalledWith(1)
   })
 
   it('places the request boundary after leading steering input', () => {
@@ -873,6 +1097,45 @@ describe('TrajectoryTable', () => {
     expect(errorResult.closest('[class*="errorPayload"]')).toBeTruthy()
   })
 
+  it('does not expose a request placeholder as a completed assistant result', () => {
+    const turns = deriveTrajectoryLayout({
+      nodes: [], partial: null, runningCalls: [],
+      requests: [{
+        purpose: 'assistant', startSeq: 2, turn: 1, step: 1,
+        startedAt: 2_000, completedAt: null, status: 'running',
+      }],
+    }, t)
+    render(<TrajectoryTable turns={turns} requestNumbers={[{
+      turn: 1, step: 1, seq: 2, group: 'Step 1', number: 1,
+      status: 'running', startedAt: 2_000, completedAt: null,
+    }]} {...FOLD_PROPS} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Request #1' }))
+    expect(screen.getByText('Pending')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Assistant Message' })).toBeNull()
+    expect(screen.queryByText('Completed')).toBeNull()
+  })
+
+  it.each([false, true])('places the request separator after input and prompt rows (waiting: %s)', (waiting) => {
+    const turns: readonly TrajectoryTurnModel[] = [{
+      turn: 2,
+      groups: [{
+        title: 'Step 1',
+        cells: [
+          { index: 1, kind: 'user', text: 'Continue', timeSeconds: 0 },
+          { index: 2, kind: 'context', text: 'Tool added: search', timeSeconds: 0 },
+          { index: 3, kind: 'system', text: 'Tools Updated', timeSeconds: 0 },
+          { index: 4, kind: 'message', text: waiting ? '' : 'Answer', requestOnly: waiting, timeSeconds: 0 },
+        ],
+      }],
+    }]
+    const view = render(<TrajectoryTable turns={turns} {...FOLD_PROPS} />)
+    const rows = [...view.container.querySelectorAll('tr[data-kind]')]
+    const requestRow = screen.getByRole('button', { name: 'Request #1' }).closest('tr')
+    expect(rows.indexOf(requestRow!)).toBe(3)
+    expect(screen.getByRole('row', { name: 'SYSTEM, Tools Updated' }).contains(requestRow)).toBe(false)
+  })
+
   it('marks failed requests and lays coincident request markers left to right', () => {
     const turns: readonly TrajectoryTurnModel[] = [
       {
@@ -930,7 +1193,53 @@ describe('TrajectoryTable', () => {
     expect(recovered.style.getPropertyValue('--request-boundary-offset')).toBe('16px')
   })
 
-  it('localizes a sanitized AUTH request failure from its stable code', () => {
+  it.each([
+    ['English', t, 'Pending', 'Completed', 'Failed', 'Last attempt error', 'Error'],
+    ['Chinese', tZh, '等待中', '已完成', '失败', '上次尝试错误', '错误'],
+  ] as const)('distinguishes retry history from the current request status in %s', (
+    _locale, translate, pending, completed, failed, lastAttemptError, error,
+  ) => {
+    const turns: readonly TrajectoryTurnModel[] = [{
+      turn: 1,
+      groups: [{ title: 'Step 1', cells: [{
+        index: 1, kind: 'message', text: 'response', timeSeconds: null,
+      }] }],
+    }]
+    const table = (status: 'running' | 'complete' | 'error') => (
+      <LocalizedTrajectoryTable
+        turns={turns} {...FOLD_PROPS} t={translate} renderSlot={renderNoImages} loadImage={loadImage}
+        requestNumbers={[{
+          turn: 1, step: 1, group: 'Step 1', number: 1, status,
+          error: 'upstream 503', errorCode: 'SERVER', retry: 1, maxRetries: 2,
+        }]}
+      />
+    )
+    const view = render(table('running'))
+    fireEvent.click(screen.getByRole('button', { name: translate('request.label', { request: 1 }) }))
+    const panel = within(screen.getByRole('tabpanel'))
+    expect(panel.getByText(pending)).toBeTruthy()
+    expect(panel.getByText(lastAttemptError)).toBeTruthy()
+    expect(panel.queryByText(error, { exact: true })).toBeNull()
+    expect(panel.getByText('upstream 503').className).not.toContain('error')
+
+    view.rerender(table('complete'))
+    expect(panel.getByText(completed)).toBeTruthy()
+    expect(panel.getByText(lastAttemptError)).toBeTruthy()
+    expect(panel.queryByText(error, { exact: true })).toBeNull()
+    expect(panel.getByText(translate('request.retryProgress', { retry: 1, maximum: 2 }))).toBeTruthy()
+    expect(panel.getByText('upstream 503').className).not.toContain('error')
+
+    view.rerender(table('error'))
+    expect(panel.getByText(failed)).toBeTruthy()
+    expect(panel.getByText(error, { exact: true })).toBeTruthy()
+    expect(panel.queryByText(lastAttemptError)).toBeNull()
+    expect(panel.getByText('upstream 503').className).toContain('error')
+  })
+
+  it.each([
+    ['AUTH', 'API key is invalid'],
+    ['ACCOUNT_TOKEN_INVALID', 'Your DeepSeek sign-in has expired'],
+  ])('localizes a sanitized %s request failure from its stable code', (errorCode, copy) => {
     const turns: readonly TrajectoryTurnModel[] = [{
       turn: 1,
       groups: [{
@@ -956,14 +1265,14 @@ describe('TrajectoryTable', () => {
           number: 1,
           status: 'error',
           error: '',
-          errorCode: 'AUTH',
+          errorCode,
         }]}
         {...FOLD_PROPS}
       />,
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Request #1' }))
-    expect(screen.getByText('API key is invalid')).toBeTruthy()
+    expect(screen.getByText(copy)).toBeTruthy()
   })
 
   it('shows the custom role tooltip only from the responsive icon', () => {
@@ -975,13 +1284,13 @@ describe('TrajectoryTable', () => {
     expect(toolTag?.getAttribute('title')).toBeNull()
     expect(toolIcon).toBeTruthy()
 
-    fireEvent.mouseEnter(toolTag as HTMLElement)
+    fireEvent.pointerEnter(toolTag as HTMLElement)
     expect(screen.queryByRole('tooltip')).toBeNull()
-    fireEvent.mouseEnter(toolIcon as HTMLElement)
+    fireEvent.pointerEnter(toolIcon as HTMLElement)
     const tooltip = screen.getByRole('tooltip')
     expect(tooltip.textContent).toBe('TOOL')
     expect(tooltip.getAttribute('data-side')).toBe('right')
-    fireEvent.mouseLeave(toolIcon as HTMLElement)
+    fireEvent.pointerLeave(toolIcon as HTMLElement)
     expect(screen.queryByRole('tooltip')).toBeNull()
   })
 
@@ -1014,6 +1323,103 @@ describe('TrajectoryTable', () => {
     expect(turnLabel.textContent).toContain('#1')
   })
 
+  it.each([null, false, 0, '', { answer: 42 }])('shows raw value %j above rendered output and releases it across selections', (value) => {
+    const turns: readonly TrajectoryTurnModel[] = [{ turn: 1, groups: [{ title: 'Step 1', cells: [
+      { index: 1, kind: 'tool', text: 'recorded', outputDetail: 'rendered answer', resultSeq: 42, timeSeconds: 0.1 },
+      { index: 2, kind: 'subtool', text: 'historical', outputDetail: 'old answer', timeSeconds: 0.1 },
+    ] }] }]
+    const dispose = vi.fn()
+    const watchToolResult = vi.fn<NonNullable<TableProps['watchToolResult']>>((_seq, publish) => {
+      publish(value)
+      return dispose
+    })
+    const view = render(<TrajectoryTable turns={turns} {...FOLD_PROPS} watchToolResult={watchToolResult} />)
+    fireEvent.click(screen.getByRole('row', { name: /recorded/ }))
+    expect(watchToolResult).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
+    const raw = screen.getByRole('region', { name: 'Raw result' })
+    const rendered = screen.getByRole('region', { name: 'Rendered result' })
+    expect(raw.compareDocumentPosition(rendered) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(raw.textContent).toContain(typeof value === 'object' && value !== null ? 'answer:' : JSON.stringify(value))
+    expect(within(rendered).getByText('rendered answer')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Raw result' })).toBeNull()
+    fireEvent.click(screen.getByRole('row', { name: /historical/ }))
+    expect(dispose).toHaveBeenCalledOnce()
+    expect(screen.getByText('Raw results are only available for live tool calls')).toBeTruthy()
+    expect(screen.getByText('old answer')).toBeTruthy()
+    fireEvent.click(screen.getByRole('row', { name: /recorded/ }))
+    expect(screen.queryByText('Raw results are only available for live tool calls')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: 'Summary' }))
+    expect(dispose).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it.each(['tool', 'subtool'] as const)('shows an in-flight PTC %s as running before retaining its failure output', (kind) => {
+    const cell: TrajectoryCellProps = {
+      index: 1, kind, text: 'pending-call', timeSeconds: null, toolName: 'run_code',
+      inputDetail: JSON.stringify({ code: 'return 42', description: 'pending-call' }),
+    }
+    const turns = (current: TrajectoryCellProps): readonly TrajectoryTurnModel[] => [
+      { turn: 1, groups: [{ title: 'Step 1', cells: [current] }] },
+    ]
+    const view = render(<TrajectoryTable turns={turns(cell)} {...FOLD_PROPS} />)
+    fireEvent.click(screen.getByRole('row', { name: /pending-call/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
+    const raw = screen.getByRole('region', { name: 'Raw result' })
+    expect(within(raw).getByText('Running…')).toBeTruthy()
+    expect(within(raw).queryByText('Raw results are only available for live tool calls')).toBeNull()
+    view.rerender(<TrajectoryTable turns={turns({
+      ...cell, isError: true, outputDetail: 'Error: execution failed', timeSeconds: 0.1,
+    })} {...FOLD_PROPS} />)
+    expect(within(raw).getByText('Raw results are only available for live tool calls')).toBeTruthy()
+    expect(screen.getByRole('region', { name: 'Rendered result' }).textContent).toContain('Error: execution failed')
+  })
+
+  it('keeps rendered output visible when the raw value unloads and ignores stale callbacks', () => {
+    const callbacks: ((value: JsonValue | undefined) => void)[] = []
+    const dispose = vi.fn()
+    const watchToolResult: NonNullable<TableProps['watchToolResult']> = (_seq, publish) => {
+      callbacks.push(publish)
+      publish({ live: true })
+      return dispose
+    }
+    const turns: readonly TrajectoryTurnModel[] = [{ turn: 1, groups: [{ title: 'Step 1', cells: [
+      { index: 1, kind: 'tool', text: 'live result', outputDetail: 'rendered', resultSeq: 42, timeSeconds: 0.1 },
+      { index: 2, kind: 'tool', text: 'historical result', outputDetail: 'historical', timeSeconds: 0.1 },
+    ] }] }]
+    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} watchToolResult={watchToolResult} />)
+    fireEvent.click(screen.getByRole('row', { name: /live result/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
+    expect(screen.getByRole('region', { name: 'Raw result' }).textContent).toContain('live:')
+    act(() => { callbacks[0]?.(undefined) })
+    expect(screen.getByText('Raw results are only available for live tool calls')).toBeTruthy()
+    expect(screen.getByText('rendered')).toBeTruthy()
+    fireEvent.click(screen.getByRole('row', { name: /historical result/ }))
+    expect(dispose).toHaveBeenCalledOnce()
+    act(() => { callbacks[0]?.({ live: true }) })
+    expect(screen.getByText('Raw results are only available for live tool calls')).toBeTruthy()
+    expect(screen.getByText('historical')).toBeTruthy()
+  })
+
+  it('keeps both result sections when rendered JSON equals the raw value', () => {
+    const turns: readonly TrajectoryTurnModel[] = [{ turn: 1, groups: [{ title: 'Step 1', cells: [{
+      index: 1, kind: 'tool', text: 'json-result', outputDetail: '{"answer":42}', resultSeq: 42, timeSeconds: 0.1,
+      outputBlocks: [{ type: 'text', content: '{"answer":42}' }],
+    }] }] }]
+    const watchToolResult: NonNullable<TableProps['watchToolResult']> = (_seq, publish) => {
+      publish({ answer: 42 })
+      return () => {}
+    }
+    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} watchToolResult={watchToolResult} />)
+    fireEvent.click(screen.getByRole('row', { name: /json-result/ }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
+    for (const name of ['Raw result', 'Rendered result']) {
+      const section = within(screen.getByRole('region', { name }))
+      expect(section.getByRole('tree').textContent).toContain('answer:42')
+      expect(section.queryAllByRole('button')).toHaveLength(0)
+    }
+  })
+
   it('renders a single-text JSON tool result as a JSON tree', () => {
     const turns: readonly TrajectoryTurnModel[] = [{
       turn: 1,
@@ -1044,9 +1450,9 @@ describe('TrajectoryTable', () => {
   it.each([['English', t, 'Attachments', 'Image 1', 'Summary', 'Preview', 'Raw'],
     ['Chinese', tZh, '附件', '图片 1', '概述', '预览', '原始内容']] as const)(
     'keeps mixed attachments ordered and raw fields complete in %s',
-    (_locale, translate, listLabel, imageLabel, summaryTab, previewTab, rawTab) => {
+    async (_locale, translate, listLabel, imageLabel, summaryTab, previewTab, rawTab) => {
       const attachment = {
-        attachmentId: AttachmentId(`sha256:${'a'.repeat(64)}`),
+        attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
         mediaType: 'image/png' as const,
         bytes: 68,
         width: 40,
@@ -1054,7 +1460,7 @@ describe('TrajectoryTable', () => {
         originalDimensions: { width: 400, height: 8000 },
       }
       const file = {
-        attachmentId: AttachmentId(`sha256:${'b'.repeat(64)}`),
+        attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
         name: `${'long-filename-'.repeat(12)}.txt`,
         bytes: 0,
       }
@@ -1070,8 +1476,10 @@ describe('TrajectoryTable', () => {
         partial: null,
         runningCalls: [],
       }, translate)
-      const renderImages = vi.fn<RenderMessageImages>(renderImagesStub)
-      const view = render(<LocalizedTrajectoryTable turns={turns} {...FOLD_PROPS} t={translate} renderImages={renderImages} />)
+      const { render, renderSlot: slotRenderer } = await imageSlotFixture()
+      const renderSlot = vi.fn((name: 'conversation.trajectory.images', owner: object) => slotRenderer(name, owner as MessageImagesOwnerProps))
+      const view = render(<LocalizedTrajectoryTable turns={turns} {...FOLD_PROPS} t={translate}
+        renderSlot={renderSlot} loadImage={loadImage} />)
       fireEvent.click(view.container.querySelector('[data-trajectory-row-key]')!)
       for (const tab of [summaryTab, previewTab]) {
         fireEvent.click(screen.getByRole('tab', { name: tab }))
@@ -1080,7 +1488,9 @@ describe('TrajectoryTable', () => {
         expect(names).toEqual([imageLabel, file.name, imageLabel.replace('1', '2')])
         expect(within(list).getByText('TXT · 0B')).toBeTruthy()
         expect(within(list).getAllByText('image/png · 68B · 40 × 800')).toHaveLength(2)
-        expect(renderImages).toHaveBeenCalledWith({ images: [{ attachment, label: imageLabel }], align: 'start', thumbnail: true })
+        expect(renderSlot).toHaveBeenCalledWith('conversation.trajectory.images', {
+          images: [{ attachment, label: imageLabel }], align: 'start', thumbnail: true, loadImage,
+        })
       }
       fireEvent.click(screen.getByRole('tab', { name: rawTab }))
       expect(screen.queryByTestId('record-images')).toBeNull()
@@ -1096,15 +1506,16 @@ describe('TrajectoryTable', () => {
     },
   )
 
-  it('renders a tool-result image through the shared gallery in the Result tab', () => {
+  it('renders a tool-result image through the shared gallery in the Result tab', async () => {
+    const { render, renderSlot } = await imageSlotFixture()
     const attachment = {
-      attachmentId: `sha256:${'b'.repeat(64)}`,
+      attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
       mediaType: 'image/png',
       bytes: 68,
       width: 320,
       height: 640,
       name: 'capture.png',
-    } as unknown as NonNullable<
+    } satisfies NonNullable<
       NonNullable<TrajectoryTurnModel['groups'][number]['cells'][number]['outputBlocks']>[number]['attachment']
     >
     const turns: readonly TrajectoryTurnModel[] = [{
@@ -1122,7 +1533,7 @@ describe('TrajectoryTable', () => {
       }],
     }]
 
-    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} />)
+    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} renderSlot={renderSlot} />)
     fireEvent.click(screen.getByRole('row', { name: /TOOL/ }))
     fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
 
@@ -1132,15 +1543,16 @@ describe('TrajectoryTable', () => {
       .toBe(String(attachment.attachmentId))
   })
 
-  it('keeps the failure name beside an image-only error result', () => {
+  it('keeps the failure name beside an image-only error result', async () => {
+    const { render, renderSlot } = await imageSlotFixture()
     const attachment = {
-      attachmentId: `sha256:${'c'.repeat(64)}`,
+      attachmentId: brandString<AttachmentId>(`sha256:${'c'.repeat(64)}`),
       mediaType: 'image/png',
       bytes: 68,
       width: 320,
       height: 320,
       name: 'failed.png',
-    } as unknown as NonNullable<
+    } satisfies NonNullable<
       NonNullable<TrajectoryTurnModel['groups'][number]['cells'][number]['outputBlocks']>[number]['attachment']
     >
     const turns: readonly TrajectoryTurnModel[] = [{
@@ -1159,7 +1571,7 @@ describe('TrajectoryTable', () => {
       }],
     }]
 
-    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} />)
+    render(<TrajectoryTable turns={turns} {...FOLD_PROPS} renderSlot={renderSlot} />)
     fireEvent.click(screen.getByRole('row', { name: /TOOL/ }))
     fireEvent.click(screen.getByRole('tab', { name: 'Result' }))
 
@@ -1196,6 +1608,164 @@ describe('TrajectoryTable', () => {
     }],
   }]
 
+  const NESTED_CALL_TURNS: readonly TrajectoryTurnModel[] = [{
+    turn: 1,
+    groups: [{
+      title: 'Step 1',
+      cells: [
+        {
+          index: 1,
+          kind: 'message',
+          text: 'Plan',
+          outputDetail: 'Plan',
+          timeSeconds: 1,
+        },
+        {
+          index: 2,
+          kind: 'tool',
+          text: 'run_code · {"code":"..."}',
+          inputDetail: '{"code":"..."}',
+          callId: 'root',
+          timeSeconds: 0.5,
+        },
+        {
+          index: 3,
+          kind: 'subtool',
+          text: 'bash · {"command":"ls"}',
+          callId: 'nested-first',
+          timeSeconds: 0.1,
+        },
+        {
+          index: 4,
+          kind: 'subtool',
+          text: 'read · {"file":"a"}',
+          callId: 'nested-target',
+          timeSeconds: 0.1,
+        },
+        {
+          index: 5,
+          kind: 'tool',
+          text: 'write · {"file":"b"}',
+          callId: 'sibling',
+          timeSeconds: 0.2,
+        },
+      ],
+    }],
+  }]
+
+  const NESTED_CALLS = NESTED_CALL_TURNS[0]!.groups[0]!.cells
+  const NESTED_ASSISTANT_ID = trajectoryRecordId(NESTED_CALLS[0]!)
+  const NESTED_TOOL_ID = trajectoryRecordId(NESTED_CALLS[1]!)
+
+  function toggled<T>(current: ReadonlySet<T>, id: T): Set<T> {
+    const next = new Set(current)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  }
+
+  function NestedCallTable({
+    initialAssistants = [],
+    initialTools = [],
+    initialTurns = [],
+    inspectCallId,
+    onInspectApplied,
+  }: {
+    initialAssistants?: readonly string[]
+    initialTools?: readonly string[]
+    initialTurns?: readonly number[]
+    inspectCallId?: string
+    onInspectApplied?: () => void
+  }) {
+    const [collapsedAssistants, setCollapsedAssistants] = useState(() => new Set(initialAssistants))
+    const [collapsedTools, setCollapsedTools] = useState(() => new Set(initialTools))
+    const [collapsedTurns, setCollapsedTurns] = useState(() => new Set(initialTurns))
+    return (
+      <TrajectoryTable
+        turns={NESTED_CALL_TURNS}
+        collapsedAssistants={collapsedAssistants}
+        onToggleAssistant={(id) => { setCollapsedAssistants(current => toggled(current, id)) }}
+        collapsedTools={collapsedTools}
+        onToggleTool={(id) => { setCollapsedTools(current => toggled(current, id)) }}
+        collapsedTurns={collapsedTurns}
+        onToggleTurn={(turn) => { setCollapsedTurns(current => toggled(current, turn)) }}
+        {...(inspectCallId === undefined ? {} : { inspectCallId })}
+        {...(onInspectApplied === undefined ? {} : { onInspectApplied })}
+      />
+    )
+  }
+
+  it('folds only a tool\'s subcalls and keeps its sibling tool visible', () => {
+    render(<NestedCallTable initialTools={[NESTED_TOOL_ID]} />)
+
+    const summary = screen.getByRole('row', {
+      name: /Collapsed subcalls summary, 2 tool calls · bash, read/,
+    })
+    expect(summary.getAttribute('data-collapsed-summary')).toBe('tool')
+    expect(summary.textContent).toBe('…2 tool calls · bash, read')
+    expect(summary.tabIndex).toBe(0)
+    expect(screen.getByRole('row', { name: /TOOL.*run_code/ })).toBeTruthy()
+    expect(screen.getByRole('row', { name: /TOOL.*write/ })).toBeTruthy()
+    expect(screen.queryByRole('row', { name: /SUBTOOL/ })).toBeNull()
+  })
+
+  it.each(['click', 'Enter', ' '])('expands a folded subcall summary with %j', (activation) => {
+    render(<NestedCallTable initialTools={[NESTED_TOOL_ID]} />)
+    const summary = screen.getByRole('row', { name: /Collapsed subcalls summary/ })
+
+    if (activation === 'click') fireEvent.click(summary)
+    else fireEvent.keyDown(summary, { key: activation })
+
+    expect(screen.getAllByRole('row', { name: /SUBTOOL/ })).toHaveLength(2)
+    expect(screen.queryByRole('row', { name: /Collapsed subcalls summary/ })).toBeNull()
+  })
+
+  it('preserves nested fold state while outer summaries expand', () => {
+    render(
+      <NestedCallTable
+        initialAssistants={[NESTED_ASSISTANT_ID]}
+        initialTools={[NESTED_TOOL_ID]}
+        initialTurns={[1]}
+      />,
+    )
+
+    expect(screen.getByRole('row', { name: /Collapsed turn summary/ })).toBeTruthy()
+    expect(screen.queryByRole('row', { name: /Collapsed assistant summary/ })).toBeNull()
+    expect(screen.queryByRole('row', { name: /Collapsed subcalls summary/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('row', { name: /Collapsed turn summary/ }))
+    expect(screen.getByRole('row', { name: /Collapsed assistant summary, 4 tool calls/ }))
+      .toBeTruthy()
+    expect(screen.queryByRole('row', { name: /Collapsed subcalls summary/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('row', { name: /Collapsed assistant summary/ }))
+    expect(screen.getByRole('row', { name: /Collapsed subcalls summary, 2 tool calls/ }))
+      .toBeTruthy()
+    expect(screen.getByRole('row', { name: /TOOL.*write/ })).toBeTruthy()
+    expect(screen.queryByRole('row', { name: /SUBTOOL/ })).toBeNull()
+
+    fireEvent.click(screen.getByRole('row', { name: /Collapsed subcalls summary/ }))
+    expect(screen.getAllByRole('row', { name: /SUBTOOL/ })).toHaveLength(2)
+    expect(screen.queryByRole('row', { name: /Collapsed/ })).toBeNull()
+  })
+
+  it('expands every collapsed parent when inspecting a nested subcall', () => {
+    const onInspectApplied = vi.fn()
+    render(
+      <NestedCallTable
+        initialAssistants={[NESTED_ASSISTANT_ID]}
+        initialTools={[NESTED_TOOL_ID]}
+        inspectCallId="nested-target"
+        onInspectApplied={onInspectApplied}
+      />,
+    )
+
+    expect(onInspectApplied).toHaveBeenCalledOnce()
+    expect(screen.getByRole('row', { name: /SUBTOOL.*read/ }).getAttribute('aria-selected'))
+      .toBe('true')
+    expect(screen.queryByRole('row', { name: /Collapsed/ })).toBeNull()
+  })
+
   it('an inspect target opens the matching record and acknowledges once', () => {
     const onInspectApplied = vi.fn()
     render(
@@ -1226,4 +1796,9 @@ describe('TrajectoryTable', () => {
     expect(screen.getByRole('row', { name: /TOOL/ }).getAttribute('aria-selected')).toBe('false')
     expect(onInspectApplied).not.toHaveBeenCalled()
   })
+})
+
+it('preserves seconds and token units in translated metric labels', () => {
+  expect(makeTranslate(es)('unit.seconds', { value: '1.25' })).toBe('1.25 s')
+  expect(makeTranslate(pt)('unit.tokens', { value: 42 })).toBe('42 tok')
 })

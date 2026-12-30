@@ -1,6 +1,30 @@
 /** Client-safe payloads and event declarations owned by the agent-preset domain. */
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
+/** Dictionary keys carrying one shipped preset's display copy. */
+export type BuiltInPresetCopyKey =
+  | 'presetStandardName' | 'presetStandardDescription'
+  | 'presetChatName' | 'presetChatDescription'
+  | 'presetAgentName' | 'presetAgentDescription'
+  | 'presetMinimalName' | 'presetMinimalDescription'
+
+/** Preset roster fields needed to resolve display copy. */
+export interface PresetDisplaySource {
+  /** Stable preset id. */
+  readonly id: string
+  /** Unlocalized name published by the preset. */
+  readonly name?: string
+  /** Unlocalized description published by the preset. */
+  readonly description?: string
+}
+
+/** Display copy resolved for the active locale. */
+export interface PresetDisplayText {
+  /** Localized built-in name or the preset's own fallback name. */
+  readonly name: string
+  /** Localized built-in description or the preset's own description. */
+  readonly description?: string
+}
 
 /**
  * One declared preset as a client reads it.
@@ -20,8 +44,14 @@ export interface AgentPresetRow {
 
 /** The roster one deployment currently supplies. */
 export interface AgentPresetRoster {
-  /** Every current declaration, including activation failures. */
+  /** Selectable declarations, including activation failures for Settings diagnostics. */
   readonly presets: readonly AgentPresetRow[]
+  /** Current switch value, omitted when no legacy declaration is installed. */
+  readonly legacyEnabled?: boolean
+  /** Recorded ids governed by the switch, including historical selections. */
+  readonly legacyIds?: readonly string[]
+  /** Effective display metadata keyed by recorded ids absent from the picker. */
+  readonly unavailable?: Readonly<Record<string, PresetDisplaySource>>
 }
 
 /** One preset's declared composition, rendered for reading. */
@@ -38,22 +68,23 @@ export interface AgentPresetDocument {
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
-    /** No declaration supplies the requested identity. */
+    /** The request omitted a preset and the deployment has no default. */
+    'agent-preset/no-default': { readonly available: readonly string[] }
+    /** No declaration supplies the resolved preset id. */
     'agent-preset/not-found': { readonly agentPreset: string; readonly available: readonly string[] }
     /** The id is unusable, already taken, or its composition cannot be installed. */
     'agent-preset/invalid': { readonly agentPreset: string; readonly reason: string }
-    /** The session's conversation has started, so its composition is fixed. */
+    /** A turn has started under the session's recorded preset, or one is running, so its composition is fixed. */
     'agent-preset/locked': { readonly sessionId: SessionId; readonly agentPreset: string }
   }
 }
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
-  interface SessionProjectionStateMap {
-    agentPreset: string | null
-  }
   interface SessionProjectionMap {
-    /** Preset the Session runs, or null when the deployment composes none. */
+    /** Preset the Session's log records, or null when it records none. */
     agentPreset: string | null
+    /** Whether the Session's preset can still change: no turn has started under the recorded one. */
+    agentPresetSelectable: boolean
   }
 }
 

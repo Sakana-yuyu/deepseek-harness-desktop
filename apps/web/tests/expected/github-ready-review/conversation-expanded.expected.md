@@ -10,17 +10,23 @@
 
 - banner:
   - navigation "Session hierarchy": Review deepseek-ai/deepseek-harness#314
-  - text: Standard mode
+  - text: Legacy mode
+  - button "Session panel"
   - button "More actions"
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
     - tab "Trajectory"
+  - button "More conversation views"
 - button "GitHub event received {{clock}}":
   - text: GitHub event received
   - time: {{clock}}
-- status: Worked
-- button "Took {{duration}}" [disabled]
+- status: Completed
+- button "Completed in {{duration}}" [expanded]
+- button "Injected context" [expanded]
+- button "Context injection runtime-context"
+- button "Context injection skill-catalog"
+- button "Context injection time-context"
 - paragraph: "Review complete: no actionable findings."
 - button "Copy"
 - button "Good response"

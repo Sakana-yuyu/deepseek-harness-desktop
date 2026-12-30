@@ -1,14 +1,20 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
+import { createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { type LlmAttemptId, createUserMessage } from '@deepseek-ai/dsh-llm'
+import type TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
+import { SESSION_FORMAT_VERSION, type SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import SessionController from '../src/index.ts'
 import type { ApiSessionAgentController } from '../src/agent.ts'
-import { createSessionTestController, testSessionPersistence } from './test-remote.ts'
+import { createSessionTestController, mountTestPersistence, testSessionPersistence } from './test-remote.ts'
 
 const defaults = {
   defaultModelSelection: () => ({ provider: 'fixture', model: 'fixture-model' }),
@@ -20,11 +26,81 @@ describe('SessionController facade', () => {
     expect(SessionController.inject).not.toContain('tools')
   })
 
+  it('keeps assistant stream observation live while list initialization awaits', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const gateway: Partial<TypertGatewayService> = { getPendingRemoteEvents: () => [] }
+    ctx.provide('typertGateway', gateway as TypertGatewayService)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('assistant-interleave'), meta: { cwd: '/workspace' } })
+    const partial: Partial<Agent> = { id: session.id, session, status: 'running', ctx }
+    const agent = partial as Agent
+    const entered = Promise.withResolvers<undefined>()
+    const gate = Promise.withResolvers<undefined>()
+    const original = ctx.sessionProjections.register.bind(ctx.sessionProjections)
+    let first = true
+    vi.spyOn(ctx.sessionProjections, 'register').mockImplementation(async (...args: Parameters<typeof original>) => {
+      if (first && args[0].key === 'imageLimits') {
+        first = false
+        entered.resolve(undefined)
+        await gate.promise
+      }
+      return original(...args)
+    })
+    const mounting = createSessionTestController(ctx, defaults)
+    await entered.promise
+    // An Agent start racing the list read must not be lost before the controller publishes.
+    ctx.emit('agent/assistant-stream', {
+      agent,
+      frame: { type: 'start', attemptId: brandString<LlmAttemptId>('boot-attempt'), revision: 1, turn: 1, step: 1 },
+    })
+    gate.resolve(undefined)
+    const controller = await mounting
+    const frames = controller.follow({
+      address: { kind: 'session', sessionId: session.id }, assistantStream: true,
+    }, new AbortController().signal)[Symbol.asyncIterator]()
+    await expect(frames.next()).resolves.toMatchObject({
+      value: { type: 'snapshot', assistantStream: { revision: 1 } },
+    })
+    await frames.return?.(undefined)
+  })
+
+  it('serves passive reads, subscriptions and waits through its plain controllers', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const gateway: Partial<TypertGatewayService> = { getPendingRemoteEvents: () => [] }
+    ctx.provide('typertGateway', gateway as TypertGatewayService)
+    const controller = await createSessionTestController(ctx, defaults)
+    const sessionId = brandString<SessionId>('passive-facade')
+    await createLiveSession(ctx, { id: sessionId, meta: { cwd: '/workspace' } })
+    const address = { kind: 'session' as const, sessionId }
+    const signal = new AbortController().signal
+
+    await expect(controller.events({ address }, signal)).resolves.toMatchObject({ records: [], hasMore: false })
+    const historyFrames = controller.observeEvent({ address }, signal)[Symbol.asyncIterator]()
+    await expect(historyFrames.next()).resolves.toMatchObject({ value: { type: 'ready' } })
+    await historyFrames.return?.(undefined)
+    const projectionFrames = controller.observeProjections({ sessionId }, signal)[Symbol.asyncIterator]()
+    await expect(projectionFrames.next()).resolves.toMatchObject({ value: { type: 'ready' } })
+    await projectionFrames.return?.(undefined)
+    await expect(controller.state({ sessionId }, signal))
+      .resolves.toMatchObject({ active: false, running: false, queue: null })
+    const stateFrames = controller.observeState({ sessionId }, signal)[Symbol.asyncIterator]()
+    await expect(stateFrames.next()).resolves.toMatchObject({ value: { active: false } })
+    await stateFrames.return?.(undefined)
+    await expect(controller.wait({ sessionId, afterSeq: -1, maxMessages: 10, timeoutMs: 50 }, signal))
+      .resolves.toMatchObject({ reason: 'idle' })
+  })
+
   it('owns Host service methods and publishes Agent lifecycle projections', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const sessionId = SessionId('controller-session')
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    await mountAgentLoopTestHarness(ctx)
+    const sessionId = brandString<SessionId>('controller-session')
     const header: SessionHeader = {
       version: SESSION_FORMAT_VERSION,
       id: sessionId,
@@ -32,16 +108,7 @@ describe('SessionController facade', () => {
       cwd: '/workspace',
       isSeeded: false,
     }
-    const events: SessionEvent[] = []
-    const inspect = vi.fn(() => Promise.resolve({
-      meta: header,
-      inheritedEventCount: SessionLogOffset(0),
-      events,
-    }))
-    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
-      list: () => Promise.resolve([header]),
-      inspect,
-    }) as never)
+    await mountTestPersistence(ctx)
     let uploadResolver: ((sessionId: SessionId) => Promise<Agent>) | undefined
     ctx.provide('fileUploads', {
       registerAgentResolver: (resolve: (sessionId: SessionId) => Promise<Agent>) => {
@@ -52,7 +119,7 @@ describe('SessionController facade', () => {
       bindPrompt: () => ({ commit: () => {}, [Symbol.dispose]: () => {} }),
       retirePrompt: () => {},
     } as never)
-    const controller = createSessionTestController(ctx, defaults)
+    const controller = await createSessionTestController(ctx, defaults)
     const status = vi.fn()
     const failure = vi.fn()
     const activity = vi.fn()
@@ -60,21 +127,14 @@ describe('SessionController facade', () => {
     ctx.on('api-session/error', failure)
     ctx.on('api-session/activity', activity)
 
-    await expect(controller.inspect(sessionId)).resolves.toEqual({
-      meta: header,
-      inheritedEventCount: SessionLogOffset(0),
-      events,
-    })
-    expect(inspect).toHaveBeenCalledOnce()
-
-    const session = ctx.sessions.create(sessionId, { meta: header })
+    const session = await createLiveSession(ctx, { id: sessionId, meta: header })
     const agent = {
       id: sessionId,
       session,
       status: 'idle',
       ctx,
     } as Agent
-    await ctx.agents.register(agent)
+    await registerTestAgent(ctx, agent)
     const resolveUploadAgent = (id: SessionId): Promise<Agent> => {
       if (uploadResolver === undefined) throw new Error('file upload resolver was not registered')
       return uploadResolver(id)
@@ -86,18 +146,8 @@ describe('SessionController facade', () => {
       'resolveAgent',
     ).mockResolvedValueOnce({ error: activationError })
     await expect(resolveUploadAgent(sessionId)).rejects.toBe(activationError)
-    const consumeSelection = vi.spyOn(
-      (controller as unknown as { agents: ApiSessionAgentController }).agents,
-      'consumeSelection',
-    )
 
     await expect(controller.resolveAgent(sessionId)).resolves.toEqual({ agent })
-    await expect(controller.inspect(sessionId)).resolves.toEqual({
-      meta: header,
-      inheritedEventCount: SessionLogOffset(0),
-      events,
-    })
-    expect(inspect).toHaveBeenCalledOnce()
     ctx.emit('agent/status', { agent, status: 'running' })
     ctx.emit('agent/error', { agent, turn: 1, step: 0, error: new Error('fixture failure') })
     session.append('user/message', createUserMessage({
@@ -115,17 +165,20 @@ describe('SessionController facade', () => {
       header: { config: { provider: 'fixture', model: 'fixture-model' } },
       reason: 'initial',
     })
-    expect(consumeSelection).toHaveBeenCalledWith(
-      agent, 'fixture', 'fixture-model', undefined,
-    )
-    const unowned = ctx.sessions.create(SessionId('controller-unowned'), {
+    expect(ctx.sessionProjections.getProjections(session).values.modelSelection).toEqual({
+      lastUsed: { provider: 'fixture', model: 'fixture-model' }, next: { provider: 'fixture', model: 'fixture-model' },
+    })
+    const unowned = await createLiveSession(ctx, {
+      id: brandString<SessionId>('controller-unowned'),
       meta: { cwd: '/workspace' },
     })
     unowned.append('request/header', {
       header: { config: { provider: 'fixture', model: 'other-model' } },
       reason: 'initial',
     })
-    expect(consumeSelection).toHaveBeenCalledTimes(1)
+    expect(ctx.sessionProjections.getProjections(unowned).values.modelSelection).toEqual({
+      lastUsed: { provider: 'fixture', model: 'other-model' }, next: { provider: 'fixture', model: 'other-model' },
+    })
 
     const abort = new AbortController()
     const iterator = controller.follow({
@@ -143,9 +196,11 @@ describe('SessionController facade', () => {
     'promotes a prepared follow observation in the background: %s',
     async (outcome) => {
       const ctx = new Context()
-      await ctx.plugin(SessionStore)
-      await ctx.plugin(AgentRegistry)
-      const sessionId = SessionId(`background-${outcome}`)
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      const sessionId = brandString<SessionId>(`background-${outcome}`)
       const header: SessionHeader = {
         version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
       }
@@ -157,7 +212,7 @@ describe('SessionController facade', () => {
           events: [],
         }),
       }) as never)
-      const controller = createSessionTestController(ctx, defaults)
+      const controller = await createSessionTestController(ctx, defaults)
       const agents = (controller as unknown as { agents: ApiSessionAgentController }).agents
       const apiError = vi.fn()
       ctx.on('api-session/error', apiError)
@@ -175,6 +230,7 @@ describe('SessionController facade', () => {
       const abort = new AbortController()
       const iterator = controller.follow({
         address: { kind: 'session', sessionId },
+        activate: true,
       }, abort.signal)[Symbol.asyncIterator]()
 
       await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot' } })
@@ -199,9 +255,11 @@ describe('SessionController facade', () => {
 
   it('waits for an admitted background promotion during teardown', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const sessionId = SessionId('background-disposal')
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const sessionId = brandString<SessionId>('background-disposal')
     const header: SessionHeader = {
       version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
     }
@@ -213,7 +271,7 @@ describe('SessionController facade', () => {
         events: [],
       }),
     }) as never)
-    const controller = createSessionTestController(ctx, defaults)
+    const controller = await createSessionTestController(ctx, defaults)
     const agents = (controller as unknown as { agents: ApiSessionAgentController }).agents
     const started = Promise.withResolvers<undefined>()
     const release = Promise.withResolvers<undefined>()
@@ -226,6 +284,7 @@ describe('SessionController facade', () => {
     })
     const iterator = controller.follow({
       address: { kind: 'session', sessionId },
+      activate: true,
     }, new AbortController().signal)[Symbol.asyncIterator]()
 
     await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot' } })

@@ -1,0 +1,8 @@
+# Wait for each child to settle before the next parent request.
+- insert:
+    - id: await-subagents
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/subagent-settlement-barrier.ts'
+
+# Replays the advanced-toolchain Session with the default scoped REPL.
+- id: ptc-runtime
+  config: {}

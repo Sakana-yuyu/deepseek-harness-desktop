@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-mcp-resources` 让模型发现和读取已配置 MCP 服务器提供的文档。随附 profile 在调用方作用域中配置了服务器时，自动提供三个共享工具。每个工具都要求显式指定服务器名称，并且仅在调用时读取内容。资源文本进入对话历史；二进制载荷仍可供程序化调用方访问，并以说明文字呈现给模型。
+`dsh-mcp-resources` 让模型发现和读取已配置 MCP 服务器提供的文档。运行模型回合的随附 profile 在调用方作用域中配置了服务器时，自动提供三个共享工具。每个工具都要求显式指定服务器名称，并且仅在调用时读取内容。资源文本进入对话历史；二进制载荷仍可供程序化调用方访问，并以说明文字呈现给模型。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-随附 profile 已经统一挂载本包一次。你只需为所需服务器配置 [MCP 客户端](../mcp-client/README.zh.md)条目。
+运行模型回合的随附 profile 已经统一挂载本包一次。你只需为所需服务器配置 [MCP 客户端](../mcp-client/README.zh.md)条目。
 
 ### 服务器配置
 
@@ -37,7 +37,7 @@ kind: "package-reference"
 
 挂载系统提示词组装服务时，提示词列出调用 agent 可见的服务器名称。将其中一个名称作为 `server` 调用 `list_mcp_resources` 或 `list_mcp_resource_templates`。未提供游标时，MCP SDK 收集服务器的全部分页；显式提供游标时返回一页；将其中的 `nextCursor` 原样作为 `cursor` 传入，以请求下一页。使用相同的 `server` 名称和显式 `uri`，通过 `read_mcp_resource` 读取已列出的 URI 或展开后的模板。
 
-每个操作都在调用 agent 的作用域中解析服务器。缺少服务器参数或服务器不可用时，会在派发前失败。连接所有者负责请求取消、超时与恢复；失败的请求仍表现为失败的工具调用。
+每个操作都在调用 agent 的作用域中解析服务器。缺少服务器参数或服务器不可用时，会在派发前失败；服务器不可用时失败为带 `INVALID_ARGS` 的 `ToolArgsError`。连接所有者负责请求取消、超时与恢复；失败的请求仍表现为失败的工具调用。
 
 -----
 
@@ -64,8 +64,6 @@ kind: "package-reference"
 | [`src/tools.ts`](src/tools.ts) | 共享资源操作与参数 schema |
 | [`src/render.ts`](src/render.ts) | 带归属信息且不内联二进制载荷的文本投影 |
 
-不发布 `./invariant` 配套入口：工具、提示词名称与派发均源于同一组由 effect 拥有的提供方注册。它们没有可供核对的独立观测值；注册表 effect 检查不属于运行时不变式。
-
 </details>
 
 -----
@@ -77,8 +75,8 @@ kind: "package-reference"
 
 - [MCP 客户端](../mcp-client/README.zh.md)——服务器传输、指令与连接生命周期。
 - [工具子系统](../../../docs/subsystems/tools.zh.md)——规范值与模型可见结果。
-- [资源可见性决策](../../../.agents/notes/implemented/feature/2026-09-13-mcp-resources-in-profiles.zh.md)——profile 统一挂载及由已配置服务器决定的可见性。
-- [资源与指令决策](../../../.agents/notes/implemented/feature/2026-09-12-mcp-resources-and-instructions.zh.md)——作用域、按需访问及未纳入的机制。
+- [资源可见性参考](README.zh.md)——profile 统一挂载及由已配置服务器决定的可见性。
+- [资源与指令参考](README.zh.md)——作用域、按需访问及未纳入的机制。
 
 -----
 
@@ -119,7 +117,7 @@ kind: "package-reference"
 
 资源访问由显式调用按需发起。
 
-- 不具备 MCP `resources` 能力的已配置服务器仍会出现在服务器名称提示词中，并保持共享资源工具可用。SDK 返回空的资源列表与模板列表；不受支持的读取会失败。
+- 不具备 MCP `resources` 能力的已配置服务器仍会出现在服务器名称提示词中，并保持共享资源工具可用。MCP 客户端直接返回空的资源列表与模板列表，不联系服务器；不受支持的读取会失败。
 - `tools.restrict()` 在注册过滤条件时检查全局或祖先作用域提供的名称。引用这些作用域中不存在的资源工具名称会报未知工具错误。注册在调用方自身作用域中的资源工具不受 allow/deny 掩码过滤。
 - 不支持资源订阅与更新通知；再次调用列表或读取工具以获取当前内容。
 - 二进制资源不会投影为原生图片或音频。程序化调用方保留其规范 base64 值。

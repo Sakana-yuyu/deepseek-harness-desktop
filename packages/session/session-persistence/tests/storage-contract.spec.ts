@@ -3,8 +3,9 @@
  * stable error vocabulary.
  */
 
-import { describe, expect, it } from 'vitest'
-import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyExistsError,
@@ -12,19 +13,22 @@ import {
   SessionFormatUnsupportedError,
   SessionHandleClosedError,
   SessionOwnershipLostError,
+  SessionPersistence,
   SessionPersistenceCorruptionError,
   SessionPersistenceNotFoundError,
-  SessionPersistenceRevision,
   SessionReadOnlyError,
+  SESSION_FORK_INHERITED_COUNT_MISMATCH,
   assertContiguous,
   assertStoredId,
   assertVersion,
+  checkForkSource,
   materializeAppendBatch,
   sessionFormatVersionRefusal,
   validateStoredEvents,
 } from '../src/index.ts'
 import type { SessionLocation } from '../src/index.ts'
 import { meta } from './contract.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const LOCATION: SessionLocation = { kind: 'jsonl', path: '/store/session.jsonl' }
 
@@ -48,7 +52,7 @@ describe('assertStoredId', () => {
   it('accepts a bound header and names both ids on a mismatch', () => {
     const m = meta('bound')
     expect(() => { assertStoredId(m.id, m) }).not.toThrow()
-    expect(() => { assertStoredId(SessionId('requested'), m) })
+    expect(() => { assertStoredId(brandString<SessionId>('requested'), m) })
       .toThrow('stored session identity mismatch: requested "requested", header contains "bound"')
   })
 })
@@ -260,29 +264,64 @@ describe('assertContiguous', () => {
       { type: 'turn/start', seq: 6, time: 1, data: { turn: 2 } },
       { type: 'turn/end', seq: 7, time: 2, data: { turn: 2, reason: { kind: 'completed' } } },
     ] as SessionEvent[]
-    expect(() => { assertContiguous(SessionId('ok'), events, 6) }).not.toThrow()
-    expect(() => { assertContiguous(SessionId('ok'), [], 6) }).not.toThrow()
+    expect(() => { assertContiguous(brandString<SessionId>('ok'), events, 6) }).not.toThrow()
+    expect(() => { assertContiguous(brandString<SessionId>('ok'), [], 6) }).not.toThrow()
   })
 
   it('names the expected seq for a stale batch and for a mid-batch gap', () => {
     const stale = [
       { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
     ] as SessionEvent[]
-    expect(() => { assertContiguous(SessionId('stale'), stale, 6) })
+    expect(() => { assertContiguous(brandString<SessionId>('stale'), stale, 6) })
       .toThrow('append seq mismatch for "stale": expected 6 at index 0, got 0')
 
     const gapped = [
       { type: 'turn/start', seq: 6, time: 1, data: { turn: 2 } },
       { type: 'turn/end', seq: 8, time: 2, data: { turn: 2, reason: { kind: 'completed' } } },
     ] as SessionEvent[]
-    expect(() => { assertContiguous(SessionId('gapped'), gapped, 6) })
+    expect(() => { assertContiguous(brandString<SessionId>('gapped'), gapped, 6) })
       .toThrow('append seq mismatch for "gapped": expected 7 at index 1, got 8')
+  })
+})
+
+describe('checkForkSource', () => {
+  const child = brandString<SessionId>('child')
+  const seeded = { ...meta(child), isSeeded: true }
+  const marker = (seq: number): SessionEvent[] => [
+    { type: 'session/end-seed', seq, time: 1, data: { inherited: true } },
+  ] as SessionEvent[]
+
+  it('accepts a seeded fork whose inherited count equals the shared prefix and whose continuation starts there', () => {
+    expect(checkForkSource(child, seeded, 2, { endSeq: 2, continuation: marker(2) })).toBeUndefined()
+    expect(checkForkSource(child, seeded, 0, { endSeq: 0, continuation: marker(0) })).toBeUndefined()
+  })
+
+  it('accepts an unseeded child, which inherits nothing and may omit the count', () => {
+    expect(checkForkSource(child, meta(child), undefined, { endSeq: 0, continuation: [] })).toBeUndefined()
+    expect(checkForkSource(child, meta(child), 0, { endSeq: 0, continuation: [] })).toBeUndefined()
+  })
+
+  it.each([
+    [3, 2, 'session "child": fork inherits 3 events but shares 2 with its parent'],
+    [1, 2, 'session "child": fork inherits 1 events but shares 2 with its parent'],
+    [undefined, 2, 'session "child": fork inherits undefined events but shares 2 with its parent'],
+  ] as const)('reports a seeded inherited count of %s against a shared prefix of %i', (inherited, endSeq, message) => {
+    expect(checkForkSource(child, seeded, inherited, { endSeq, continuation: marker(endSeq) })).toBe(message)
+  })
+
+  it('throws for a continuation that does not start at the shared prefix end', () => {
+    expect(() => checkForkSource(child, seeded, 2, { endSeq: 2, continuation: marker(3) }))
+      .toThrow('append seq mismatch for "child": expected 2 at index 0, got 3')
+  })
+
+  it('names the stable code every backend raises the mismatch with', () => {
+    expect(SESSION_FORK_INHERITED_COUNT_MISMATCH).toBe('SESSION_FORK_INHERITED_COUNT_MISMATCH')
   })
 })
 
 describe('error vocabulary', () => {
   it('carries stable names, messages, and the session id', () => {
-    const id = SessionId('errored')
+    const id = brandString<SessionId>('errored')
     const notFound = new SessionPersistenceNotFoundError(id)
     expect(notFound.name).toBe('SessionPersistenceNotFoundError')
     expect(notFound.sessionId).toBe(id)
@@ -315,8 +354,99 @@ describe('error vocabulary', () => {
   })
 })
 
-describe('SessionPersistenceRevision', () => {
-  it('brands the backend token without changing its runtime value', () => {
-    expect(SessionPersistenceRevision('rev:1')).toBe('rev:1')
+describe('session-persistence/flush coalescing', () => {
+  class ProbePersistence extends SessionPersistence {
+    constructor(ctx: Context, located = true) { super(ctx, located ? { kind: 'probe', root: '/store' } : undefined) }
+    notify(id: string): void { this.notifyFlushed(brandString<SessionId>(id)) }
+    override create(): Promise<never> { return Promise.reject(new Error('unused')) }
+    override open(): Promise<never> { return Promise.reject(new Error('unused')) }
+    override async flush(): Promise<void> {}
+    override stat(): Promise<undefined> { return Promise.resolve(undefined) }
+    override list(): Promise<readonly []> { return Promise.resolve([]) }
+    override capabilities(): { readonly delete: boolean } { return { delete: false } }
+    override reserveDeletion(): Promise<never> { return Promise.reject(new Error('unused')) }
+  }
+
+  it('coalesces writes over the window, contains throwing observers, and drains on demand or teardown', async () => {
+    vi.useFakeTimers()
+    try {
+      const ctx = new Context()
+      const warns: string[] = []
+      vi.spyOn(ctx.logger, 'warn').mockImplementation((msg: unknown) => { warns.push(String(msg)) })
+      const batches: (readonly SessionId[])[] = []
+      ctx.on('session-persistence/flush', (ids) => { batches.push(ids) })
+      ctx.on('session-persistence/flush', () => { throw new Error('sync observer failure') })
+      let probe!: ProbePersistence
+      const fiber = await ctx.use({
+        name: 'probe-persistence',
+        apply(inner: Context) { probe = new ProbePersistence(inner) },
+      })
+      expect(probe.persistenceId).toBe('["probe","/store"]')
+      probe.notify('a')
+      probe.notify('b')
+      probe.notify('a')
+      expect(batches).toEqual([])
+      // The coalescing window is 200 ms.
+      await vi.advanceTimersByTimeAsync(200)
+      expect(batches).toEqual([['a', 'b']])
+      expect(warns.some(w => w.includes('sync observer failure'))).toBe(true)
+
+      // An explicit drain cancels the timer and emits immediately.
+      probe.notify('c')
+      probe.drainFlushed()
+      expect(batches).toEqual([['a', 'b'], ['c']])
+
+      // Teardown drains any remaining buffered IDs.
+      probe.notify('d')
+      await fiber.dispose()
+      expect(batches).toEqual([['a', 'b'], ['c'], ['d']])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('contains rejected asynchronous observers without an unhandled rejection', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    onTestFinished(() => { process.off('unhandledRejection', unhandled) })
+    const ctx = new Context()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    const batches: (readonly SessionId[])[] = []
+    // oxlint-disable-next-line typescript/no-misused-promises -- deliberate rejection exercises notification containment
+    ctx.on('session-persistence/flush', () => Promise.reject(new Error('async observer failure')))
+    ctx.on('session-persistence/flush', (ids) => { batches.push(ids) })
+    let probe!: ProbePersistence
+    const fiber = await ctx.use({ name: 'probe-persistence', apply(inner: Context) { probe = new ProbePersistence(inner) } })
+    probe.notify('a')
+    probe.drainFlushed()
+    expect(batches).toEqual([['a']])
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith('session-persistence/flush listener rejected: Error: async observer failure')
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(unhandled).not.toHaveBeenCalled()
+    await fiber.dispose()
+  })
+
+  it('records nothing and opens no window while no observer listens', async () => {
+    vi.useFakeTimers()
+    try {
+      const ctx = new Context()
+      let probe!: ProbePersistence
+      const fiber = await ctx.use({ name: 'probe-persistence', apply(inner: Context) { probe = new ProbePersistence(inner, false) } })
+      // A backend without a location shares no derived cache identity.
+      expect(probe.persistenceId).toBeUndefined()
+      probe.notify('a')
+      expect(vi.getTimerCount()).toBe(0)
+      const batches: (readonly SessionId[])[] = []
+      ctx.on('session-persistence/flush', (ids) => { batches.push(ids) })
+      probe.drainFlushed()
+      expect(batches).toEqual([])
+      probe.notify('b')
+      await fiber.dispose()
+      expect(batches).toEqual([['b']])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

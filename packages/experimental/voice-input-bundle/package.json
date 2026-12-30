@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-experimental-voice-input-bundle",
-  "description": "Experimental voice input with local SenseVoice; downloads its runtime on first use",
-  "version": "0.2.0-rc.1",
+  "description": "Experimental voice input with DeepSeek cloud recognition through a DeepSeek account or API key, and optional local SenseVoice",
+  "version": "0.4.1-alpha.1",
   "icon": "./icon.svg",
   "publishConfig": {
     "access": "public"
@@ -27,14 +27,19 @@
   "files": [
     "icon.svg",
     "locale/*.json",
+    "docs",
     "lib/index.js",
     "cordis.patch.yml",
-    "lib/types/**/*.d.ts"
+    "lib/types/**/*.d.ts",
+    "lib/types/**/*.d.ts.map",
+    "lib/**/*.js.map",
+    "src"
   ],
   "license": "MIT",
   "dependencies": {
     "@deepseek-ai/dsh-experimental-speech-to-text": "workspace:*",
     "@deepseek-ai/dsh-experimental-speech-to-text-sensevoice": "workspace:*",
+    "@deepseek-ai/dsh-speech-to-text-deepseek": "workspace:*",
     "@deepseek-ai/dsh-experimental-api-speech-to-text": "workspace:*",
     "@deepseek-ai/dsh-experimental-client-ui-voice-input": "workspace:*"
   },
@@ -44,7 +49,8 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "workspace:~",
     "@deepseek-ai/cordis-plugin-include": "workspace:~",
-    "js-yaml": "^4.2.0"
+    "@deepseek-ai/cordis-plugin-loader": "workspace:~",
+    "js-yaml": "^4.3.2"
   },
   "dsh": {
     "bundle": {

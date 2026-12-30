@@ -5,13 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import type { MockLlmBehavior, MockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
 import { startMockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import * as Retry from '../src/index.ts'
+import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 let context: Context | undefined
 const servers: Promise<MockLlmServer>[] = []
@@ -32,6 +34,7 @@ afterEach(async (test) => {
     ...servers.splice(0).map(async server => (await server).close()),
   ])
   vi.unstubAllEnvs()
+  vi.unstubAllGlobals()
   const failure = results.find(result => result.status === 'rejected')
   if (failure?.status === 'rejected') throw failure.reason
 })
@@ -52,7 +55,8 @@ async function harness(
   vi.stubEnv('DEEPSEEK_API_KEY', 'mock-key')
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  await ctx.plugin(LlmDeepSeek, {
+  await ctx.use(DeepSeekAuth)
+  await ctx.use(LlmDeepSeek, {
     baseURL,
     streamIdleTimeoutMs: options.streamIdleTimeoutMs ?? 1_000,
     retryPolicy: {
@@ -65,8 +69,8 @@ async function harness(
       },
     },
   })
-  await ctx.plugin(Retry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(Retry)
+  await ctx.use(AgentLoop, {})
   return ctx
 }
 
@@ -101,7 +105,7 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
   it('recovers from a true refused connection after the endpoint starts during backoff', async () => {
     const port = await unusedPort()
     context = await harness(`http://127.0.0.1:${port}`, { initialDelayMs: 100 })
-    const agent = await context.agentLoop.create(SessionId('wire-refused'), {
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-refused'), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })
@@ -136,7 +140,7 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
       successText: 'recovered response',
     })
     context = await harness(server.baseURL)
-    const agent = await context.agentLoop.create(SessionId(`wire-${behavior}`), {
+    const agent = await createTestAgent(context, brandString<SessionId>(`wire-${behavior}`), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })
@@ -167,7 +171,7 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
       successText: 'recovered from empty',
     })
     context = await harness(server.baseURL)
-    const agent = await context.agentLoop.create(SessionId('wire-empty'), {
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-empty'), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })
@@ -195,7 +199,7 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
       chunkSize: 100,
     })
     context = await harness(server.baseURL)
-    const agent = await context.agentLoop.create(SessionId('wire-partial-eof'), {
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-partial-eof'), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })
@@ -243,7 +247,7 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
     // the stalled attempt and the mock server's immediate successful response.
     context = await harness(server.baseURL, { streamIdleTimeoutMs: 1_000 })
     phase = 'creating agent'
-    const agent = await context.agentLoop.create(SessionId('wire-stall'), {
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-stall'), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })
@@ -259,12 +263,45 @@ describe('bounded retry through the real DeepSeek HTTP/SSE adapter', () => {
     expect(finalAssistantText(agent)).toBe('recovered after timeout')
   })
 
+  it('turns a body that never observes the abort into TIMEOUT and succeeds on the next request', async () => {
+    const server = await start(['success'], {
+      apiKey: 'mock-key',
+      successText: 'recovered from an ignored abort',
+    })
+    const realFetch = globalThis.fetch
+    let attempts = 0
+    // A transport that ignores the abort on an in-flight read, as undici does when
+    // the abort lands on a pending body read: the abandoned read never settles, so
+    // only the idle deadline can end this attempt.
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      attempts += 1
+      if (attempts > 1) return realFetch(input, init)
+      return Promise.resolve(new Response(
+        new ReadableStream<Uint8Array>({ start() {} }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ))
+    })
+    context = await harness(server.baseURL, { streamIdleTimeoutMs: 1_000 })
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-ignored-abort'), {
+      provider: 'deepseek-official',
+      model: 'mock-model',
+    })
+
+    await sendAndWait(context, agent)
+
+    expect(attempts).toBe(2)
+    expect(server.requests).toHaveLength(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'llm/retry').map(event => event.data.failure.code))
+      .toEqual(['TIMEOUT'])
+    expect(finalAssistantText(agent)).toBe('recovered from an ignored abort')
+  })
+
   it('stops after the configured transport retry budget is exhausted', async () => {
     const server = await start(['connection_reset', 'connection_reset', 'connection_reset'], {
       apiKey: 'mock-key',
     })
     context = await harness(server.baseURL)
-    const agent = await context.agentLoop.create(SessionId('wire-exhausted'), {
+    const agent = await createTestAgent(context, brandString<SessionId>('wire-exhausted'), {
       provider: 'deepseek-official',
       model: 'mock-model',
     })

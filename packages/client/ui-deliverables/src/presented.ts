@@ -1,7 +1,7 @@
 /** Validate declared workspace paths and address their native-open actions. */
 import type { PresentedFile } from '@deepseek-ai/dsh-tool-present/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 
 /** Authenticated POST route for opening a workspace file on the Host desktop. */
 export const PRESENT_OPEN_PATH = '/api/present.open'
@@ -11,7 +11,7 @@ export const PRESENT_HOST_PATH = '/api/present.host'
 
 /**
  * Browser-relative form of {@link PRESENT_OPEN_PATH}; see
- * .agents/notes/implemented/architecture/2026-09-14-web-document-relative-app-routes.md.
+ * scripts/verify-client-route-resolution.ts.
  */
 export const PRESENT_OPEN_ROUTE = PRESENT_OPEN_PATH.slice(1)
 

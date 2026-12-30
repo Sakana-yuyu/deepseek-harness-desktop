@@ -1,13 +1,75 @@
-import { spawnSync } from 'node:child_process'
+/**
+ * Executable lint checks use a private copy of the Git-tracked repository sources and configuration.
+ * Process-spawning cases set Vitest's case timeout to 90 seconds, including
+ * plain local runs without a CI override. Configuration-only cases keep the default.
+ */
+import { execFileSync, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { tmpdir } from 'node:os'
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { flattenDiagnosticMessageText, parseConfigFileTextToJson } from 'typescript'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-const repositoryRoot = fileURLToPath(new URL('..', import.meta.url))
+const sourceRepositoryRoot = fileURLToPath(new URL('..', import.meta.url))
+let repositoryRoot = ''
+let repositoryCopy: Promise<void> | undefined
+
+const copiedPathspecs = [
+  'tsconfig*.json', '.oxlintrc.json', '.oxlintrc.staged.json', 'package.json', 'lefthook.yml',
+  'apps', 'native', 'packages', 'python', 'scripts', 'vendor', 'website',
+]
+// Keeps more copies queued than libuv's four default file-system threads run at once.
+const copyConcurrency = 16
+
+function listGitFiles(option: '--cached' | '--deleted'): string[] {
+  return execFileSync('git', ['ls-files', '-z', option, '--', ...copiedPathspecs], {
+    cwd: sourceRepositoryRoot,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  }).split('\0').filter(path => path !== '')
+}
+
+/**
+ * Copies the tracked TypeScript, JavaScript, JSON, and Lefthook files present in the working tree.
+ * The file list comes from the Git index because concurrently running suites create and delete
+ * untracked directories inside the repository; walking the live tree fails when one disappears.
+ * The returned promise settles only after every started copy has settled.
+ */
+async function copyRepositorySources(target: string): Promise<void> {
+  const deleted = new Set(listGitFiles('--deleted'))
+  const paths = listGitFiles('--cached').filter(path =>
+    !deleted.has(path) && (/\.(?:json|[cm]?[jt]sx?)$/u.test(path) || path.endsWith('lefthook.yml')))
+  for (const directory of new Set(paths.map(path => dirname(path)))) {
+    await mkdir(join(target, directory), { recursive: true })
+  }
+  let next = 0
+  const copies = await Promise.allSettled(Array.from({ length: copyConcurrency }, async () => {
+    for (let path = paths[next++]; path !== undefined; path = paths[next++]) {
+      await copyFile(join(sourceRepositoryRoot, path), join(target, path))
+    }
+  }))
+  const failures = copies.flatMap((copy): unknown[] => copy.status === 'rejected' ? [copy.reason] : [])
+  if (failures.length > 0) throw new AggregateError(failures, `Copying repository sources to ${target} failed`)
+}
+
+// Probes belong to a private copy: repository compiler scans run in other workers and processes.
+beforeAll(async () => {
+  repositoryRoot = await mkdtemp(join(tmpdir(), 'dsh-oxlint-contract-'))
+  repositoryRoot = await realpath(repositoryRoot)
+  repositoryCopy = copyRepositorySources(repositoryRoot)
+  await repositoryCopy
+  await symlink(join(sourceRepositoryRoot, 'node_modules'), join(repositoryRoot, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir')
+}, 90_000)
+
+afterAll(async () => {
+  // A timed-out beforeAll leaves the copy running; beforeAll has already reported its outcome.
+  await Promise.allSettled([repositoryCopy])
+  if (repositoryRoot !== '') await rm(repositoryRoot, { recursive: true, force: true })
+}, 90_000)
 const oxlintCli = fileURLToPath(new URL('../node_modules/oxlint/bin/oxlint', import.meta.url))
 const tsxCli = fileURLToPath(new URL('../node_modules/tsx/dist/cli.mjs', import.meta.url))
 
@@ -20,7 +82,7 @@ function isUnknownArray(value: unknown): value is unknown[] {
 }
 
 function runRepositoryOxlint(args: readonly string[], env: NodeJS.ProcessEnv = {}) {
-  return spawnSync(process.execPath, [tsxCli, 'scripts/run-oxlint.ts', ...args], {
+  return spawnSync(process.execPath, [tsxCli, join(sourceRepositoryRoot, 'scripts/run-oxlint.ts'), ...args], {
     cwd: repositoryRoot,
     encoding: 'utf8',
     env: { ...process.env, NO_COLOR: '1', ...env },
@@ -43,6 +105,23 @@ async function writeContractConfig(suffix: string): Promise<string> {
   const path = join(repositoryRoot, `.oxlintrc.contract-${suffix}.json`)
   await writeFile(path, JSON.stringify({ extends: ['./.oxlintrc.json'], ignorePatterns: [] }))
   return path
+}
+
+/** Lints one probe file under `directory` with the repository rules, then removes the probe and its config. */
+async function lintProbe(directory: string, extension: string, source: string) {
+  const suffix = randomUUID()
+  const configPath = await writeContractConfig(suffix)
+  const path = join(repositoryRoot, directory, `oxlint-contract-${suffix}${extension}`)
+  try {
+    await writeFile(path, source)
+    const result = runOxlint(['--config', relative(repositoryRoot, configPath), '--format', 'unix', relative(repositoryRoot, path)])
+    return { result, output: normalizedOutput(result) }
+  } finally {
+    await Promise.all([
+      rm(path, { force: true }),
+      rm(configPath, { force: true }),
+    ])
+  }
 }
 
 describe('Oxlint executable contract', () => {
@@ -72,8 +151,9 @@ probePromise()
         const path = join(repositoryRoot, parent, `oxlint-contract-${suffix}${extension}`)
         await writeFile(path, source)
         paths.push([label, relative(repositoryRoot, path), tsconfig])
+        expect(existsSync(join(sourceRepositoryRoot, relative(repositoryRoot, path)))).toBe(false)
       }
-      const clientScript = 'scripts/client-bundle-purity.spec.ts'
+      const clientScript = 'scripts/client-bundle-chunk-deps.client.spec.ts'
 
       const result = runOxlint([
         '--config',
@@ -108,10 +188,7 @@ probePromise()
   }, 90_000)
 
   it('runs JavaScript compatibility and nursery rules', async () => {
-    const suffix = randomUUID()
-    const configPath = await writeContractConfig(suffix)
-    const path = join(repositoryRoot, 'scripts', `oxlint-contract-${suffix}.ts`)
-    const source = `export function firstProbe(): number {
+    const { result, output } = await lintProbe('scripts', '.ts', `export function firstProbe(): number {
   const first = 1
   const second = 2
   return first + second
@@ -128,30 +205,25 @@ export function hasValue(value: string): boolean {
 }
 
 export const longProbe = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
-`
+`)
 
-    try {
-      await writeFile(path, source)
-      const result = runOxlint([
-        '--config',
-        relative(repositoryRoot, configPath),
-        '--format',
-        'unix',
-        relative(repositoryRoot, path),
-      ])
-      const output = normalizedOutput(result)
+    expect(result.error).toBeUndefined()
+    expect(result.status, output).toBe(1)
+    expect(output).toContain('@stylistic(max-len)')
+    expect(output).toContain('sonarjs(no-identical-functions)')
+    expect(output).toContain('typescript(no-unnecessary-condition)')
+  }, 90_000)
 
-      expect(result.error).toBeUndefined()
-      expect(result.status, output).toBe(1)
-      expect(output).toContain('@stylistic(max-len)')
-      expect(output).toContain('sonarjs(no-identical-functions)')
-      expect(output).toContain('typescript(no-unnecessary-condition)')
-    } finally {
-      await Promise.all([
-        rm(path, { force: true }),
-        rm(configPath, { force: true }),
-      ])
-    }
+  it('runs React rules on Client sources', async () => {
+    const { result, output } = await lintProbe('packages/client/ui-primitives/src', '.tsx',
+      `export function KeylessList({ items }: { readonly items: readonly string[] }) {
+  return <ul>{items.map(item => <li>{item}</li>)}</ul>
+}
+`)
+
+    expect(result.error).toBeUndefined()
+    expect(result.status, output).toBe(1)
+    expect(output).toContain('react(jsx-key)')
   }, 90_000)
 
   it('keeps the complete stylistic contract in Oxlint', async () => {
@@ -219,7 +291,7 @@ export const longProbe = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +
     )
     expect(packageJson.devDependencies).not.toHaveProperty('eslint')
     expect(packageJson.devDependencies).not.toHaveProperty('@typescript-eslint/parser')
-    expect(existsSync(join(repositoryRoot, 'eslint.format.config.mjs'))).toBe(false)
+    expect(existsSync(join(sourceRepositoryRoot, 'eslint.format.config.mjs'))).toBe(false)
 
     const lefthook = await readFile(join(repositoryRoot, 'lefthook.yml'), 'utf8')
     expect(lefthook).toContain('scripts/run-oxlint.ts --config .oxlintrc.staged.json --fix')
@@ -228,30 +300,11 @@ export const longProbe = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +
   })
 
   it('reports an unused suppression', async () => {
-    const suffix = randomUUID()
-    const configPath = await writeContractConfig(suffix)
-    const path = join(repositoryRoot, 'scripts', `oxlint-contract-${suffix}.ts`)
+    const { result, output } = await lintProbe('scripts', '.ts', '// oxlint-disable-next-line no-console\nexport const value = 1\n')
 
-    try {
-      await writeFile(path, '// oxlint-disable-next-line no-console\nexport const value = 1\n')
-      const result = runOxlint([
-        '--config',
-        relative(repositoryRoot, configPath),
-        '--format',
-        'unix',
-        relative(repositoryRoot, path),
-      ])
-      const output = normalizedOutput(result)
-
-      expect(result.error).toBeUndefined()
-      expect(result.status, output).toBe(0)
-      expect(output).toContain('Unused oxlint-disable directive')
-    } finally {
-      await Promise.all([
-        rm(path, { force: true }),
-        rm(configPath, { force: true }),
-      ])
-    }
+    expect(result.error).toBeUndefined()
+    expect(result.status, output).toBe(0)
+    expect(output).toContain('Unused oxlint-disable directive')
   }, 90_000)
 
   it('allows Session history reads only in tests or with existing-call waivers', async () => {

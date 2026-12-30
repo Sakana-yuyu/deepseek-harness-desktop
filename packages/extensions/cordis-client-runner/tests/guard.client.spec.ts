@@ -8,6 +8,7 @@
  * CALLING fiber, so disposing it must remove them (HMR safety).
  */
 import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { describe, expect, it, vi } from 'vitest'
 import type { FC } from 'react'
 import type {
@@ -25,9 +26,9 @@ const C: FC<object> = () => null
 /** The exact running package carried by a Client dispatch. */
 function pkg(): DynamicCordisPackage {
   return {
-    pluginId: 'dyn-1' as CordisDynamicPluginId,
-    packageId: 'pkg-1' as CordisDynamicPackageId,
-    pluginRunId: 'run-1' as CordisDynamicPluginRunId,
+    pluginId: brandString<CordisDynamicPluginId>('dyn-1'),
+    packageId: brandString<CordisDynamicPackageId>('pkg-1'),
+    pluginRunId: brandString<CordisDynamicPluginRunId>('run-1'),
     name: 'demo',
   }
 }
@@ -53,7 +54,7 @@ interface Bench {
  */
 async function boot(inject: string[], extras: Record<string, unknown> = {}): Promise<Bench> {
   const ctx = new Context()
-  await ctx.plugin(SlotRegistry)
+  await ctx.use(SlotRegistry)
   const themeLayerDispose = vi.fn()
   const overrideTokens = vi.fn(() => themeLayerDispose)
   ctx.reflect.provide('theme', {
@@ -69,7 +70,7 @@ async function boot(inject: string[], extras: Record<string, unknown> = {}): Pro
   const claimed: unknown[] = []
   let nextPriority = 0
   let facade: Facade | undefined
-  const fiber = ctx.plugin({
+  const fiber = ctx.use({
     name: 'dyn/dyn-1',
     inject,
     apply: (own: Context) => {
@@ -143,6 +144,30 @@ describe('facade surface', () => {
   it('passes a primitive service through untouched', async () => {
     const bench = await boot(['flag'], { flag: 'on' })
     expect(bench.facade.flag).toBe('on')
+  })
+
+  it('resolves a legacy dot-separated declaration and property read (P19)', async () => {
+    // Cordis normalizes the declaration to `probe:child`; the façade must
+    // normalize the requested property name the same way before gating it.
+    const bench = await boot(['probe.child'], { 'probe.child': { ping: () => 'pong' } })
+    const child = bench.facade['probe.child'] as { ping(): string }
+    expect(child.ping()).toBe('pong')
+    expect('probe.child' in bench.facade).toBe(true)
+  })
+
+  it('reads a declared std service through ctx.std with the same gate and guard', async () => {
+    const probe = { ping: () => 'pong', escape: () => new Context() }
+    const bench = await boot(['std:probe'], { 'std:probe': probe, 'std:other': { ping: () => 'other' } })
+    const std = bench.facade.std as Record<string, unknown>
+    expect((std.probe as typeof probe).ping()).toBe('pong')
+    expect(() => (std.probe as typeof probe).escape()).toThrow(/service "std:probe" returned a cordis Context/)
+    expect(() => std.other).toThrow(/service "std:other" is not declared by your plugin/)
+    expect(() => std.missing).toThrow(/dynamic ctx does not expose "std:missing"/)
+    expect('std' in bench.facade).toBe(true)
+    expect('probe' in std).toBe(true)
+    expect('other' in std).toBe(false)
+    expect(std.then).toBeUndefined()
+    expect(() => { std.probe = 1 }).toThrow(/dynamic ctx is read-only; cannot assign "std.probe"/)
   })
 })
 

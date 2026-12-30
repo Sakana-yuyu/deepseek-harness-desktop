@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 /**
  * View registration acceptance on the real framework stack: the plugin fiber
  * registers Trajectory into a real SlotRegistry view ring, tabs
@@ -7,12 +8,12 @@
  * event ledger with its timing overview, and fiber disposal removes the tab.
  * Timeline projection and inclusive focus edge cases ride along.
  */
-import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
+import type { GlobalStandardProps, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { createElement, type ComponentProps, type FC, type ReactNode } from 'react'
-import { bindSnapshotSelector, SlotTestRuntime, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
-import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
+import { allowAllAccess, bindSnapshotSelector, SlotTestRuntime, stubConfigForm } from '@deepseek-ai/dsh-client-test-runtime'
+import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   EMPTY_CONVERSATION_SNAPSHOT, UiConversation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -21,18 +22,21 @@ import type {
   InputActions, InputState, RequestView, ViewTab,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { EMPTY_CHAT_SNAPSHOT } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type {
-  ChatSnapshot, LegacyConversationSlice,
-} from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { ChatSnapshot } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type {
-  SessionBinding, SessionListState, SessionProjectionMap, SessionSnapshot, UseProjection,
+import {
+  EMPTY_INBOX_DISPLAY,
+  type SessionBinding,
+  type SessionListState,
+  type SessionProjectionMap,
+  type SessionSnapshot,
+  type UseProjection,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
   ConversationSession, ConversationSessionHeader,
   type ConversationSessionHeaderProps, type ConversationSessionProps,
@@ -41,7 +45,7 @@ import { createConversationStore } from '@deepseek-ai/dsh-client-ui-conversation
 import { zh as conversationZh } from '@deepseek-ai/dsh-client-ui-conversation/src/client/locales.ts'
 import * as localePlugin from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-trajectory/client'
-import { apply as nodeApply } from '@deepseek-ai/dsh-client-ui-trajectory'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import type { TrajectoryTurnModel } from '../src/client/layout.ts'
 import { TrajectoryTimeline as LocalizedTrajectoryTimeline } from '../src/client/TrajectoryTimeline.tsx'
 import {
@@ -83,7 +87,7 @@ beforeEach(() => {
 })
 
 /** Node fixture: user prologue, two turns, one tool result inside turn 1. */
-const NODES: LegacyConversationSlice['nodes'] = [
+const NODES: TrajectorySnapshot['eventNodes'] = [
   { kind: 'user', seq: 1, time: 1_000, content: [], source: null },
   {
     kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1, blocks: [],
@@ -91,6 +95,7 @@ const NODES: LegacyConversationSlice['nodes'] = [
   },
   {
     kind: 'tool-result', seq: 3, time: 3_000, callId: 'c1', call: null, callTime: 2_200,
+    name: '', args: PartialArguments.EMPTY,
     content: [], isError: false, subCalls: [],
   },
   {
@@ -100,7 +105,7 @@ const NODES: LegacyConversationSlice['nodes'] = [
 ]
 
 function historySnapshot(
-  nodes: LegacyConversationSlice['nodes'],
+  nodes: TrajectorySnapshot['eventNodes'],
   inspection: Partial<TrajectorySnapshot> = {},
 ): TrajectorySnapshot {
   return {
@@ -114,17 +119,17 @@ function historySnapshot(
   }
 }
 
-function sessionSnapshot(nodes: LegacyConversationSlice['nodes']): SessionSnapshot {
+function sessionSnapshot(nodes: TrajectorySnapshot['eventNodes']): SessionSnapshot {
   return {
     sessionId: SID,
-    pendingSubmissions: [],
+    inbox: EMPTY_INBOX_DISPLAY,
     running: false,
     subagent: null,
     removed: false,
     openState: 'open',
     openError: null,
     hasMore: false,
-    loadingOlder: false,
+    loadingOlder: false, historyLoadStatus: 'idle', historyWasPartial: false,
     promptError: null,
     blank: nodes.length === 0,
     lastAgentError: null,
@@ -207,16 +212,18 @@ type StandaloneBaseProps = Omit<
 
 /** Standalone view props: the session-scope standard kit the outlet would bake. */
 function standaloneProps(
-  nodes: LegacyConversationSlice['nodes'],
+  nodes: TrajectorySnapshot['eventNodes'],
 ): StandaloneBaseProps {
   const trajectory = historySnapshot(nodes)
   const input = createSnapshotStore<InputState>({
     draft: '', attachmentIds: [], draftRev: 0, phase: 'plain', occurrences: [], queue: [],
   })
   const inputActions: InputActions = {
+    insertQuote: () => false,
     captureInsertion: () => ({ start: 0, end: 0, draftRev: 0 }),
     insertText: () => false,
     setDraft: () => {},
+    persistDraft: () => {},
     addAttachments: () => false,
     removeAttachment: () => {},
     pruneAttachments: () => {},
@@ -232,17 +239,20 @@ function standaloneProps(
     ),
     useSessionRetainInfo: () => undefined,
     useWorkspaces: emptyWorkspaces(),
+    ...allowAllAccess,
+    useContextMenu: contextMenuHook(),
+    ...responsiveHooks(), ...themeHooks(),
     useConversation: bindSnapshotSelector(createSnapshotStore(conversationSnapshot(trajectory))),
     useInput: bindSnapshotSelector(input),
     inputActions,
     useProjection,
     inspectCall: undefined,
+    inspectRequest: undefined,
     viewRequest: null,
     openView: () => {},
     completeViewRequest: () => {},
     // Image seats the outlet would bake: standalone renders omit the gallery.
     renderSlot: () => null,
-    SessionProvider: ({ children }) => <>{children}</>,
     loadImage: () => Promise.reject(new Error('standalone views load no images')),
     // The locale seat the outlet would inject for the declared namespace.
     t: tZh,
@@ -257,6 +267,7 @@ type ConversationTargetSources = {
 /** Real-stack bench: root Context + real SlotRegistry ring + the plugin fiber. */
 async function bench(snapshot = historySnapshot(NODES)) {
   const runtime = await SlotTestRuntime.create()
+  runtime.remote.provideNamespaces({ toolResults: {} })
   runtimes.push(runtime)
   const ctx = runtime.ctx
   const slots = runtime.slots
@@ -272,7 +283,9 @@ async function bench(snapshot = historySnapshot(NODES)) {
   const conversationStore = createSnapshotStore<ConversationSnapshot>(conversationSnapshot(snapshot))
   const uiConversation = new UiConversation(ctx, runtime.sessions)
   const { events, views } = uiConversation
-  const targetSources: ConversationTargetSources = {
+  // Only the targets this trajectory bench binds; a typed lookup keeps the map
+  // non-exhaustive so other packages' targets need no dependency here.
+  const targetSources: Partial<ConversationTargetSources> = {
     chat: createSnapshotStore<ChatSnapshot | undefined>(undefined),
     trajectory: trajectoryStore,
     'tool-todo-history': createSnapshotStore<ConversationViewSnapshotMap['tool-todo-history'] | undefined>(undefined),
@@ -281,7 +294,12 @@ async function bench(snapshot = historySnapshot(NODES)) {
     snapshot: conversationStore,
     openTurn: createSnapshotStore<number | undefined>(undefined),
     activate: () => {},
-    target: target => targetSources[target],
+    setInheritedHistoryFolded: () => {},
+    target: (target) => {
+      const source = targetSources[target]
+      if (source === undefined) throw new Error(`trajectory bench has no source for target "${target}"`)
+      return source
+    },
   }
   vi.spyOn(uiConversation, 'binding').mockReturnValue(binding)
   // The conversation entry's role: declare the ring, then seed the chat entry.
@@ -313,10 +331,10 @@ function tabsOf(slots: SlotRegistry): ViewTab[] {
     .map(e => ({ id: e.options.id!, label: resolveSlotLabel(e.options.label) ?? e.options.id! }))
 }
 
-type ConvViewOwner = Pick<ConvViewProps, 'inspectCall' | 'viewRequest' | 'openView' | 'completeViewRequest'>
+type ConvViewOwner = Pick<ConvViewProps, 'inspectCall' | 'inspectRequest' | 'viewRequest' | 'openView' | 'completeViewRequest'>
 
 function isConvViewOwner(owner: object): owner is ConvViewOwner {
-  return 'inspectCall' in owner && 'viewRequest' in owner
+  return 'inspectCall' in owner && 'inspectRequest' in owner && 'viewRequest' in owner
     && 'openView' in owner && typeof owner.openView === 'function'
     && 'completeViewRequest' in owner && typeof owner.completeViewRequest === 'function'
 }
@@ -342,9 +360,11 @@ function mount(fixture: Awaited<ReturnType<typeof bench>>) {
     draft: '', attachmentIds: [], draftRev: 0, phase: 'plain', occurrences: [], queue: [],
   }))
   const inputActions: InputActions = {
+    insertQuote: () => false,
     captureInsertion: () => ({ start: 0, end: 0, draftRev: 0 }),
     insertText: () => false,
     setDraft: vi.fn(),
+    persistDraft: vi.fn(),
     addAttachments: vi.fn(() => false),
     removeAttachment: vi.fn(),
     pruneAttachments: vi.fn(),
@@ -362,6 +382,9 @@ function mount(fixture: Awaited<ReturnType<typeof bench>>) {
     useSessionStatus,
     useSessionRetainInfo: () => undefined,
     useWorkspaces,
+    ...allowAllAccess,
+    useContextMenu: contextMenuHook(),
+    ...responsiveHooks(), ...themeHooks(),
     useProjection,
     useInput,
     inputActions,
@@ -383,13 +406,16 @@ function mount(fixture: Awaited<ReturnType<typeof bench>>) {
         const trajectory = injected as TrajectoryViewInjected
         return {
           loadOlder: trajectory.loadOlder,
+          loadImage: trajectory.loadImage,
           setActualDuration: trajectory.setActualDuration,
           useDuration: bindSnapshotSelector(trajectory.hooks.duration),
           t: tZh,
         }
       })()
       : injected
-    const viewProps: ConvViewProps = { ...owner, ...standardProps }
+    const viewProps: ConvViewProps & Pick<PropsRenderSlots<'conversation.trajectory.images'>, 'renderSlot'> = {
+      ...owner, ...standardProps, renderSlot: () => null,
+    }
     return (
       <View
         {...viewProps}
@@ -402,11 +428,15 @@ function mount(fixture: Awaited<ReturnType<typeof bench>>) {
     <>
       <ConversationSessionHeader
         hideChrome={false}
+        useEntryPins={selector => selector([])}
+        useEntryActions={selector => selector(false)}
+        setPinned={vi.fn()}
         {...standardProps}
         SessionProvider={({ children }) => children}
         useStore={bindSnapshotSelector(conversation)}
         actions={conversation.actions}
         renderSlot={() => null}
+        renderFactorySlot={() => null}
         open={vi.fn()}
         selectView={conversation.actions.setView}
         t={tConversation}
@@ -417,9 +447,10 @@ function mount(fixture: Awaited<ReturnType<typeof bench>>) {
         useStore={bindSnapshotSelector(conversation)}
         actions={conversation.actions}
         renderSlot={renderSlot}
-        bindDraftMirror={() => () => {}}
+        bindDraftPersistence={() => () => {}}
         openView={conversation.actions.openView}
         useInspectCall={selector => selector(undefined)}
+        useInspectRequest={selector => selector(undefined)}
       />
     </>,
   )
@@ -521,7 +552,6 @@ describe('tab switching in ConversationRoot', () => {
     expect(screen.queryByRole('columnheader')).toBeNull()
     expect(screen.getByRole('toolbar', { name: '轨迹工具栏' })).toBeTruthy()
     expect(screen.getByRole('region', { name: '轨迹时间线' })).toBeTruthy()
-    expect(view.container.querySelector('[data-conversation-composer-overlay]')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '收起所有轮次' }))
     expect(view.container.querySelector('[data-collapsed-summary="turn"]')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '展开所有轮次' }))
@@ -559,7 +589,7 @@ describe('tab switching in ConversationRoot', () => {
   })
 
   it('labels a standalone compaction as between-turn work in the ledger and inspector', async () => {
-    const nodes: LegacyConversationSlice['nodes'] = [
+    const nodes: TrajectorySnapshot['eventNodes'] = [
       { kind: 'user', seq: 1, time: 1_000, content: [], source: null },
       {
         kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1,
@@ -593,8 +623,39 @@ describe('tab switching in ConversationRoot', () => {
     expect(view.container.textContent).not.toContain('Turn null')
   })
 
+  it('reports a streaming Assistant record and a running compaction as pending', async () => {
+    const nodes: TrajectorySnapshot['eventNodes'] = [
+      { kind: 'user', seq: 1, time: 1_000, content: [], source: null },
+    ]
+    const requests: RequestView[] = [
+      {
+        purpose: 'assistant', startSeq: 2, turn: 1, step: 1,
+        startedAt: 2_000, completedAt: null, status: 'running',
+      },
+      {
+        purpose: 'compaction', startSeq: 3, turn: 1, step: 0,
+        startedAt: 3_000, completedAt: null, status: 'running',
+      },
+    ]
+    const b = await bench(historySnapshot(nodes, {
+      requests,
+      partial: { turn: 1, step: 1, blocks: [{ kind: 'text', text: 'still streaming' }] },
+    }))
+    mount(b)
+    fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+    const detail = () => screen.getByRole('complementary', { name: '事件详情' })
+
+    fireEvent.click(screen.getByRole('row', { name: /still streaming/ }))
+    expect(within(detail()).getByText('等待中')).toBeTruthy()
+    expect(within(detail()).queryByText('已完成')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '请求 #2 · 压缩' }))
+    expect(within(detail()).getByText('等待中')).toBeTruthy()
+    expect(within(detail()).queryByText('已压缩')).toBeNull()
+  })
+
   it('activates only the selected standalone compaction section', async () => {
-    const nodes: LegacyConversationSlice['nodes'] = [
+    const nodes: TrajectorySnapshot['eventNodes'] = [
       { kind: 'user', seq: 1, time: 1_000, content: [], source: null },
       {
         kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1,
@@ -807,7 +868,7 @@ describe('timeline projection', () => {
       expect(span?.getAttribute('data-assistant-timing')).toBe('true')
       expect(span?.style.getPropertyValue('--trajectory-assistant-ttft')).toBe('25%')
 
-      fireEvent.mouseEnter(span as HTMLElement)
+      fireEvent.pointerEnter(span as HTMLElement)
       act(() => { vi.advanceTimersByTime(499) })
       expect(view.container.querySelector('[role="tooltip"]')).toBeNull()
       act(() => { vi.advanceTimersByTime(1) })
@@ -1289,8 +1350,140 @@ describe('timeline projection', () => {
 })
 
 describe('TrajectoryView state', () => {
+  const nestedCallNodes: TrajectorySnapshot['eventNodes'] = [
+    { kind: 'user', seq: 1, time: 1_000, content: [], source: null },
+    {
+      kind: 'assistant', seq: 2, time: 2_000, turn: 1, step: 1,
+      blocks: [
+        { kind: 'text', text: 'parent assistant' },
+        { kind: 'tool-call', callId: 'root', name: 'run_code', argsRaw: '{}' },
+        { kind: 'tool-call', callId: 'sibling', name: 'write', argsRaw: '{}' },
+      ],
+    },
+    {
+      kind: 'tool-result', seq: 3, time: 4_000, callId: 'root',
+      name: 'run_code', args: PartialArguments.fromText('{}'),
+      call: { name: 'run_code', argsRaw: '{}' }, callTime: 2_100,
+      content: [], isError: false,
+      subCalls: [{
+        phase: 'start', args: PartialArguments.fromText('{}'),
+        callId: 'first-child', parentCallId: 'root', name: 'bash', argsRaw: '{}',
+        turn: 1, step: 1, time: 2_200, subCalls: [],
+      }, {
+        phase: 'start', args: PartialArguments.fromText('{}'),
+        callId: 'child', parentCallId: 'root', name: 'read', argsRaw: '{}',
+        turn: 1, step: 1, time: 2_300,
+        subCalls: [{
+          phase: 'start', args: PartialArguments.fromText('{}'),
+          callId: 'grandchild', parentCallId: 'child', name: 'grep', argsRaw: '{}',
+          turn: 1, step: 1, time: 2_400, subCalls: [],
+        }],
+      }],
+    },
+    {
+      kind: 'tool-result', seq: 4, time: 5_000, callId: 'sibling',
+      name: 'write', args: PartialArguments.fromText('{}'),
+      call: { name: 'write', argsRaw: '{}' }, callTime: 2_100,
+      content: [], isError: false, subCalls: [],
+    },
+  ]
+
+  it('folds only descendants, searches them, and reveals a requested grandchild through every fold', () => {
+    const nodes = nestedCallNodes
+    const props = {
+      ...standaloneProps(nodes),
+      ...standaloneHistory(historySnapshot(nodes)),
+      ...standaloneDuration(),
+    }
+    const view = render(<TrajectoryView {...props} />)
+    const collapse = screen.getByRole('button', { name: '收起所有子调用' })
+    expect(screen.getByRole('button', { name: '收起所有调用' }).nextElementSibling).toBe(collapse)
+    expect(screen.getByRole('row', { name: /子工具.*bash/ })).toBeTruthy()
+    fireEvent.click(collapse)
+    expect(screen.queryByRole('row', { name: /子工具.*bash/ })).toBeNull()
+    expect(screen.getByRole('row', { name: /工具.*run_code/ })).toBeTruthy()
+    expect(screen.getByRole('row', { name: /工具.*write/ })).toBeTruthy()
+    expect(screen.getByRole('row', { name: /收起的子调用/ }).textContent).toBe('…3 个工具调用 · bash, read, grep')
+    fireEvent.click(screen.getByRole('button', { name: '展开所有子调用' }))
+    expect(screen.getByRole('row', { name: /子工具.*bash/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '收起所有子调用' }))
+    fireEvent.keyDown(screen.getByRole('row', { name: /收起的子调用/ }), { key: 'Enter' })
+    expect(screen.getByRole('row', { name: /子工具.*bash/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '收起所有子调用' }))
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索轨迹' }), { target: { value: 'bash' } })
+    expect(screen.getByRole('row', { name: /子工具.*bash/ })).toBeTruthy()
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索轨迹' }), { target: { value: '' } })
+    expect(screen.queryByRole('row', { name: /子工具.*bash/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '收起所有调用' }))
+    fireEvent.click(screen.getByRole('button', { name: '收起所有轮次' }))
+    view.rerender(<TrajectoryView {...props} viewRequest={{ view: 'trajectory', focus: { kind: 'tool-call', callId: 'grandchild' } }} />)
+    expect(screen.getByRole('row', { name: /子工具.*grep/ }).getAttribute('aria-selected')).toBe('true')
+    expect(screen.queryByRole('row', { name: /收起的/ })).toBeNull()
+  })
+
+  it.each(['click', 'Enter', ' '])('expands a subcall summary with %j', (activation) => {
+    render(<TrajectoryView
+      {...standaloneProps(nestedCallNodes)}
+      {...standaloneHistory(historySnapshot(nestedCallNodes))}
+      {...standaloneDuration()}
+    />)
+    fireEvent.click(screen.getByRole('button', { name: '收起所有子调用' }))
+    const summary = screen.getByRole('row', { name: /收起的子调用.*3 个工具调用/ })
+    expect(summary.tabIndex).toBe(0)
+    if (activation === 'click') fireEvent.click(summary)
+    else fireEvent.keyDown(summary, { key: activation })
+    expect(screen.getAllByRole('row', { name: /子工具/ })).toHaveLength(3)
+    expect(screen.queryByRole('row', { name: /收起的子调用/ })).toBeNull()
+  })
+
+  it.each([
+    { outer: ['轮次'] },
+    { outer: ['调用'] },
+    { outer: ['调用', '轮次'] },
+  ])('preserves subcall folding through outer folds $outer', ({ outer }) => {
+    render(<TrajectoryView
+      {...standaloneProps(nestedCallNodes)}
+      {...standaloneHistory(historySnapshot(nestedCallNodes))}
+      {...standaloneDuration()}
+    />)
+    fireEvent.click(screen.getByRole('button', { name: '收起所有子调用' }))
+    for (const kind of outer) {
+      fireEvent.click(screen.getByRole('button', { name: `收起所有${kind}` }))
+    }
+    expect(screen.getAllByRole('row', { name: /收起的/ })).toHaveLength(1)
+    expect(screen.queryByRole('row', { name: /收起的子调用/ })).toBeNull()
+    for (const kind of outer.toReversed()) {
+      fireEvent.click(screen.getByRole('button', { name: `展开所有${kind}` }))
+    }
+    expect(screen.getByRole('row', { name: /收起的子调用/ })).toBeTruthy()
+    expect(screen.getByRole('row', { name: /工具.*write/ })).toBeTruthy()
+    expect(screen.queryByRole('row', { name: /子工具/ })).toBeNull()
+  })
+
+  it.each([
+    { interrupted: true, status: '失败' },
+    { interrupted: false, status: '已完成' },
+  ])('uses the settled response status when the Step start is unloaded: $status', ({ interrupted, status }) => {
+    const nodes: TrajectorySnapshot['eventNodes'] = [{
+      kind: 'assistant', seq: 10, time: 10_000, turn: 2, step: 3,
+      blocks: [{ kind: 'text', text: 'loaded response' }],
+      ...(interrupted ? { interrupted: true } : {}),
+    }]
+    render(<TrajectoryView
+      {...standaloneProps(nodes)}
+      {...standaloneHistory(historySnapshot(nodes))}
+      {...standaloneDuration()}
+    />)
+    fireEvent.click(screen.getByRole('row', { name: /loaded response/ }))
+    expect(within(screen.getByRole('tabpanel')).getByText(status)).toBeTruthy()
+    fireEvent.click(within(screen.getByRole('table')).getByRole('button', { name: '请求 #1' }))
+    expect(within(screen.getByRole('tabpanel')).getByText(status)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '助手消息' }))
+    expect(within(screen.getByRole('tabpanel')).getByText(status)).toBeTruthy()
+  })
+
   it('reveals resident history one bounded page at a time', async () => {
-    const nodes: LegacyConversationSlice['nodes'] = Array.from({ length: 5_000 }, (_, index) => ({
+    const nodes: TrajectorySnapshot['eventNodes'] = Array.from({ length: 5_000 }, (_, index) => ({
       kind: 'user' as const,
       seq: index + 1,
       time: index + 1,
@@ -1323,7 +1516,7 @@ describe('TrajectoryView state', () => {
   })
 
   it('keeps a replacement window bounded when its predecessor tail is absent', () => {
-    const nodes = (start: number): LegacyConversationSlice['nodes'] => Array.from(
+    const nodes = (start: number): TrajectorySnapshot['eventNodes'] => Array.from(
       { length: 100 },
       (_, index) => ({
         kind: 'user' as const,
@@ -1354,7 +1547,7 @@ describe('TrajectoryView state', () => {
       configurable: true,
       value: vi.fn(),
     })
-    const visibleNodes: LegacyConversationSlice['nodes'] = Array.from(
+    const visibleNodes: TrajectorySnapshot['eventNodes'] = Array.from(
       { length: 10 },
       (_, index) => ({
         kind: 'assistant' as const,
@@ -1365,19 +1558,19 @@ describe('TrajectoryView state', () => {
         blocks: [{ kind: 'text' as const, text: `visible response ${String(index + 1)}` }],
       }),
     )
-    const nodes: LegacyConversationSlice['nodes'] = [{
+    const nodes: TrajectorySnapshot['eventNodes'] = [{
       kind: 'assistant', seq: 2, time: 2, turn: 1, step: 1,
       blocks: [{ kind: 'tool-call', callId: 'boundary-call', name: 'bash', argsRaw: '{}' }],
     }, {
       kind: 'tool-result', seq: 3, time: 3, callId: 'boundary-call',
+      name: 'bash', args: PartialArguments.fromText('{}'),
       call: { name: 'bash', argsRaw: '{}' }, callTime: 2,
       content: [], isError: false, subCalls: [],
     }, ...Array.from({ length: 39 }, (_, index) => ({
       kind: 'compaction' as const,
+      summaryEventSeq: null,
       seq: index + 4,
       time: index + 4,
-      summary: null,
-      summaryEventSeq: null,
       shadowedItemCount: null,
       shadowedTokenCount: null,
     })), ...visibleNodes]
@@ -1424,20 +1617,22 @@ describe('TrajectoryView state', () => {
       seq: 3,
       time: 3,
       callId: 'hidden-root',
+      name: 'run_code', args: PartialArguments.fromText('{}'),
       call: { name: 'run_code', argsRaw: '{}' },
       callTime: 2,
       content: [],
       isError: false,
       subCalls: [{
-        phase: 'start' as const, callId: 'hidden-child', parentCallId: 'hidden-root', name: 'bash', argsRaw: '{}',
+        phase: 'start' as const, args: PartialArguments.fromText('{}'), callId: 'hidden-child', parentCallId: 'hidden-root', name: 'bash', argsRaw: '{}',
         turn: 1, step: 1, time: 3, subCalls: [],
       }],
     }, 'hidden-child'],
   ])('reveals a hidden resident %s call for cross-view inspection', (_kind, target, focus) => {
-    const nodes: LegacyConversationSlice['nodes'] = [
+    const nodes: TrajectorySnapshot['eventNodes'] = [
       { kind: 'user', seq: 1, time: 1, content: [], source: null },
       {
         kind: 'tool-result', seq: 2, time: 2, callId: 'unrelated', call: null, callTime: null,
+        name: '', args: PartialArguments.EMPTY,
         content: [], isError: false, subCalls: [],
       },
       target,
@@ -1455,12 +1650,72 @@ describe('TrajectoryView state', () => {
         {...standaloneProps([])}
         {...standaloneHistory(historySnapshot(nodes))}
         {...standaloneDuration()}
-        viewRequest={{ view: 'trajectory', focus }}
+        viewRequest={{ view: 'trajectory', focus: { kind: 'tool-call', callId: focus } }}
         completeViewRequest={completeViewRequest}
       />,
     )
 
     expect(completeViewRequest).toHaveBeenCalledOnce()
+  })
+
+  it('opens a model request addressed from Chat, revealing it beyond the resident history page', () => {
+    const nodes: TrajectorySnapshot['eventNodes'] = [
+      { kind: 'user', seq: 1, time: 1, content: [{ type: 'text', text: 'first' }], source: null },
+      {
+        kind: 'assistant', seq: 2, time: 2, turn: 1, step: 1,
+        blocks: [{ kind: 'text', text: 'first answer' }],
+      },
+      ...Array.from({ length: 50 }, (_, index) => ({
+        kind: 'user' as const,
+        seq: index + 3,
+        time: index + 3,
+        content: [{ type: 'text' as const, text: `later ${String(index + 1)}` }],
+        source: null,
+      })),
+    ]
+    const completeViewRequest = vi.fn()
+    render(
+      <TrajectoryView
+        {...standaloneProps([])}
+        {...standaloneHistory(historySnapshot(nodes))}
+        {...standaloneDuration()}
+        viewRequest={{ view: 'trajectory', focus: { kind: 'request', turn: 1, step: 1 } }}
+        completeViewRequest={completeViewRequest}
+      />,
+    )
+
+    expect(completeViewRequest).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a request that failed before any output', 1, 1],
+    ['an unknown request', 9, 9],
+  ])('addresses %s without an Assistant node', (_label, turn, step) => {
+    const nodes: TrajectorySnapshot['eventNodes'] = [
+      { kind: 'user', seq: 1, time: 1, content: [{ type: 'text', text: 'first' }], source: null },
+      ...Array.from({ length: 50 }, (_, index) => ({
+        kind: 'user' as const,
+        seq: index + 3,
+        time: index + 3,
+        content: [{ type: 'text' as const, text: `later ${String(index + 1)}` }],
+        source: null,
+      })),
+    ]
+    const requests: RequestView[] = [{
+      purpose: 'assistant', startSeq: 2, turn: 1, step: 1,
+      startedAt: 2, completedAt: 2, status: 'error', error: 'upstream 503',
+    }]
+    const completeViewRequest = vi.fn()
+    render(
+      <TrajectoryView
+        {...standaloneProps([])}
+        {...standaloneHistory(historySnapshot(nodes, { requests }))}
+        {...standaloneDuration()}
+        viewRequest={{ view: 'trajectory', focus: { kind: 'request', turn, step } }}
+        completeViewRequest={completeViewRequest}
+      />,
+    )
+    expect(completeViewRequest).toHaveBeenCalledTimes(turn === 1 ? 1 : 0)
   })
 
   it('persists the duration preference through the runtime snapshot-store seam', () => {
@@ -1472,6 +1727,7 @@ describe('TrajectoryView state', () => {
     const first = render(
       <TrajectoryView
         {...commonProps}
+        {...standaloneDuration()}
         useDuration={bindSnapshotSelector(firstDuration)}
         setActualDuration={(value) => { firstDuration.set(value) }}
       />,
@@ -1487,6 +1743,7 @@ describe('TrajectoryView state', () => {
     render(
       <TrajectoryView
         {...commonProps}
+        {...standaloneDuration()}
         useDuration={bindSnapshotSelector(restoredDuration)}
         setActualDuration={(value) => { restoredDuration.set(value) }}
       />,
@@ -1498,11 +1755,11 @@ describe('TrajectoryView state', () => {
 
 
   it('keeps ledger and timeline selection on the same event after prepend', () => {
-    const older: LegacyConversationSlice['nodes'][number] = {
+    const older: TrajectorySnapshot['eventNodes'][number] = {
       kind: 'user', seq: 1, time: 1_000,
       content: [{ type: 'text', text: 'older prompt' }], source: null,
     }
-    const current: LegacyConversationSlice['nodes'][number] = {
+    const current: TrajectorySnapshot['eventNodes'][number] = {
       kind: 'assistant', seq: 100, time: 5_000, turn: 2, step: 1,
       blocks: [{ kind: 'text', text: 'selected current response' }],
     }
@@ -1528,10 +1785,4 @@ describe('TrajectoryView state', () => {
     )).toBeTruthy()
   })
 
-})
-
-describe('node half', () => {
-  it('node apply is an intentional no-op (loader-managed lifecycle only)', () => {
-    expect(() => { nodeApply() }).not.toThrow()
-  })
 })

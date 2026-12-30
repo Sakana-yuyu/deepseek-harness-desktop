@@ -12,7 +12,7 @@
 - Heading: Markdown smoke
 - Tail loaded by scrolling: Markdown tail
 - Loaded images: relative image | absolute image | reference image
-- Viewers: Markdown -> Code -> Plain text
+- Viewers: Markdown -> Code
 - Same tab: true
 
 ## Basic HTML
@@ -52,6 +52,12 @@
 
 - UserUnit 2: selected and copied text aligns with the canvas
 
+## PDF mixed page widths
+
+- Narrow page: centered in the pane
+- Wide page: overflows to the right between 12px side insets
+- Fit width: sets the percentage that fits the page at the middle of the pane, and keeps it after resizing
+
 ## PDF page rotation
 
 - 90, 180, 270 degrees: selection and copied text align with canvas ink before and after resizing
@@ -65,13 +71,15 @@
 
 ## Image zoom
 
+- Contained sidebar PNG drags into the composer as an original-byte image attachment
 - Small PNG fit width remains at intrinsic size; 200% doubles it
 - SVG fit width -> 100% -> fit width toggles horizontal overflow: false -> true -> false
 - Image and Blob identities remain stable while zoom changes
+- Overflowing image drag pans both axes by 80px; releasing restores the grab cursor
 
 ## Code paging
 
-- Viewer: Code
+- Viewer: Code (only viewer)
 - Initial reading indicator: true
 - Loading feedback: centered 28px spinner with "Rendering document..."
 - Lines: 64 -> 65
@@ -101,9 +109,9 @@
 
 ## Delimited spreadsheets
 
-- CSV and TSV default to Spreadsheet; Plain text remains selectable
+- CSV and TSV default to Spreadsheet; Code remains selectable
 - Copied ID: 00123; copied literal formula: =SUM(1,2)
-- Plain-text round trip retains complete source lines
+- Switching to Code retains complete source lines
 - Reload replaces parsed cells: 00123 -> 00999
 
 ## Unknown suffix

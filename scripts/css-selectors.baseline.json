@@ -1,0 +1,76 @@
+{
+  "packages/client/ui-chat/src/client/chat/ChatView.module.css": {
+    "unkeyed-costly-subject": {
+      ".column[data-chat-motion] > :global([data-slot=\"conversation.chat.flow\"]) > :not([data-chat-motion])": 2,
+      ".column[data-chat-motion] > :not([data-chat-motion])": 2,
+      ".column[data-input-fold] > :global([data-slot=\"conversation.chat.flow\"]) > :not([data-chat-motion])": 1,
+      ".column[data-input-fold] > :not([data-chat-motion])": 1
+    }
+  },
+  "packages/client/ui-primitives/src/client/JsonTree.module.css": {
+    "has-outside-subject": {
+      ".row:has(:scope > .copySlot) > .stringField .stringToggleSlot": 1,
+      ".row:has(:scope > .stringField) > .copySlot": 1,
+      ".row:hover:not(:has(.row:hover)) > .copySlot": 1
+    }
+  },
+  "packages/client/ui-primitives/src/client/markdown/MarkdownText.module.css": {
+    "unkeyed-costly-subject": {
+      ".markdown li > *:last-child:not(:global(.md-code-block), .fenceSeat)": 1
+    },
+    "unkeyed-sibling": {
+      ".markdown :where(h4, h5, h6) + :where(ul, ol)": 1
+    }
+  },
+  "packages/client/ui-session-panel/src/client/SessionPanel.module.css": {
+    "has-outside-subject": {
+      ".head:hover:has(:scope > .grip) > .actions": 1,
+      ".panel :where([data-session-panel-row] > [data-row-part=\"body\"]:has([data-row-part=\"detail\"]) > [data-row-part=\"icon\"])": 1
+    }
+  },
+  "packages/client/ui-shortcuts/src/client/Reference.module.css": {
+    "has-outside-subject": {
+      ".row:has(:focus-visible) .rowActions": 1
+    }
+  },
+  "packages/client/ui-sidebar/src/client/SidebarRoot.module.css": {
+    "has-outside-subject": {
+      ".panelEntry:has(:focus-visible) .panelUnpin": 1,
+      ".panelEntry:has(.panelUnpin):has(:focus-visible) .panelTrailing": 1,
+      ".panelEntry:has(.panelUnpin):hover .panelTrailing": 1
+    }
+  },
+  "packages/client/ui-tool/src/client/tool/components/ToolRow.module.css": {
+    "has-outside-subject": {
+      ".row:not([aria-expanded=\"true\"]):has(.fileTargetLink:hover) .diffAdded": 1,
+      ".row:not([aria-expanded=\"true\"]):has(.fileTargetLink:hover) .diffRemoved": 1
+    }
+  },
+  "packages/client/ui-workspace/src/client/rows/Rows.module.css": {
+    "has-outside-subject": {
+      ".sessionRow:has(.pinnedAction) .pinIndicator": 1
+    }
+  },
+  "packages/experimental/client-ui-forge/src/client/ChangedFiles.module.css": {
+    "unkeyed-costly-subject": {
+      ".viewed > :not(.chevron):not(.name):not(.threads)": 1
+    }
+  },
+  "packages/experimental/timeline/src/client/timeline.css": {
+    "has-outside-subject": {
+      "body:has(.dsh-timeline[data-timeline-dock-open=\"true\"]) .timeline-dock[data-current-tree=\"true\"] .timeline-dock-action svg": 1,
+      "body:has(.dsh-timeline[data-timeline-dock-open=\"true\"]) .timeline-dock[data-current-tree=\"true\"] .timeline-dock-close": 1,
+      "body:has(.dsh-timeline[data-timeline-dock-open=\"true\"]) .timeline-dock[data-current-tree=\"true\"] .timeline-dock-open": 1
+    }
+  },
+  "scripts/review-workbench/web/style.css": {
+    "unkeyed-sibling": {
+      ".grid td .rule code + code": 1
+    }
+  },
+  "website/.vitepress/theme/code-group.css": {
+    "unkeyed-sibling": {
+      ".vp-code-group input:focus-visible + label": 1
+    }
+  }
+}

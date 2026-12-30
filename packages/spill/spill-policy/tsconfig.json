@@ -27,6 +27,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../spill"
     },
     {
@@ -40,6 +43,9 @@
     },
     {
       "path": "../../llm/token-meter"
+    },
+    {
+      "path": "../../core/tool-registry-ptc"
     }
   ]
 }

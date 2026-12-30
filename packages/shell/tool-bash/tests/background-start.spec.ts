@@ -43,7 +43,7 @@ describe('background job ownership during asynchronous shell startup', () => {
     child.process.status = 'completed'
     child.process.exitCode = 5
     child.exited.resolve(undefined)
-    expect(await hooks.done).toEqual({ status: 'completed', detail: 'exit code: 5' })
+    expect(await hooks.done).toEqual({ status: 'completed', detail: 'exit code: 5', exitCode: 5 })
   })
 
   it('aborts pending preparation through the job-owned signal', async () => {
@@ -109,8 +109,8 @@ describe('background job ownership during asynchronous shell startup', () => {
 
   it('reports a startup failure through job completion without publishing output', async () => {
     const render = vi.fn(processOutcome)
-    const hooks = processJob(async () => { throw new Error('remote sandbox unavailable') }, render)
-    expect(await hooks.done).toEqual({ status: 'failed', detail: 'remote sandbox unavailable' })
+    const hooks = processJob(async () => { throw new Error('environment sandbox unavailable') }, render)
+    expect(await hooks.done).toEqual({ status: 'failed', detail: 'environment sandbox unavailable' })
     expect(render).not.toHaveBeenCalled()
   })
 

@@ -27,7 +27,7 @@ import {
   compareOrRefreshGolden, fixtureUserPrompts,
   launchWebScaffold, recordFixture, watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { connectFreshWorkspace, newEnglishPage, saveFailureShot } from './support.ts'
+import { connectFreshWorkspace, newEnglishPage, saveFailureShot, writeComposerDraft } from './support.ts'
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('../../../snapshots/web/live-interactions', import.meta.url))
 const FIXTURE = join(SNAPSHOT_DIR, 'session.v3.jsonl')
@@ -41,6 +41,7 @@ const RUNNING_DRAFT_EXPECTED = join(SNAPSHOT_DIR, 'running-draft.expected.md')
 const ERROR_EXPECTED = join(SNAPSHOT_DIR, 'error-auth.expected.md')
 const RETRY_EXPECTED = join(SNAPSHOT_DIR, 'retry.expected.md')
 const RETRY_EXPANDED_EXPECTED = join(SNAPSHOT_DIR, 'retry-expanded.expected.md')
+const RETRY_REQUEST_EXPECTED = join(SNAPSHOT_DIR, 'retry-request.expected.md')
 const RETRY_EXHAUSTED_EXPECTED = join(SNAPSHOT_DIR, 'retry-exhausted.expected.md')
 const MODE = webSnapshotMode()
 const AUTH_PROVIDER_MESSAGE = 'Authentication Fails, Your api key: sk-preview-secret is invalid'
@@ -161,7 +162,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
       () => page.getByRole('status').filter({ hasText: 'Deep diving' }).isVisible(),
       { timeout: 10_000 },
     ).toBe(true)
-    await page.locator('[data-streaming="true"]')
+    await page.locator('[data-streaming="true"]:not([inert] *)')
       .getByText('partial', { exact: true })
       .waitFor({ timeout: 30_000 })
     const loadingSnapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold!.workspaceCwd)
@@ -195,7 +196,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     // (awaited above), but the abort frame reaches the browser over SSE — the
     // frozen-partial swap is eventually consistent, so poll rather than count.
     await expect.poll(() => page.locator('[data-composer-input]').first().isEnabled(), { timeout: 10_000 }).toBe(true)
-    await expect.poll(() => page.locator('[data-streaming="true"]').count(), { timeout: 10_000 }).toBe(0)
+    await expect.poll(() => page.locator('[data-streaming="true"]:not([inert] *)').count(), { timeout: 10_000 }).toBe(0)
     await expect.poll(() => page.getByRole('tooltip').count()).toBe(0)
     // Golden of the aborted end-state: the prompt bubble plus the frozen
     // partial ('partial' is the hang entry's replayed prefix) and no more.
@@ -222,11 +223,11 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     // AUTH is outside llm-retry's retryable set: no retry record.
     expect(sessionEvents.filter(e => e.type === 'llm/retry').length).toBe(0)
     await expect.poll(() => page.locator('[data-composer-input]').first().isEnabled(), { timeout: 10_000 }).toBe(true)
-    expect(await page.locator('[data-streaming="true"]').count()).toBe(0)
+    expect(await page.locator('[data-streaming="true"]:not([inert] *)').count()).toBe(0)
     const errorStatus = page.getByRole('status').filter({ hasText: 'This turn failed' })
     await errorStatus.waitFor({ timeout: 10_000 })
-    expect(await errorStatus.textContent()).toContain('API key is invalid')
-    expect(await errorStatus.textContent()).toContain('AUTH')
+    expect(await errorStatus.textContent()).toContain('The API key is invalid or lacks permission')
+    expect(await errorStatus.textContent()).not.toContain('AUTH')
     expect(await page.locator('body').textContent()).not.toContain('sk-preview-secret')
     const snapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold!.workspaceCwd)
     await compareOrRefreshGolden(ERROR_EXPECTED, snapshot, MODE)
@@ -240,20 +241,23 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
 
-  it.skipIf(MODE === 'record').each(['QUOTA', 'ACCOUNT_QUOTA'])(
-    'retains a %s failure after its Web notice expires and history reloads', async (code) => {
+  it.skipIf(MODE === 'record').each([
+    ['QUOTA', 'The API balance or quota is used up'],
+    ['ACCOUNT_QUOTA', 'Your DeepSeek account has no balance available'],
+  ])(
+    'retains a %s failure after its Web notice expires and history reloads', async (code, cause) => {
       await launch(() => ({
         patches: [{ at: 0, entry: { kind: 'throw', chunks: [], message: 'Provider quota exhausted', code } }],
       }))
       onTestFailed(() => saveFailureShot(page, `web-e2e-quota-${code}`))
       const { settled } = await sendPrompt()
       await settled
-      const notice = page.getByRole('alert').filter({ hasText: 'Request quota exhausted.' })
+      const notice = page.getByRole('alert').filter({ hasText: cause })
       await notice.waitFor({ timeout: 10_000 })
       expect(await page.getByRole('dialog').count()).toBe(0)
-      const failure = page.getByRole('status').filter({ hasText: code })
+      const failure = page.getByRole('status').filter({ hasText: cause })
       await failure.waitFor({ timeout: 10_000 })
-      expect(await failure.textContent()).toContain('Request quota exhausted.')
+      expect(await failure.textContent()).not.toContain(code)
       await notice.waitFor({ state: 'hidden', timeout: 10_000 })
       expect(await failure.isVisible()).toBe(true)
       const expected = fileURLToPath(new URL(`./expected/quota-notice/${code.toLowerCase()}.expected.md`, import.meta.url))
@@ -292,6 +296,40 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
 
+  it.skipIf(MODE === 'record')('wraps an active retry label inside a narrow conversation column', async () => {
+    await launch(() => ({ patches: [{ at: 0, entry: { kind: 'throw', chunks: [], message: 'upstream 503', code: 'SERVER' } }] }),
+      { mode: 'normal', maxRetries: 1, retryableCodes: ['SERVER'],
+        backoff: { initialDelayMs: 60_000, maxDelayMs: 60_000, jitterRatio: 0 } })
+    await scaffold!.ctx.settings.update('ui-theme', { fontSize: 17 })
+    const { settled } = await sendPrompt(90_000)
+    const retry = page.locator('[data-retry-row][data-active="true"]')
+    await retry.waitFor()
+    const originalStyle = await retry.getAttribute('style')
+    try {
+      const geometry = await retry.evaluate((element) => {
+        element.style.width = '200px'
+        const row = element.querySelector<HTMLElement>('[data-disclosure-row]')!
+        return { width: row.getBoundingClientRect().width,
+          scrollWidth: row.scrollWidth, clientWidth: row.clientWidth,
+          height: row.getBoundingClientRect().height,
+          minHeight: Number.parseFloat(getComputedStyle(row).minHeight) }
+      })
+      expect(geometry.width).toBeLessThanOrEqual(200)
+      expect(geometry.scrollWidth).toBe(geometry.clientWidth)
+      // The status wraps: the row grows past its single-line height.
+      expect(geometry.height).toBeGreaterThan(geometry.minHeight)
+      expect(await retry.getByRole('status').textContent()).toContain('Retrying')
+    } finally {
+      await retry.evaluate((element, style) => {
+        if (style === null) element.removeAttribute('style')
+        else element.setAttribute('style', style)
+      }, originalStyle)
+      await page.getByRole('button', { name: 'Stop generating', exact: true }).click()
+      await settled
+    }
+    expect(tripwire.pageErrors).toEqual([])
+  })
+
   it.skipIf(MODE === 'record')('recovers a transient SERVER failure through llm-retry and completes', async () => {
     const derived = deriveReplayScript(parseSessionLog(await readFile(FIXTURE, 'utf8')))
     expect(derived).toHaveLength(1)
@@ -308,11 +346,22 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
         // sourced from the recording, never copied into a committed sidecar.
         { at: 1, entry: derived[0]! },
       ],
-    }))
+    }), {
+      mode: 'normal', maxRetries: 5, retryableCodes: ['SERVER'],
+      backoff: { initialDelayMs: 25, maxDelayMs: 25, jitterRatio: 0 },
+    })
     onTestFailed(() => saveFailureShot(page, 'web-e2e-retry'))
     const releaseFailure = Promise.withResolvers<undefined>()
+    const retryReady = Promise.withResolvers<undefined>()
+    const releaseRetry = Promise.withResolvers<undefined>()
+    const requestStates: string[] = []
+    let attempts = 0
     // Retirement must follow a visible partial, not race the first browser paint.
     const stopHolding = scaffold!.ctx.on('llm/stream', async function* (_request, next) {
+      if (++attempts === 2) {
+        retryReady.resolve(undefined)
+        await releaseRetry.promise
+      }
       for await (const chunk of next()) {
         yield chunk
         if (chunk.type === 'text-delta' && chunk.text === RETRY_PARTIAL) await releaseFailure.promise
@@ -322,9 +371,20 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
       const { settled } = await sendPrompt(60_000)
       await page.getByText(RETRY_PARTIAL, { exact: true }).waitFor({ timeout: 15_000 })
       releaseFailure.resolve(undefined)
+      await retryReady.promise
+      await page.getByRole('tab', { name: 'Trajectory', exact: true }).click()
+      await page.getByRole('table').getByRole('button', { name: 'Request #1', exact: true }).click()
+      const overview = page.getByRole('tabpanel').locator('dl').first()
+      await overview.getByText('Pending', { exact: true }).waitFor()
+      await overview.getByText('Last attempt error', { exact: true }).waitFor()
+      expect(await overview.getByText('Error', { exact: true }).count()).toBe(0)
+      requestStates.push('# Retrying request', await overview.ariaSnapshot())
+      await page.getByRole('tab', { name: 'Chat', exact: true }).click()
+      releaseRetry.resolve(undefined)
       await settled
     } finally {
       releaseFailure.resolve(undefined)
+      releaseRetry.resolve(undefined)
       stopHolding()
     }
     expect(turnEndReasons(sessionEvents).at(-1)).toBe('completed')
@@ -345,19 +405,28 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
       scaffold!.workspaceCwd,
     )
     await compareOrRefreshGolden(RETRY_EXPANDED_EXPECTED, expanded, MODE)
+    await page.getByRole('tab', { name: 'Trajectory', exact: true }).click()
+    await page.getByRole('table').getByRole('button', { name: 'Request #1', exact: true }).click()
+    const overview = page.getByRole('tabpanel').locator('dl').first()
+    await overview.getByText('Completed', { exact: true }).waitFor()
+    await overview.getByText('Last attempt error', { exact: true }).waitFor()
+    expect(await overview.getByText('Error', { exact: true }).count()).toBe(0)
+    requestStates.push('# Recovered request', await overview.ariaSnapshot())
+    await compareOrRefreshGolden(RETRY_REQUEST_EXPECTED, requestStates.join('\n\n'), MODE)
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
 
-  it.skipIf(MODE === 'record')('surfaces the terminal turn error after transient retries exhaust', async () => {
+  it.skipIf(MODE === 'record')('continues after transient retries exhaust without another user bubble', async () => {
     // A whole-script replacement: three throw entries cover the first request
     // plus both budgeted retries (patches cannot reach past the one-call
     // derived script). The scenario-owned policy keeps exhaustion fast and
     // jitter-free instead of walking the shared default's five backed-off
     // attempts.
     const failure: ReplayEntry = { kind: 'throw', chunks: [], message: 'upstream 503', code: 'SERVER' }
+    const derived = deriveReplayScript(parseSessionLog(await readFile(FIXTURE, 'utf8')))
     await launch(
-      () => [failure, failure, failure],
+      () => [failure, failure, failure, ...derived],
       { mode: 'normal', maxRetries: 2, retryableCodes: ['SERVER'], backoff: { initialDelayMs: 25, maxDelayMs: 50, jitterRatio: 0 } },
     )
     onTestFailed(() => saveFailureShot(page, 'web-e2e-retry-exhausted'))
@@ -366,7 +435,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     expect(turnEndReasons(sessionEvents).at(-1)).toBe('error')
     expect(sessionEvents.filter(e => e.type === 'llm/retry').length).toBe(2)
     await expect.poll(() => page.locator('[data-composer-input]').first().isEnabled(), { timeout: 10_000 }).toBe(true)
-    expect(await page.locator('[data-streaming="true"]').count()).toBe(0)
+    expect(await page.locator('[data-streaming="true"]:not([inert] *)').count()).toBe(0)
     // The terminal error row must render even though the turn owns a retry
     // chain: exhausted recovery shares the failing turn, so suppressing the
     // row by retry history would leave the failure invisible.
@@ -378,6 +447,49 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     // context; the golden pins both.
     const snapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold!.workspaceCwd)
     await compareOrRefreshGolden(RETRY_EXHAUSTED_EXPECTED, snapshot, MODE)
+    await page.reload({ waitUntil: 'load' })
+    const resume = page.getByRole('button', { name: 'Continue generating', exact: true })
+    await resume.waitFor()
+    const input = page.locator('[data-composer-input]').first()
+    await writeComposerDraft(page, input, '/plan ')
+    await input.press('Enter')
+    const plan = page.getByRole('button', { name: 'Plan mode on, press to turn off', exact: true })
+    await plan.waitFor()
+    await expect.poll(() => input.textContent()).toBe('')
+    await plan.click()
+    await plan.waitFor({ state: 'hidden' })
+    await resume.waitFor()
+    expect(await resume.isEnabled()).toBe(true)
+    expect(turnEndReasons(sessionEvents)).toEqual(['error'])
+    await writeComposerDraft(page, input, 'A different instruction')
+    expect(await resume.count()).toBe(0)
+    expect(await page.getByRole('button', { name: 'Send message', exact: true }).isEnabled()).toBe(true)
+    await writeComposerDraft(page, input, '')
+    await resume.waitFor()
+    await page.setViewportSize({ width: 390, height: 844 })
+    // ResizeObserver collapses the model label after the viewport changes.
+    await expect.poll(async () => {
+      const bounds = await resume.boundingBox()
+      return bounds !== null && bounds.x + bounds.width <= 390
+    }).toBe(true)
+    expect(await resume.isEnabled()).toBe(true)
+    const continued = scaffold!.whenTurnSettled()
+    await resume.click()
+    await continued
+    expect(turnEndReasons(sessionEvents)).toEqual(['error', 'completed'])
+    expect(sessionEvents.some(event => event.type === 'user/message' && event.data.source.kind === 'plan-mode')).toBe(true)
+    const userMessages = sessionEvents.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'user'
+      ? [event.data] : [])
+    expect(userMessages.map(message => message.content)).toEqual([[{ type: 'text', text: PROMPT }]])
+    const retries = sessionEvents.filter(event => event.type === 'user/message' && event.data.source.kind === 'retry')
+    expect(retries).toHaveLength(1)
+    expect(retries[0]?.data).toMatchObject({ content: [], source: { kind: 'retry' } })
+    expect(sessionEvents.filter(event => event.type === 'turn/start')).toHaveLength(2)
+    expect(sessionEvents.filter(event => event.type === 'turn/end')).toHaveLength(2)
+    expect(await resume.count()).toBe(0)
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'continued.expected.md'),
+      await captureStableAria(page, '[class*="centerCol"]', scaffold!.workspaceCwd), MODE)
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
@@ -386,7 +498,7 @@ describe('web e2e: live-turn interactions (cancel / error / retry)', () => {
     await assertFixtureInventory(SNAPSHOT_DIR, [
       'session.v3.jsonl', 'cancel.expected.md', 'cancel-expanded.expected.md',
       'loading.expected.md', 'running-draft.expected.md', 'error-auth.expected.md',
-      'retry.expected.md', 'retry-expanded.expected.md', 'retry-exhausted.expected.md',
+      'retry.expected.md', 'retry-expanded.expected.md', 'retry-request.expected.md', 'retry-exhausted.expected.md', 'continued.expected.md',
     ])
   })
 })

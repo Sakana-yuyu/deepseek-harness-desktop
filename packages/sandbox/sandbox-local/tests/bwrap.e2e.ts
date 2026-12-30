@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readlinkSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
-import { bwrapProfileArgs } from '../src/profiles.ts'
+import { bwrapProfileArgs, bwrapRunnerArgv } from '@deepseek-ai/dsh-util-bwrap'
+import { temporaryRuntimeMount } from '@deepseek-ai/dsh-util-bwrap/src/runtime.ts'
+import { checkExtraWrites, checkRedirectedRoot } from './extra-roots.ts'
 
 /**
  * Keyless backend integration through `confine()` and a real bwrap process. With no rung forced,
@@ -39,7 +41,7 @@ async function tempDir(base: string): Promise<string> {
 
 async function provider(): Promise<LocalSandboxProvider> {
   ctx = new Context()
-  await ctx.plugin(LocalSandboxProvider, {})
+  await ctx.use(LocalSandboxProvider, {})
   return ctx.sandbox as LocalSandboxProvider
 }
 
@@ -51,6 +53,12 @@ async function runConfined(sandbox: LocalSandboxProvider, command: string, polic
 }
 
 describe.skipIf(!bwrapUsable)('sandbox-local: real bwrap confinement', () => {
+  it('grants explicit directories while denying unrelated and read-only writes', async () => {
+    await checkExtraWrites(await provider(), tempDir)
+  })
+  it('rejects a directory grant redirected by a confined command', async () => {
+    await checkRedirectedRoot(await provider(), tempDir)
+  })
   it('the passing probe selects the bwrap rung naturally — first in the ladder, full enforcement, EROFS dialect', async () => {
     const workdir = await tempDir(tmpdir())
     const sandbox = await provider()
@@ -142,5 +150,45 @@ describe.skipIf(!bwrapUsable)('sandbox-local: real bwrap confinement', () => {
     expect(result.status).toBe(0)
     expect(result.stdout).toBe('tmp-ok')
     expect(existsSync(target)).toBe(false)
+  })
+
+  it('workspace-write restores a shared runtime directory under /tmp read-only before mounting a workspace inside it', async () => {
+    const app = await tempDir('/tmp')
+    const resources = join(app, 'resources')
+    const workspace = join(resources, 'workspace')
+    mkdirSync(workspace, { recursive: true })
+    const executable = join(resources, 'primary-runtime/dependencies/node/bin/node')
+    const moduleFile = join(resources, 'app.asar/dsh/index.js')
+    const runtimeFile = join(resources, 'runtime.txt')
+    writeFileSync(runtimeFile, 'runtime-ok\n')
+    const siblingDir = await tempDir('/tmp')
+    const sibling = join(siblingDir, 'host-temp.txt')
+    writeFileSync(sibling, 'host-only\n')
+
+    const profile = bwrapRunnerArgv({ mode: 'workspace-write', workspaceRoot: workspace })
+    const tmpfs = profile.indexOf('--tmpfs')
+    const privateTmpFile = `/tmp/dsh-bwrap-e2e-private-${process.pid}.txt`
+    tempFiles.push(privateTmpFile)
+    const argv = [
+      ...profile.slice(0, tmpfs + 2),
+      ...temporaryRuntimeMount(executable, moduleFile),
+      ...profile.slice(tmpfs + 2),
+      '--',
+      'bash', '-c',
+      [
+        `cat ${runtimeFile}`,
+        `printf denied > ${runtimeFile} 2>/dev/null || echo read-only`,
+        `test -e ${sibling} && echo visible || echo hidden`,
+        `printf 'private-ok\\n' > ${privateTmpFile} && cat ${privateTmpFile}`,
+        `printf 'workspace-ok\\n' > ${workspace}/out.txt && cat ${workspace}/out.txt`,
+      ].join('\n'),
+    ]
+    const result = spawnSync(argv[0] as string, argv.slice(1), { timeout: 30_000, encoding: 'utf8' })
+    expect(result.status).toBe(0)
+    expect(result.stdout.split('\n')).toEqual(['runtime-ok', 'read-only', 'hidden', 'private-ok', 'workspace-ok', ''])
+    expect(readFileSync(runtimeFile, 'utf8')).toBe('runtime-ok\n')
+    expect(readFileSync(join(workspace, 'out.txt'), 'utf8')).toBe('workspace-ok\n')
+    expect(existsSync(sibling)).toBe(true)
+    expect(existsSync(privateTmpFile)).toBe(false)
   })
 })

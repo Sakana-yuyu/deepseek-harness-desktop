@@ -6,7 +6,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: minimal
-        order: 3
+        order: 4
+        availability: hidden
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -14,6 +15,23 @@
               prefix: You are a helpful software engineer assistant.
               complete: true
               includeRuntimeContext: false
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
           - id: persistent-shell
             name: cordis:group
             group: true

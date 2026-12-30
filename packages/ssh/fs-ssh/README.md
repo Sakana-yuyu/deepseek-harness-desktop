@@ -29,7 +29,9 @@ Mount this provider with [`dsh-ssh`](../ssh/README.md) and `sandboxPolicy`; use 
 
 `resolve()` canonicalizes paths on the remote host. `processPath()` and `fileUrl()` name files in that same remote namespace; they do not grant host-side access. File URLs encode literal percent signs, backslashes and newlines without changing the filename. `processPathFromHostPath()` returns `undefined`, so consumers requiring an installed executable or bootstrap must supply a remote artifact explicitly.
 
-Reads preserve the shared filesystem error codes. Writes and edits send the resolved per-call policy to the helper, which canonicalizes the workspace and enforces it beside the atomic mutation. Lost transport reports an I/O failure; a mutation may already have committed and is not retried automatically.
+Reads preserve the shared filesystem error codes. All six mutations send the resolved per-call policy to the helper; `patchText`, `deleteFile`, and `moveFile` use `fs.patch`, `fs.delete`, and `fs.move`, with guards and results matching the local provider. `writeBytes` sends the exact bytes as base64 to `fs.writeBytes`; one write accepts at most 8 MiB, and a larger one fails with `FS_TOO_LARGE` before anything is sent. Lost transport reports an I/O failure; a mutation may already have committed and is not retried automatically.
+
+Both write methods forward `FsWriteOptions` to the helper. The remote host applies its umask to the requested creation mode. If only the write options are invalid, the provider reports `FS_INVALID_ARGUMENT`. A malformed SSH request outside those options, including an invalid policy, causes `FS_IO_ERROR`.
 
 -----
 
@@ -76,6 +78,6 @@ This provider contributes no request-prefix content. Its consumers own model-vis
 <details>
 <summary>Working context for maintainers — click to expand</summary>
 
-No invariant companion is published. Wire validation and the owning filesystem, subprocess and sandbox providers enforce the observable obligations; this adapter adds no independently observed state relation.
+None.
 
 </details>

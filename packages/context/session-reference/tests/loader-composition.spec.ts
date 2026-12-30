@@ -1,5 +1,7 @@
 /** Real Loader composition preserves retrievable source text outside the bounded preview. */
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -9,13 +11,19 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as systemPromptPlugin from '@deepseek-ai/dsh-system-prompt'
 import * as toolsPlugin from '@deepseek-ai/dsh-tools'
 import * as fsPlugin from '@deepseek-ai/dsh-fs-local'
 import * as toolFsPlugin from '@deepseek-ai/dsh-tool-fs'
-import * as sessionPlugin from '@deepseek-ai/dsh-session'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import * as sessionPlugin from '@deepseek-ai/dsh-session-store'
+import * as sessionPersistencePlugin from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as sessionDataPlugin from '@deepseek-ai/dsh-session-data-persisted'
+import * as sessionProjectionPlugin from '@deepseek-ai/dsh-session-projection'
+import * as workingDirectoryPlugin from '@deepseek-ai/dsh-working-directory'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import { createDetachedSession, createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import * as queryPlugin from '@deepseek-ai/dsh-session-query-sqlite'
 import * as referencePlugin from '@deepseek-ai/dsh-session-reference'
 import * as spillPlugin from '@deepseek-ai/dsh-spill-local'
@@ -36,17 +44,25 @@ describe('session-reference real Loader composition', () => {
   it('logs a bounded preview and reads the full immutable spill owned by the target', async () => {
     root = await mkdtemp(join(tmpdir(), 'reference-loader-'))
     const spillRoot = join(root, 'spills')
+    const sessionsRoot = join(root, 'sessions')
     const fixture = await readFile(new URL('./fixtures/cordis.yml', import.meta.url), 'utf8')
     const configPath = join(root, 'cordis.yml')
-    await writeFile(configPath, fixture.replace('{{spillRoot}}', spillRoot.replaceAll('\\', '/')))
+    await writeFile(configPath, fixture
+      .replace('{{spillRoot}}', spillRoot.replaceAll('\\', '/'))
+      .replace('{{sessionsRoot}}', sessionsRoot.replaceAll('\\', '/')))
     const ctx = context = new Context()
     ctx.baseUrl = pathToFileURL(root).href + '/'
-    await ctx.plugin(Loader)
+    await ctx.use(Loader)
     ctx.loader.builtins.include = Include
     const modules = new Map<string, unknown>([
-      ['@deepseek-ai/dsh-session', sessionPlugin],
+      ['@deepseek-ai/dsh-session-store', sessionPlugin],
+      ['@deepseek-ai/dsh-session-persistence-jsonl', sessionPersistencePlugin],
+      ['@deepseek-ai/dsh-session-data-persisted', sessionDataPlugin],
+      ['@deepseek-ai/dsh-session-projection', sessionProjectionPlugin],
+      ['@deepseek-ai/dsh-working-directory', workingDirectoryPlugin],
       ['@deepseek-ai/dsh-system-prompt', systemPromptPlugin],
       ['@deepseek-ai/dsh-tools', toolsPlugin],
+      ['@deepseek-ai/dsh-tool-registry-native', NativeToolRegistry],
       ['@deepseek-ai/dsh-fs-local', fsPlugin],
       ['@deepseek-ai/dsh-tool-fs', toolFsPlugin],
       ['@deepseek-ai/dsh-session-query-sqlite', queryPlugin],
@@ -64,15 +80,16 @@ describe('session-reference real Loader composition', () => {
     await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(configPath).href } })
     await ctx.loader.await()
 
-    const target = ctx.sessions.create(SessionId('reference-target'))
+    const target = await createLiveSession(ctx, { id: brandString<SessionId>('reference-target') })
     const agent = { id: target.id, ctx, session: target } as Agent
     const direct = createUserMessage({
       content: [{ type: 'text', text: 'Use ' + referencePlugin.formatSessionReferenceMention({
-        sessionId: SessionId('reference-source'), label: 'Research',
+        sessionId: brandString<SessionId>('reference-source'), label: 'Research',
       }) }],
       source: { kind: 'user' },
     })
     const decision = await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+      modelSelection: { provider: 'mock', model: 'mock' },
       messages: [direct], turn: 1, step: 1, signal: new AbortController().signal,
     }, () => Promise.resolve({ kind: 'enter' as const, messages: [direct] }))
     expect(decision.kind).toBe('enter')
@@ -95,7 +112,8 @@ describe('session-reference real Loader composition', () => {
     }>
     expect(notices).toHaveLength(1)
     const notice = notices[0]!
-    expect(notice).toMatchObject({ sessionId: 'reference-source', capturedThroughSeq: 2, omittedMessages: 1 })
+    // The stored source closes its turn after the assistant message at seq 4; the capture ends at the log tail.
+    expect(notice).toMatchObject({ sessionId: 'reference-source', capturedThroughSeq: 6, omittedMessages: 1 })
     expect(notice.omittedBytes).toBeGreaterThan(0)
     expect(notice.fullSnapshot.status).toBe('saved')
     expect(notice.fullSnapshot.retrievalHint).toContain('offset/limit')
@@ -106,8 +124,8 @@ describe('session-reference real Loader composition', () => {
     const readLines: string[] = []
     let totalLines = Infinity
     for (let offset = 1; offset <= totalLines; offset += 7) {
-      const read = await ctx.tools.execute({
-        name: 'read', callId: ToolCallId(`read-${offset}`),
+      const read = await executeToolFixture(ctx, {
+        name: 'read', callId: brandString<ToolCallId>(`read-${offset}`),
         arguments: { file_path: notice.fullSnapshot.locator, offset, limit: 7 },
         signal: new AbortController().signal,
       })
@@ -131,10 +149,10 @@ describe('session-reference real Loader composition', () => {
     expect(await readdir(spillRoot)).toEqual([dirname(notice.fullSnapshot.locator).split(/[\\/]/).at(-1)])
 
     const captured = target.deriveMessages()
-    ctx.sessions.get(SessionId('reference-source'))!.append('user/message', createUserMessage({
+    ctx.sessions.get(brandString<SessionId>('reference-source'))!.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'LATER_SOURCE_MUTATION' }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
-    expect(Session.create(SessionId('replayed-target'), target.snapshotEvents()).deriveMessages()).toEqual(captured)
+    expect((await createDetachedSession(ctx, { id: brandString<SessionId>('replayed-target'), seed: target.snapshotEvents() })).deriveMessages()).toEqual(captured)
     expect(await readFile(notice.fullSnapshot.locator, 'utf8')).toBe(transcript)
   })
 })

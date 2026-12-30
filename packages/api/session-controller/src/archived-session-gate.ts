@@ -1,10 +1,7 @@
 /**
- * The controller's admission gate for archived Sessions: an archived
- * Session, or a subagent descendant of one, must not run a model step until
- * it is restored. The work a Session still runs is reported and stopped by
- * its owners — the Agent registry (`turn`), the job registry seam (`job`),
- * the Subagent runtime (`subagent`), and the Schedule plugin (`schedule`) —
- * through the Workspace registry's archive-admission events.
+ * Prevent archived Sessions and their descendants from running model steps. Check retained ancestry too
+ * because an intermediate Session may already have been released.
+ * @see [Use this package](../README.md#use-this-package)
  */
 
 import type { Context, Plugin } from '@deepseek-ai/cordis'
@@ -13,7 +10,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-workspace'
 
 /**
- * The gate as a plugin for `ctx.plugin(...)`: it loads once the Agent
+ * The gate as a plugin for `ctx.use(...)`: it loads once the Agent
  * registry, Session store, and Workspace registry are available and unwinds
  * with the plugin's fiber. A late waking delivery to an archived Session — a
  * subagent settlement, a queued follow-up — proposes a step the gate rejects,
@@ -33,9 +30,10 @@ export const ArchivedSessionGate: Plugin.Object<void> = {
 
 /**
  * Whether the Agent's Session, or a Session above it in its subagent lineage,
- * is archived. Lineage follows the durable header fields through
+ * is archived. This header-only check follows the durable fields through
  * subagent-origin Sessions only: a fork of an archived Session is an
- * independent conversation.
+ * independent conversation. The Subagent runtime separately checks managed
+ * ancestry when an intermediate Session is unavailable here.
  * @param ctx - Host context.
  * @param agent - the Agent proposing a step.
  * @returns whether an archived Session owns the step.

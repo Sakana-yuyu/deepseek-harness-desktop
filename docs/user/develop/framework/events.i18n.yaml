@@ -21,11 +21,11 @@
   en: 486df849733f05ff
   zh: 1031ccfa266c13b7
 /event-system/event-modes/bail-short-circuit:
-  en: bae8dbcf78cb8217
-  zh: 9310977dbfe6f197
+  en: b595d228557a30a6
+  zh: 6c48f1c7bd535ce4
 /event-system/event-modes/serial-ordered-execution:
-  en: f8937683891b0c88
-  zh: 071feca4572f3f97
+  en: fda40fb1548bb37a
+  zh: d0b38e8bcdb797c4
 /event-system/event-modes/waterfall-pipeline:
   en: 64a336bbc72680a6
   zh: 22fe42401ccf3dae
@@ -33,8 +33,8 @@
   en: 18070de55501a230
   zh: 0a34d22dc2662599
 /event-system/cordis-events-and-session-records:
-  en: 93102b27250eea35
-  zh: a97a0197f785a4aa
+  en: cc57387d7234bf92
+  zh: a0e3e20d85a3fcb5
 /event-system/event-listeners-are-effects:
   en: b7cc96734661caef
   zh: 442ec0da611cf644

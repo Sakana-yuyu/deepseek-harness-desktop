@@ -106,7 +106,8 @@ Function ${PREFIX}InstallerValidatePath
         ${GetParent} $2 $2
     ${Loop}
     System::Call 'kernel32::GetFullPathNameW(w "$InstallerPath", i ${NSIS_MAX_STRLEN}, w .r4, p 0) i.r0'
-    ${If} $0 == 0
+    ; Repeated trailing separators can normalize to a drive root.
+    ${If} $0 < 4
     ${OrIf} $0 >= ${NSIS_MAX_STRLEN}
         Return
     ${EndIf}
@@ -157,7 +158,13 @@ Function InstallerPreflight
         StrCpy $InstallerError "$(INSTALLER_PATH_WRITABLE)"
         Return
     ${EndIf}
-    IntOp $2 ${APP_64_UNPACKED_SIZE} + 65536
+    !ifdef APP_ARM64_UNPACKED_SIZE
+        IntOp $2 ${APP_ARM64_UNPACKED_SIZE} + 65536
+    !else ifdef APP_64_UNPACKED_SIZE
+        IntOp $2 ${APP_64_UNPACKED_SIZE} + 65536
+    !else
+        !error "Missing Windows application unpacked size"
+    !endif
     System::Int64Op $2 * 1024
     Pop $2
     System::Int64Op $0 < $2

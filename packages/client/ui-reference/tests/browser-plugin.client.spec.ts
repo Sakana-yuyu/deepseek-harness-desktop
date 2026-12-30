@@ -6,12 +6,19 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
+import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
+import {
+  FileReference, FolderReference, type FileReferenceInjected, type PathPresenceInjected,
+} from '../src/client/FileReference.tsx'
+import type { PathStat } from '../src/client/path-presence.ts'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError, TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionFixture } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
   CandidateRequest, ClientSessionContext, InputTriggerCandidate, InputTriggerSource,
-} from '@deepseek-ai/dsh-client-ui-input-trigger/client'
+} from '@deepseek-ai/dsh-client-input-trigger/client'
 import type { FileReferenceCandidate } from '@deepseek-ai/dsh-file-reference/types'
 import type { SessionReferenceMentionCandidate } from '@deepseek-ai/dsh-session-reference/types'
 import { apply, inject } from '../src/client/index.ts'
@@ -56,6 +63,25 @@ function request(
   }
 }
 
+function TextSlotDeclaration(
+  _props: PropsRenderSlots<'conversation.user.text.node' | 'conversation.input.overlay' | 'shell.overlay'>,
+): null {
+  return null
+}
+
+async function installTextSlots(ctx: Context, sessions: TestSessions): Promise<void> {
+  new UiConversation(ctx, sessions)
+  await ctx.use(SlotRegistry).await()
+  ctx.slots.register({
+    name: 'root',
+    children: {
+      'conversation.user.text.node': { kind: 'keyed', scope: 'session' },
+      'conversation.input.overlay': { kind: 'list', scope: 'session' },
+      'shell.overlay': { kind: 'list', scope: 'root' },
+    },
+  }, TextSlotDeclaration)
+}
+
 async function bench(
   files: RemoteLookup<FileReferenceCandidate> = vi.fn(() => Promise.resolve({
     ok: true as const,
@@ -82,6 +108,7 @@ async function bench(
     projectionValues?: { title?: string | null }
   }> = {},
   opening: Pick<SessionFixture, 'initialOpen' | 'snapshot'> = {},
+  stat: PathStat = vi.fn<PathStat>(() => new Promise(() => {})),
 ) {
   const ctx = new Context()
   ctx.provide('sidebarRight', { openResource: vi.fn() })
@@ -100,8 +127,9 @@ async function bench(
     }
   }
   new RemoteService(ctx)
-  ctx.provide('remote.fileReferences', { list: files })
-  ctx.provide('remote.sessionReferenceResolver', { candidates: sessions })
+  ctx.provide('remote:fileReferences', { list: files })
+  ctx.provide('remote:sessionReferenceResolver', { candidates: sessions })
+  ctx.provide('remote:workspaceFiles', { stat })
   ctx.provide('locale', new LocaleRuntime(ctx))
   const sessionStore = new TestSessions(async (action) => { await action() }, ctx)
   onTestFinished(async () => {
@@ -114,22 +142,30 @@ async function bench(
   for (const [id, summary] of Object.entries(listed)) {
     if (id !== session.sessionId) await sessionStore.add({ id, summary })
   }
+  await installTextSlots(ctx, sessionStore)
   const owner = sessionStore.retainFor(ctx, session.sessionId)
-  const fiber = ctx.plugin({ inject: [...inject], apply })
+  const fiber = ctx.use({ inject: [...inject], apply })
   await fiber.await()
   if (source === undefined) throw new Error('reference source was not registered')
   return { ctx, fiber, source, sessions: sessionStore, owner }
 }
 
+/** The Session-bound presence face a file or folder text node entry injects. */
+function injectedPresence(ctx: Context, key: 'file' | 'folder'): (id: SessionId) => PathPresenceInjected {
+  const entry = ctx.slots.entries('conversation.user.text.node').find(candidate => candidate.options.key === key)!
+  return entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => PathPresenceInjected)
+}
+
 describe('apply', () => {
   it('declares its services and releases the @ reference registration on disposal', async () => {
     expect(inject).toEqual([
-      'inputTriggers', 'locale', 'sessions', 'remote', 'remote.fileReferences',
-      'remote.sessionReferenceResolver', 'sidebarRight',
+      'inputTriggers', 'locale', 'sessions', 'remote', 'remote:fileReferences',
+      'remote:sessionReferenceResolver', 'remote:workspaceFiles', 'sidebarRight', 'slots', 'uiConversation',
     ])
     const { fiber } = await bench()
     let registered: InputTriggerSource | undefined
     const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
     ctx.provide('sidebarRight', { openResource: vi.fn() })
     ctx.provide('inputTriggers', {
       registerSource(source: InputTriggerSource) {
@@ -145,16 +181,47 @@ describe('apply', () => {
       }
     }
     new RemoteService(ctx)
-    ctx.provide('remote.fileReferences', { list: () => Promise.resolve({ ok: true, value: [] }) })
-    ctx.provide('remote.sessionReferenceResolver', { candidates: () => Promise.resolve({ ok: true, value: [] }) })
+    ctx.provide('remote:fileReferences', { list: () => Promise.resolve({ ok: true, value: [] }) })
+    ctx.provide('remote:sessionReferenceResolver', { candidates: () => Promise.resolve({ ok: true, value: [] }) })
+    ctx.provide('remote:workspaceFiles', { stat: vi.fn() })
     ctx.provide('locale', new LocaleRuntime(ctx))
-    ctx.provide('sessions', { list: { getSnapshot: () => ({ byId: {} }) } })
-    const ownFiber = ctx.plugin({ inject: [...inject], apply })
+    const sessions = new TestSessions(async (action) => { await action() }, ctx)
+    onTestFinished(() => sessions.disposeScopes())
+    ctx.provide('sessions', sessions)
+    await installTextSlots(ctx, sessions)
+    const ownFiber = ctx.use({ inject: [...inject], apply })
     await ownFiber.await()
     expect(registered).toMatchObject({ trigger: '@', name: 'reference', showGroupTitle: false })
+    expect(ctx.uiConversation.userText.entries().map(rule => rule.id)).toEqual(['file', 'folder'])
+    expect(ctx.slots.entries('conversation.user.text.node')).toMatchObject([
+      { options: { key: 'file' }, component: FileReference },
+      { options: { key: 'folder' }, component: FolderReference },
+    ])
+    expect(ctx.slots.entries('conversation.user.text.node')[0]?.inject).toBeTypeOf('function')
     await ownFiber.dispose()
     expect(registered).toBeUndefined()
+    expect(ctx.uiConversation.userText.entries()).toHaveLength(0)
+    expect(ctx.slots.entries('conversation.user.text.node')).toHaveLength(0)
     await fiber.dispose()
+  })
+
+  it('adds the file menu action and the Session drop targets when their optional services arrive', async () => {
+    const { ctx, fiber } = await bench()
+    const overlays = (): unknown[] => (['conversation.input.overlay', 'shell.overlay'] as const)
+      .flatMap(slot => ctx.slots.entries(slot).map(entry => [slot, entry.options.id]))
+    const register = vi.fn(() => () => {})
+    ctx.provide('contextMenus', { register })
+    await Promise.resolve()
+    expect(register).not.toHaveBeenCalled()
+    expect(overlays()).toEqual([])
+
+    ctx.provide('conversation', { input: { for: vi.fn() } })
+    await vi.waitFor(() => { expect(register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'reference.file', target: 'file' })) })
+    expect(overlays()).toEqual([
+      ['conversation.input.overlay', 'reference.session-drop'], ['shell.overlay', 'reference.session-drop'],
+    ])
+    await fiber.dispose()
+    expect(overlays()).toEqual([])
   })
 
   it('the node half applies without host-side behavior', () => {
@@ -641,6 +708,99 @@ describe('pick and codec', () => {
     await expect(source.codec?.serialize(mention, new AbortController().signal)).resolves.toBe(mention)
   })
 
+  it('confirms settled file and folder picks for the picking Session; a drill confirms nothing', async () => {
+    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
+    const { ctx, source } = await bench(undefined, undefined, {}, {}, stat)
+    const [directory, file] = await source.candidates(session, request(''))
+    const folderFace = injectedPresence(ctx, 'folder')
+    const fileFace = injectedPresence(ctx, 'file')
+    drill(source, directory!)
+    expect(folderFace(session.sessionId).keyedHooks.pathPresence('src/').getSnapshot()).toBeUndefined()
+    pick(source, directory!)
+    pick(source, file!)
+    expect(folderFace(session.sessionId).keyedHooks.pathPresence('src/').getSnapshot()).toBe('present')
+    expect(fileFace(session.sessionId).keyedHooks.pathPresence('docs/a b.md').getSnapshot()).toBe('present')
+    expect(folderFace(sid('other')).keyedHooks.pathPresence('src/').getSnapshot()).toBeUndefined()
+    folderFace(session.sessionId).keyedHooks.pathPresence('src/').subscribe(vi.fn())
+    expect(stat).not.toHaveBeenCalled()
+  })
+
+  it('writes settled picks by absolute path once the Session directory is known; a drill keeps the listed text', async () => {
+    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
+    const { ctx, source, sessions } = await bench(undefined, undefined, {}, {}, stat)
+    await sessions.updateSummary(session.sessionId, { cwd: '/workspace' })
+    await sessions.setProjection(session.sessionId, 'workingDirectory', '/workspace/.agents/worktrees/w')
+    const [directory, file] = await source.candidates(session, request(''))
+    expect(pick(source, directory!)).toEqual({
+      insert: {
+        source: 'reference',
+        ref: '@/workspace/.agents/worktrees/w/src/',
+        label: 'src/',
+        appearance: 'folder',
+        clipboardText: '@/workspace/.agents/worktrees/w/src/',
+      },
+    })
+    expect(pick(source, file!)).toEqual({
+      insert: {
+        source: 'reference',
+        ref: '@"/workspace/.agents/worktrees/w/docs/a b.md"',
+        label: 'a b.md',
+        appearance: 'file',
+        clipboardText: '@"/workspace/.agents/worktrees/w/docs/a b.md"',
+      },
+    })
+    expect(drill(source, directory!)).toEqual({ text: '@src/', continue: true })
+    // A settled quoted folder closes the quote that its listed spelling leaves open for a descent.
+    const [quotedDirectory] = await source.candidates(session, request('', { quoted: true }))
+    expect(pick(source, quotedDirectory!)).toMatchObject({ insert: { ref: '@"/workspace/.agents/worktrees/w/src/"' } })
+    // The sent echo carries the absolute path, so that path is the one confirmed.
+    expect(injectedPresence(ctx, 'folder')(session.sessionId).keyedHooks
+      .pathPresence('/workspace/.agents/worktrees/w/src/').getSnapshot()).toBe('present')
+    expect(injectedPresence(ctx, 'file')(session.sessionId).keyedHooks
+      .pathPresence('/workspace/.agents/worktrees/w/docs/a b.md').getSnapshot()).toBe('present')
+    expect(stat).not.toHaveBeenCalled()
+  })
+
+  it('writes settled picks against the selected execution host cwd while keeping drill text relative', async () => {
+    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
+    const { ctx, source, sessions } = await bench(undefined, undefined, {}, {}, stat)
+    await sessions.updateSummary(session.sessionId, { cwd: '/local' })
+    await sessions.setProjection(session.sessionId, 'workingDirectory', '/local')
+    await sessions.setProjection(session.sessionId, 'workingDirectoryHost', { id: 'build', cwd: '/srv/remote' })
+    const [directory, file] = await source.candidates(session, request(''))
+    expect(pick(source, directory!)).toEqual({
+      insert: {
+        source: 'reference',
+        ref: '@/srv/remote/src/',
+        label: 'src/',
+        appearance: 'folder',
+        clipboardText: '@/srv/remote/src/',
+      },
+    })
+    expect(pick(source, file!)).toEqual({
+      insert: {
+        source: 'reference',
+        ref: '@"/srv/remote/docs/a b.md"',
+        label: 'a b.md',
+        appearance: 'file',
+        clipboardText: '@"/srv/remote/docs/a b.md"',
+      },
+    })
+    expect(drill(source, directory!)).toEqual({ text: '@src/', continue: true })
+    expect(injectedPresence(ctx, 'folder')(session.sessionId).keyedHooks
+      .pathPresence('/srv/remote/src/').getSnapshot()).toBe('present')
+    expect(injectedPresence(ctx, 'file')(session.sessionId).keyedHooks
+      .pathPresence('/srv/remote/docs/a b.md').getSnapshot()).toBe('present')
+    expect(stat).not.toHaveBeenCalled()
+  })
+
+  it('keeps the listed spelling when the absolute path cannot be written as a mention', async () => {
+    const { source, sessions } = await bench()
+    await sessions.updateSummary(session.sessionId, { cwd: '/work"space' })
+    const [directory] = await source.candidates(session, request(''))
+    expect(pick(source, directory!)).toMatchObject({ insert: { ref: '@src/', clipboardText: '@src/' } })
+  })
+
   it('ignores candidates that do not carry a source-owned value', async () => {
     const { source } = await bench()
     expect(pick(source, { name: 'foreign candidate' })).toBeUndefined()
@@ -648,6 +808,39 @@ describe('pick and codec', () => {
 })
 
 describe('reference preview', () => {
+  it('stats each mention through its rendering Session and aborts outstanding stats on disposal', async () => {
+    const stat = vi.fn<PathStat>(() => new Promise(() => {}))
+    const { ctx, fiber, sessions } = await bench(undefined, undefined, {}, {}, stat)
+    await sessions.setProjection(session.sessionId, 'workingDirectoryHost', { id: 'build', cwd: '/remote' })
+    injectedPresence(ctx, 'file')(session.sessionId).keyedHooks.pathPresence('LICENSE').subscribe(vi.fn())
+    injectedPresence(ctx, 'folder')(sid('other')).keyedHooks.pathPresence('docs/').subscribe(vi.fn())
+    expect(stat.mock.calls.map(([sessionId, location]) => [sessionId, location])).toEqual([['target', { hostId: 'build', path: '/remote/LICENSE' }], ['other', { path: 'docs/' }]])
+    expect(stat.mock.calls.some(([, , signal]) => signal.aborted)).toBe(false)
+    await fiber.dispose()
+    expect(stat.mock.calls.every(([, , signal]) => signal.aborted)).toBe(true)
+  })
+
+  it('binds each inline file action to its originating Session', async () => {
+    const { ctx, sessions } = await bench()
+    const entry = ctx.slots.entries('conversation.user.text.node').find(candidate => candidate.options.key === 'file')!
+    const factory = entry.inject as NonNullable<typeof entry.inject> & ((id: SessionId) => FileReferenceInjected)
+    const openResource = vi.spyOn(ctx.sidebarRight, 'openResource')
+    factory(session.sessionId).openFile('docs/a b.md')
+    factory(sid('other')).openFile('notes.md')
+    const file = factory(session.sessionId)
+    await sessions.updateSummary(session.sessionId, { cwd: '/workspace' })
+    await sessions.setProjection(session.sessionId, 'workingDirectory', '/workspace/elsewhere')
+    expect(file.resolveFilePath('docs/a b.md')).toBe('/workspace/elsewhere/docs/a b.md')
+    await sessions.add({ id: 'other', summary: { cwd: '/other' } })
+    expect(factory(sid('other')).resolveFilePath('notes.md')).toBe('/other/notes.md')
+    expect(sessions.binding(sid('other'))).toBeUndefined()
+    expect(factory(sid('other')).resolveFilePath('/absolute.md')).toBe('/absolute.md')
+    expect(openResource.mock.calls).toEqual([
+      ['dsh-resource://file/session/target/docs/a%20b.md'],
+      ['dsh-resource://file/session/other/notes.md'],
+    ])
+  })
+
   it('opens plain and quoted file references without treating folders or sessions as files', async () => {
     const { ctx, source, fiber } = await bench()
     const openResource = vi.spyOn(ctx.sidebarRight, 'openResource')

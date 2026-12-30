@@ -27,6 +27,7 @@ const controllerCases: readonly {
   readonly name: string
   readonly hasModelTurn: boolean
   readonly configPath?: string
+  readonly cwdTextLength?: number
 }[] = [
   { name: 'handshake', hasModelTurn: false },
   { name: 'reject-extra-dirs', hasModelTurn: false },
@@ -40,6 +41,8 @@ const controllerCases: readonly {
     name: 'image-compaction',
     hasModelTurn: true,
     configPath: join(corpusDir, 'image-compaction', 'cordis.yml'),
+    // The compacted range holds the runtime-context message, so its token estimate follows the cwd text.
+    cwdTextLength: 192,
   },
 ] as const
 
@@ -62,12 +65,14 @@ const scenarios: Scenario[] = controllerCases.map((controller) => {
     ...(manifest.replay?.override === true ? { overridden: true } : {}),
     ...(manifest.header.pin === true ? { pinsHeader: true } : {}),
     ...(manifest.header.changes === undefined ? {} : { expectedHeaderChanges: manifest.header.changes }),
+    ...(manifest.header.promptChanges === undefined ? {} : { expectedPromptChanges: manifest.header.promptChanges }),
     headerClass: manifest.header.class,
     ...(systemPromptSource === undefined ? {} : { systemPromptSource }),
     ...(toolSchemasSource === undefined ? {} : { toolSchemasSource }),
     ...(manifest.platform === 'posix' ? { posixOnly: true } : {}),
     ...(manifest.platform === 'pwsh' ? { pwshOnly: true } : {}),
     ...(controller.configPath === undefined ? {} : { configPath: controller.configPath }),
+    ...(controller.cwdTextLength === undefined ? {} : { cwdTextLength: controller.cwdTextLength }),
     ...manifest.permission === undefined && manifest.environment === undefined
       ? {}
       : {

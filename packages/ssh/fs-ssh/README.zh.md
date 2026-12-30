@@ -29,7 +29,9 @@ kind: "package-reference"
 
 `resolve()` 在远端主机上规范化路径。`processPath()` 与 `fileUrl()` 在同一个远端命名空间中标识文件，并不授予主机侧访问能力。文件 URL 对字面的百分号、反斜杠和换行进行编码，保留原文件名。`processPathFromHostPath()` 返回 `undefined`，因此需要已安装可执行文件或引导程序的消费方必须显式提供远端产物。
 
-读取保留共享文件系统错误码。写入和编辑将已解析的逐次调用策略发送给辅助程序，由其规范化工作区并在原子修改所在位置执行策略。传输丢失报告 I/O 失败；修改可能已经提交，不会自动重试。
+读取保留共享文件系统错误码。六个变更操作都会向辅助进程发送已解析的逐次调用策略；`patchText`、`deleteFile` 和 `moveFile` 使用 `fs.patch`、`fs.delete` 和 `fs.move`，防护和结果与本地提供方一致。`writeBytes` 把原始字节以 base64 发到 `fs.writeBytes`；单次写入最多 8 MiB，更大的写入在发送前即以 `FS_TOO_LARGE` 失败。传输丢失报告为 I/O 失败；变更可能已经提交，且不会自动重试。
+
+两种写入方法都将 `FsWriteOptions` 转发给辅助进程。远端宿主在创建文件时对请求的权限应用其 umask。如果仅写入选项无效，提供方会报 `FS_INVALID_ARGUMENT`。如果 SSH 请求中的其他字段格式有误（例如策略无效），则会报 `FS_IO_ERROR`。
 
 -----
 
@@ -76,6 +78,6 @@ kind: "package-reference"
 <details>
 <summary>维护者工作上下文 — 点击展开</summary>
 
-本包不发布不变式伴随入口。消息校验及所属文件系统、子进程和沙箱提供方执行可观察的约束；此适配器没有增加可独立观察的状态关系。
+无。
 
 </details>

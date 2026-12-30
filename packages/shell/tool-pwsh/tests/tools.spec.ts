@@ -1,6 +1,6 @@
 /**
  * Consumer-surface tests for the `pwsh` tool over a FAKE bash executor,
- * exercised through `ctx.tools.execute()` so nothing bypasses the tool
+ * exercised through `executeToolFixture()` so nothing bypasses the tool
  * registry. The fake executor makes every seam outcome scriptable — output
  * text, truncation, timeout, abort, nonzero exits, background handles — so
  * these tests verify the schema, argument validation, workdir derivation,
@@ -9,35 +9,47 @@
  * background job wiring, and the UI presenters. Real-pwsh behavior
  * is pinned separately in integration.spec.ts.
  */
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createLiveSession, MemorySessionDataService, provideWorkingDirectoryFixture, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import ApprovalService from '@deepseek-ai/dsh-user-approval'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcess, ShellRunResult } from '@deepseek-ai/dsh-shell'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
 import SandboxPolicyService from '@deepseek-ai/dsh-sandbox-policy'
 import { escalationHintMarker, sandboxDenialMarker } from '@deepseek-ai/dsh-sandbox'
 import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import { processOutcome } from '../src/background.ts'
 import { renderPwshJobRead, renderPwshResult } from '../src/render.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Empty offset readers for fakes that never produce output. */
 const silentReader = { readFrom: (fromByte: number) => ({ text: '', nextOffset: fromByte, lossy: false }) }
+
+/** Use the newest id returned by the real registry, including settled jobs. */
+function currentId(ctx: Context, owner?: Agent): string {
+  const id = ctx.jobs.list(owner?.id).at(-1)?.id
+  if (id === undefined) throw new Error('background job was not registered')
+  return id
+}
 
 const testToolSignal = new AbortController().signal
 
@@ -141,12 +153,16 @@ function killableProcess(): ShellProcess {
 
 async function setup(toolConfig: Partial<ToolPwsh.Config> = {}, dshHome?: string) {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(BashEnvPlugin, dshHome === undefined ? {} : { dshHome })
-  await ctx.plugin(FakeBash)
-  await ctx.plugin(ToolPwsh, toolConfig)
+  provideWorkingDirectoryFixture(ctx)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(BashEnvPlugin, dshHome === undefined ? {} : { dshHome })
+  await ctx.use(FakeBash)
+  await ctx.use(ToolPwsh, toolConfig)
   const bash = ctx.shell as FakeBash
   return { ctx, bash }
 }
@@ -154,14 +170,18 @@ async function setup(toolConfig: Partial<ToolPwsh.Config> = {}, dshHome?: string
 /** Full harness: the generic job runtime + its controller, then the pwsh tool. */
 async function setupWithJobs(toolConfig: Partial<ToolPwsh.Config> = {}, dshHome?: string) {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry)
-  await ctx.plugin(ToolJobs)
-  await ctx.plugin(BashEnvPlugin, dshHome === undefined ? {} : { dshHome })
-  await ctx.plugin(FakeBash)
-  await ctx.plugin(ToolPwsh, toolConfig)
+  provideWorkingDirectoryFixture(ctx)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry)
+  await ctx.use(ToolJobs)
+  await ctx.use(BashEnvPlugin, dshHome === undefined ? {} : { dshHome })
+  await ctx.use(FakeBash)
+  await ctx.use(ToolPwsh, toolConfig)
   const bash = ctx.shell as FakeBash
   return { ctx, bash }
 }
@@ -212,25 +232,39 @@ class ConfiningFakeBash extends ShellExecutor {
 }
 
 /** Sandboxed composition: the shared policy service + a confining executor + the pwsh tool (+ optional approval). */
-async function setupSandboxed(withApproval = false) {
+async function setupSandboxed(withApproval = false, toolConfig: Partial<ToolPwsh.Config> = {}) {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry)
-  await ctx.plugin(ToolJobs)
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(SessionProjectionRegistry)
+  provideWorkingDirectoryFixture(ctx)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry)
+  await ctx.use(ToolJobs)
+  await ctx.use(BashEnvPlugin)
   // The loop's turnBoundary unit (the open-turn fold) is not mounted in this
   // bench — the loop itself is not composed. Register its open-turn fold so
   // the approval service's turn-enclosure gate reads the seeded log shape.
-  ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
-  await ctx.plugin(SandboxPolicyService, {})
-  await ctx.plugin(ConfiningFakeBash)
-  if (withApproval) await ctx.plugin(ApprovalService)
-  await ctx.plugin(ToolPwsh)
+  await ctx.use(SandboxPolicyService, {})
+  await ctx.use(ConfiningFakeBash)
+  if (withApproval) await ctx.use(ApprovalService)
+  await ctx.use(ToolPwsh, toolConfig)
   const bash = ctx.shell as ConfiningFakeBash
   return { ctx, bash }
+}
+
+/** Session owner for fake agents, so their Sessions append and fold like live ones. */
+const sessionHost = new Context()
+await sessionHost.use(SessionStore)
+await sessionHost.use(MemorySessionDataService)
+afterAll(() => sessionHost.fiber.dispose())
+let hostedSessions = 0
+
+/** Create a live Session for `rawId` in {@link sessionHost}, unique per call. */
+async function hostedSession(rawId: string): Promise<Session> {
+  return await createLiveSession(sessionHost, { id: brandString<SessionId>(`${rawId}-${++hostedSessions}`) })
 }
 
 /**
@@ -239,83 +273,51 @@ async function setupSandboxed(withApproval = false) {
  * appendable log (the approval service records decisions through
  * `session.append`).
  */
-function sandboxAgent(
+async function sandboxAgent(
   mode?: 'read-only' | 'workspace-write' | 'danger-full-access',
   ctx?: Context,
   onAppend?: (type: string) => void,
-): Agent {
-  const events: Array<{
-    type: string
-    seq: ReturnType<typeof SessionSeq>
-    time: number
-    data: Record<string, unknown>
-  }> = [
-    { type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 } },
-  ]
-  if (mode !== undefined) {
-    events.push({ type: 'sandbox/mode', seq: SessionSeq(1), time: 1, data: { mode } })
+): Promise<Agent> {
+  const session = await hostedSession('sandbox-session')
+  session.append('turn/start', { turn: 1 })
+  if (mode !== undefined) session.append('sandbox/mode', { mode })
+  if (onAppend !== undefined) {
+    sessionHost.on('session/event', (appended, event) => { if (appended === session) onAppend(event.type) })
   }
-  const id = SessionId('sandbox-session')
   return {
-    id,
-    ...ctx === undefined ? {} : { ctx: ctx.plugin(() => {}).ctx },
-    session: {
-      id,
-      header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false },
-      inheritedEventCount: SessionLogOffset(0),
-      firstLiveSeq: SessionLogOffset(0),
-      get seq() { return SessionLogOffset(events.length) },
-      eventAt: (seq: ReturnType<typeof SessionSeq>) => events[seq],
-      snapshotEvents: (
-        fromSeq = SessionLogOffset(0),
-        toSeqExclusive = SessionLogOffset(events.length),
-      ) => events.slice(fromSeq, toSeqExclusive),
-      append: (type: string, data: Record<string, unknown>) => {
-        const event = {
-          type,
-          seq: SessionSeq(events.length),
-          time: events.length,
-          data,
-        }
-        events.push(event)
-        onAppend?.(type)
-        return event
-      },
-    },
-  } as unknown as Agent
+    id: session.id,
+    ...ctx === undefined ? {} : { ctx: ctx.use(() => {}).ctx },
+    session,
+  } as Agent
 }
 
 /**
  * Build a fake {@link Agent} with the shared agent/session identity, give it a
  * dedicated lifecycle fiber for `Agent.ctx`, and register it in `ctx.agents`.
- * The fake session carries an empty event log (the sandbox-policy resolver
- * folds the log for mode overrides, mirroring a real session).
+ * Its live Session starts with an empty event log, which the sandbox-policy
+ * resolver folds for mode overrides, and records `cwd` in its header.
  */
-async function registerFakeAgent(ctx: Context, sessionId: string): Promise<Agent> {
-  const scopeFiber = ctx.plugin(() => {})
-  const id = SessionId(sessionId)
+async function registerFakeAgent(ctx: Context, sessionId: string, cwd?: string): Promise<Agent> {
+  const scopeFiber = ctx.use(() => {})
+  const id = brandString<SessionId>(sessionId)
+  // Each test's Session owner releases the id when the test finishes.
+  const owner = sessionHost.use({ inject: ['sessions'], apply: () => {} })
+  onTestFinished(() => owner.dispose())
+  const session = await createLiveSession(owner.ctx, { id, ...(cwd === undefined ? {} : { meta: { cwd } }) })
   const agent = {
     id,
     ctx: scopeFiber.ctx,
-    session: {
-      id,
-      header: { version: SESSION_FORMAT_VERSION, id, createdAt: 0, isSeeded: false },
-      inheritedEventCount: SessionLogOffset(0),
-      firstLiveSeq: SessionLogOffset(0),
-      seq: SessionLogOffset(0),
-      eventAt: () => undefined,
-      snapshotEvents: () => [],
-    },
-  } as unknown as Agent
-  await ctx.agents.register(agent)
+    session,
+  } as Agent
+  await registerTestAgent(ctx, agent)
   return agent
 }
 
 let callCounter = 0
 function call(ctx: Context, name: string, args: unknown, agent?: Agent) {
-  return ctx.tools.execute({
+  return executeToolFixture(ctx, {
     signal: testToolSignal,
-    callId: ToolCallId(`call-${++callCounter}`),
+    callId: brandString<ToolCallId>(`call-${++callCounter}`),
     name,
     arguments: args,
     ...agent ? { agent } : {},
@@ -344,9 +346,34 @@ async function callUntilText(
 }
 
 describe('registration', () => {
+  it.each([
+    ['foreground-only', setup],
+    ['job-backed', setupWithJobs],
+  ] as const)('requires description before command in the %s schema but runs without it', async (_mode, setupContext) => {
+    const { ctx, bash } = await setupContext()
+    try {
+      const schema = ctx.tools.getAll().find(tool => tool.name === 'pwsh')!
+      expect(Object.keys(schema.parameters.properties as Record<string, unknown>).slice(0, 2))
+        .toEqual(['description', 'command'])
+      expect(schema.parameters).toHaveProperty('required', ['description', 'command'])
+      expect(schema.description).toContain('Provide `description` before `command` in the arguments.')
+
+      bash.handler = () => runResult('ok')
+      const args = { command: 'Write-Output ok' }
+      const result = await call(ctx, 'pwsh', args)
+      expect(text(result)).toBe('ok')
+      expect(bash.requests.map(request => request.command)).toEqual([args.command])
+      const pwsh = ctx.tools.get('pwsh')!
+      expect(pwsh.presentCall?.(args)).toStrictEqual({ card: 'terminal', title: args.command })
+      expect(pwsh.presentResult?.(args, result)).toEqual({ card: 'terminal', output: 'ok', exitCode: 0 })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('registers the pwsh tool with its prompt section and schema', async () => {
     const { ctx } = await setupWithJobs()
-    const schema = ctx.tools.schemas().find(s => s.name === 'pwsh')
+    const schema = ctx.tools.getAll().find(s => s.name === 'pwsh')
     expect(schema).toBeDefined()
     expect(schema?.description).toContain('PowerShell command')
     expect(schema?.parameters.properties).toMatchObject({
@@ -356,7 +383,7 @@ describe('registration', () => {
       workdir: { type: 'string' },
       run_in_background: { type: 'boolean' },
     })
-    expect(schema?.parameters.required).toEqual(['command', 'description'])
+    expect(schema?.parameters.required).toEqual(['description', 'command'])
     const prompt = renderPrompt(await ctx.systemPrompt.assemble())
     expect(prompt).toContain('Non-zero exits are reported as `[exit code: N]` markers')
     expect(prompt).toContain('without a signal marker')
@@ -364,40 +391,67 @@ describe('registration', () => {
 
   it('registers a foreground-only schema without a job registry', async () => {
     const { ctx } = await setup()
-    const schema = ctx.tools.schemas().find(s => s.name === 'pwsh')!
+    const schema = ctx.tools.getAll().find(s => s.name === 'pwsh')!
     expect(Object.keys(schema.parameters.properties as Record<string, unknown>))
-      .toEqual(['command', 'description', 'timeoutMs', 'workdir'])
+      .toEqual(['description', 'command', 'timeoutMs', 'workdir'])
     expect(JSON.stringify(schema.parameters)).not.toContain('job_output')
   })
 
   it('stays pending until ctx.shell exists (inject)', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(ToolPwsh)
-    expect(ctx.tools.schemas()).toHaveLength(0)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(ToolPwsh)
+    expect(ctx.tools.getAll()).toHaveLength(0)
   })
 
   it('unregisters everything on fiber disposal (HMR safety)', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakeBash)
-    const fiber = await ctx.plugin(ToolPwsh)
-    expect(ctx.tools.schemas()).toHaveLength(1)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakeBash)
+    const fiber = await ctx.use(ToolPwsh)
+    expect(ctx.tools.getAll()).toHaveLength(1)
     await fiber.dispose()
-    expect(ctx.tools.schemas()).toHaveLength(0)
+    expect(ctx.tools.getAll()).toHaveLength(0)
   })
 })
 
 describe('argument validation', () => {
+  it.each([
+    [{ description: 'd' }, /missing required property "command"/],
+    [{ command: 'Write-Output hi', description: null }, /"description" must be a string/],
+    [{ command: 'Write-Output hi', description: 7 }, /"description" must be a string/],
+  ])('rejects a missing command or a non-string description: %j', async (args, message) => {
+    const { ctx, bash } = await setup()
+    const result = await call(ctx, 'pwsh', args)
+    expect(result.isError).toBe(true)
+    expect(text(result)).toMatch(message)
+    expect(bash.requests).toEqual([])
+  })
+
   it('rejects a blank command or description and a non-positive timeoutMs', async () => {
     const { ctx } = await setup()
     expect(text(await call(ctx, 'pwsh', { command: '  ', description: 'd' }))).toContain('expected a non-empty string')
     expect(text(await call(ctx, 'pwsh', { command: 'Write-Output hi', description: ' ' }))).toContain('expected a non-empty string')
     expect(text(await call(ctx, 'pwsh', { command: 'Write-Output hi', description: 'd', timeoutMs: -1 })))
       .toContain('invalid timeoutMs: expected a positive number')
+    for (const args of [
+      { command: '  ', description: 'd' },
+      { command: 'Write-Output hi', description: ' ' },
+      { command: 'Write-Output hi', description: 'd', timeoutMs: -1 },
+    ]) {
+      expect(await call(ctx, 'pwsh', args)).toMatchObject({ isError: true, error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
+    }
   })
 })
 
@@ -407,8 +461,7 @@ describe('execution through the bash seam', () => {
     tempDirs.push(dshHome)
     const { ctx, bash } = await setup({}, dshHome)
     bash.handler = () => runResult('hi\n')
-    const agent = await registerFakeAgent(ctx, 'session-1')
-    Object.assign(agent.session.header, { cwd: '/sessions/s1' })
+    const agent = await registerFakeAgent(ctx, 'session-1', '/sessions/s1')
     const result = await call(ctx, 'pwsh', {
       command: 'Write-Output hi',
       description: 'say hi',
@@ -421,6 +474,7 @@ describe('execution through the bash seam', () => {
     expect(request?.timeoutMs).toBe(1234)
     expect(request?.dshEnv).toEqual({
       DSH_HOME: dshHome,
+      DSH_NODE_EXECUTABLE: process.execPath,
       DSH_SHELL: '1',
       DSH_SESSION_ID: 'session-1',
     })
@@ -430,8 +484,7 @@ describe('execution through the bash seam', () => {
   it('resolves a relative workdir against the session cwd, absolute ones verbatim', async () => {
     const { ctx, bash } = await setup()
     bash.handler = () => runResult('ok\n')
-    const agent = await registerFakeAgent(ctx, 'session-cwd')
-    Object.assign(agent.session.header, { cwd: '/sessions/s1' })
+    const agent = await registerFakeAgent(ctx, 'session-cwd', '/sessions/s1')
     await call(ctx, 'pwsh', { command: 'pwd', description: 'cwd', workdir: 'sub/dir' }, agent)
     expect(bash.requests[0]?.workdir).toBe(resolvePath('/sessions/s1', 'sub/dir'))
     await call(ctx, 'pwsh', { command: 'pwd', description: 'cwd', workdir: resolvePath('/abs/path') }, agent)
@@ -454,9 +507,9 @@ describe('execution through the bash seam', () => {
     const { ctx, bash } = await setup()
     const controller = new AbortController()
     bash.handler = () => runResult('ok\n')
-    await ctx.tools.execute({
+    await executeToolFixture(ctx, {
       signal: controller.signal,
-      callId: ToolCallId('call-signal'),
+      callId: brandString<ToolCallId>('call-signal'),
       name: 'pwsh',
       arguments: { command: 'Write-Output ok', description: 'ok' },
     })
@@ -475,6 +528,7 @@ describe('execution through the bash seam', () => {
     if (result.isError) throw new Error('expected pwsh success')
     expect(result.value).toEqual({
       kind: 'foreground',
+      cwd: process.cwd(),
       exitCode: 2,
       signal: null,
       timedOut: false,
@@ -556,8 +610,7 @@ describe('per-call sandbox policy resolution', () => {
     const { ctx, bash } = await setupSandboxed()
     const sessionCwd = mkdtempSync(join(tmpdir(), 'dsh-tool-pwsh-policy-'))
     tempDirs.push(sessionCwd)
-    const agent = await registerFakeAgent(ctx, 'policy-session')
-    Object.assign(agent.session.header, { cwd: sessionCwd })
+    const agent = await registerFakeAgent(ctx, 'policy-session', sessionCwd)
     const result = await call(ctx, 'pwsh', { command: 'Write-Output hi', description: 'say hi' }, agent)
     expect(result.isError).toBe(false)
     // The policy preserves Session cwd spelling; its enforcing provider owns canonicalization.
@@ -583,14 +636,36 @@ describe('per-call sandbox policy resolution', () => {
     expect(plain.bash.requests[0]).not.toHaveProperty('sandboxPolicy')
   })
 
+  it('widens resolved policy from an enclosing parent execution token', async () => {
+    const { ctx, bash } = await setupSandboxed()
+    const parentToken = Symbol('run_code') as ToolExecutionToken
+    const release = ctx.sandboxPolicy.registerExecutionMode(parentToken, 'danger-full-access')
+    try {
+      await executeToolFixture(ctx, {
+        callId: brandString<ToolCallId>('child-pwsh'),
+        name: 'pwsh',
+        arguments: { command: 'Write-Output hi', description: 'say hi' },
+        signal: testToolSignal,
+        parent: { token: parentToken, host: undefined },
+      })
+      expect(bash.requests[0]?.sandboxPolicy?.mode).toBe('danger-full-access')
+    } finally {
+      release()
+    }
+  })
+
   it('fails load when a confining executor has no shared sandbox-policy resolver', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(ConfiningFakeBash)
-    await expect(ctx.plugin(ToolPwsh)).rejects.toThrow(
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(ConfiningFakeBash)
+    await expect(ctx.use(ToolPwsh)).rejects.toThrow(
       'tool-pwsh: the mounted bash executor confines but ctx.sandboxPolicy is missing',
     )
   })
@@ -606,7 +681,7 @@ describe('sandbox escalation through ctx.approval', () => {
 
   it('advertises the sandbox fields, the escalation clause, and the confined-mode contracts', async () => {
     const { ctx } = await setupSandboxed()
-    const schema = ctx.tools.schemas().find(item => item.name === 'pwsh')!
+    const schema = ctx.tools.getAll().find(item => item.name === 'pwsh')!
     const properties = schema.parameters.properties as Record<string, { enum?: string[]; description?: string }>
     expect(properties['sandbox_permissions']?.enum).toEqual(['workspace-write', 'danger-full-access'])
     expect(properties['sandbox_permissions']?.description).toContain('asks the user for approval')
@@ -615,57 +690,76 @@ describe('sandbox escalation through ctx.approval', () => {
     expect(schema.description).toContain('In both confined modes, programs cannot open named pipes')
     expect(schema.description).toContain('fails with EPERM')
 
-    for (const args of [
-      { command: 'Write-Output ok', description: 'd', sandbox_permissions: 'workspace-write' },
-      { command: 'Write-Output ok', description: 'd', justification: 'why' },
-      { command: 'Write-Output ok', description: 'd', sandbox_permissions: 'workspace-write', justification: ' ' },
-    ]) {
-      expect((await call(ctx, 'pwsh', args)).isError).toBe(true)
+    for (const [args, message] of [
+      [{ command: 'Write-Output ok', sandbox_permissions: 'workspace-write' }, 'sandbox_permissions requires a justification'],
+      [{ command: 'Write-Output ok', description: 'd', justification: 'why' }, 'justification is only valid together with sandbox_permissions'],
+      [{ command: 'Write-Output ok', description: 'd', sandbox_permissions: 'workspace-write', justification: ' ' }, 'invalid justification: expected a non-empty sentence'],
+    ] as const) {
+      const result = await call(ctx, 'pwsh', args)
+      expect(result.isError).toBe(true)
+      expect(text(result)).toContain(message)
     }
   })
 
   it('the escalation fields and the confined-mode clauses stay out of sandbox-less compositions', async () => {
     const { ctx } = await setup()
-    const schema = ctx.tools.schemas().find(item => item.name === 'pwsh')!
+    const schema = ctx.tools.getAll().find(item => item.name === 'pwsh')!
     expect(schema.description).not.toContain('ConstrainedLanguage')
     expect(schema.description).not.toContain('named pipes')
     expect(schema.description).not.toContain('sandbox_permissions')
     expect(schema.parameters.properties).not.toHaveProperty('sandbox_permissions')
   })
 
-  it('rejects injected escalation without a sandbox and narrower escalation without prompting', async () => {
-    const plain = await setup()
-    expect(text(await call(plain.ctx, 'pwsh', escalate))).toContain('not available in this composition')
-
-    const { ctx } = await setupSandboxed(true)
+  it('rejects a forced background call before asking for an escalation', async () => {
+    const { ctx, bash } = await setupSandboxed(true, { enableRunInBackground: false })
     const prompted = vi.fn()
     ctx.on('approval/request', () => { prompted(); return Promise.resolve<ApprovalOutcome>('allowed-once') })
-    const result = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: 'workspace-write' }, sandboxAgent('danger-full-access'))
-    expect(text(result)).toContain('not strictly wider')
+    const result = await call(ctx, 'pwsh', { ...escalate, run_in_background: true }, await sandboxAgent())
+    expect(text(result)).toContain('invalid arguments: run_in_background is disabled for this deployment (enableRunInBackground: false)')
+    expect(result).toMatchObject({ error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
+    expect(prompted).not.toHaveBeenCalled()
+    expect(bash.modes).toEqual([])
+  })
+
+  it('rejects injected escalation without a sandbox and keeps the current mode for a weaker escalation without prompting', async () => {
+    const plain = await setup()
+    const { command, description, sandbox_permissions, justification } = escalate
+    for (const args of [escalate, { command, description, sandbox_permissions }, { command, description, justification }]) {
+      const unavailable = await call(plain.ctx, 'pwsh', args)
+      expect(text(unavailable)).toContain('invalid arguments: sandbox_permissions and justification are not available in this composition')
+      expect(unavailable).toMatchObject({ error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
+    }
+
+    const { ctx, bash } = await setupSandboxed(true)
+    const prompted = vi.fn()
+    ctx.on('approval/request', () => { prompted(); return Promise.resolve<ApprovalOutcome>('allowed-once') })
+    const result = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: 'workspace-write' }, await sandboxAgent('danger-full-access'))
+    expect(result.isError, text(result)).toBe(false)
+    expect(bash.modes).toEqual(['danger-full-access'])
     expect(prompted).not.toHaveBeenCalled()
 
-    const malformed = sandboxAgent()
+    const malformed = await sandboxAgent()
     ;(malformed.session.append as unknown as (
       type: string,
       data: Record<string, unknown>,
     ) => unknown)('sandbox/mode', { mode: 'unknown-mode' })
-    expect(text(await call(ctx, 'pwsh', escalate, malformed))).toContain('not strictly wider')
+    expect(text(await call(ctx, 'pwsh', escalate, malformed))).toContain('unsupported sandbox escalation from "unknown-mode" to "workspace-write"')
   })
 
   it.each(['workspace-write', 'danger-full-access'] as const)('runs a repeated %s request without approval', async (mode) => {
     const { ctx, bash } = await setupSandboxed()
-    const result = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: mode }, sandboxAgent(mode))
+    const result = await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: mode }, await sandboxAgent(mode))
     expect(result.isError).toBe(false)
     expect(bash.modes).toEqual([mode])
   })
 
   it('fails closed when approval cannot be routed', async () => {
     const withoutService = await setupSandboxed()
-    expect(text(await call(withoutService.ctx, 'pwsh', escalate, sandboxAgent()))).toContain('no approval service')
+    expect(text(await call(withoutService.ctx, 'pwsh', escalate, await sandboxAgent()))).toContain('no approval service')
 
     const withService = await setupSandboxed(true)
     expect(text(await call(withService.ctx, 'pwsh', escalate))).toContain('no agent to route')
-    expect(text(await call(withService.ctx, 'pwsh', escalate, sandboxAgent()))).toContain('no approval channel')
+    expect(text(await call(withService.ctx, 'pwsh', escalate, await sandboxAgent()))).toContain('no approval channel')
   })
 
   it.each([
@@ -674,7 +768,7 @@ describe('sandbox escalation through ctx.approval', () => {
   ] as const)('maps an approval %s to its distinct failure', async (outcome, message) => {
     const { ctx, bash } = await setupSandboxed(true)
     ctx.on('approval/request', () => Promise.resolve<ApprovalOutcome>(outcome))
-    const result = await call(ctx, 'pwsh', escalate, sandboxAgent())
+    const result = await call(ctx, 'pwsh', escalate, await sandboxAgent())
     expect(text(result)).toContain(message)
     expect(bash.modes).toEqual([])
   })
@@ -682,10 +776,10 @@ describe('sandbox escalation through ctx.approval', () => {
   it('runs a granted foreground or background call under the approved mode', async () => {
     const { ctx, bash } = await setupSandboxed(true)
     ctx.on('approval/request', () => Promise.resolve<ApprovalOutcome>('allowed-once'))
-    const agent = sandboxAgent(undefined, ctx)
-    await ctx.agents.register(agent)
-    const foreground = await ctx.tools.execute({
-      callId: ToolCallId('sandbox-signal'),
+    const agent = await sandboxAgent(undefined, ctx)
+    await registerTestAgent(ctx, agent)
+    const foreground = await executeToolFixture(ctx, {
+      callId: brandString<ToolCallId>('sandbox-signal'),
       name: 'pwsh',
       arguments: escalate,
       agent,
@@ -696,22 +790,22 @@ describe('sandbox escalation through ctx.approval', () => {
     // with the result, and the ordinal is never reused.
     expect(ctx.jobs.list(agent.id)).toEqual([])
     const background = await call(ctx, 'pwsh', { ...escalate, run_in_background: true }, agent)
-    expect(text(background)).toBe('started background job pwsh-2')
+    expect(text(background)).toBe(`started background job ${currentId(ctx, agent)}`)
     expect(bash.modes).toEqual(['workspace-write', 'workspace-write'])
   })
 
   it('does not publish detached work when cancellation follows the escalation grant', async () => {
     const { ctx, bash } = await setupSandboxed(true)
     const controller = new AbortController()
-    const agent = sandboxAgent(undefined, ctx, (type) => {
+    const agent = await sandboxAgent(undefined, ctx, (type) => {
       if (type === 'approval/decided') controller.abort()
     })
-    await ctx.agents.register(agent)
+    await registerTestAgent(ctx, agent)
     ctx.on('approval/request', () => Promise.resolve<ApprovalOutcome>('allowed-once'))
     const started = vi.spyOn(bash, 'execute')
 
-    const result = await ctx.tools.execute({
-      callId: ToolCallId('cancelled-escalation-background'),
+    const result = await executeToolFixture(ctx, {
+      callId: brandString<ToolCallId>('cancelled-escalation-background'),
       name: 'pwsh',
       arguments: { ...escalate, run_in_background: true },
       agent,
@@ -728,7 +822,7 @@ describe('sandbox escalation through ctx.approval', () => {
 
   it('uses the session override for ordinary calls and evaluates widening against it', async () => {
     const { ctx, bash } = await setupSandboxed(true)
-    const agent = sandboxAgent('workspace-write')
+    const agent = await sandboxAgent('workspace-write')
     await call(ctx, 'pwsh', { command: 'Write-Output hi', description: 'ordinary' }, agent)
     ctx.on('approval/request', () => Promise.resolve<ApprovalOutcome>('allowed-once'))
     await call(ctx, 'pwsh', { ...escalate, sandbox_permissions: 'danger-full-access' }, agent)
@@ -768,7 +862,7 @@ describe('sandbox escalation through ctx.approval', () => {
   it('keeps the exhaustiveness backstop for a rogue approval implementation', async () => {
     const { ctx } = await setupSandboxed(true)
     ctx.approval.request = () => Promise.resolve('rogue' as ApprovalOutcome)
-    const result = await call(ctx, 'pwsh', escalate, sandboxAgent())
+    const result = await call(ctx, 'pwsh', escalate, await sandboxAgent())
     expect(text(result)).toContain('unreachable variant in EscalationOutcome')
   })
 })
@@ -779,13 +873,13 @@ describe('background execution through the job runtime', () => {
     const started = await call(ctx, 'pwsh', { command: 'Write-Output bg-ok', description: 'test command', run_in_background: true })
     expect(started.isError).toBe(false)
     if (started.isError) throw new Error('expected background pwsh success')
-    expect(started.value).toEqual({ kind: 'background', jobId: 'pwsh-1' })
-    expect(text(started)).toBe('started background job pwsh-1')
+    expect(started.value).toEqual({ kind: 'background', jobId: currentId(ctx), cwd: process.cwd() })
+    expect(text(started)).toBe(`started background job ${currentId(ctx)}`)
 
-    const read = await callUntilText(ctx, 'job_output', { job_id: 'pwsh-1' }, 'bg-ok')
+    const read = await callUntilText(ctx, 'job_output', { job_id: currentId(ctx) }, 'bg-ok')
     expect(text(read)).toContain('bg-ok')
     // A later read reports the terminal outcome in the generic status line.
-    const final = await callUntilText(ctx, 'job_output', { job_id: 'pwsh-1' }, '[status: completed, exit code: 0]')
+    const final = await callUntilText(ctx, 'job_output', { job_id: currentId(ctx) }, '[status: completed, exit code: 0]')
     expect(final.isError).toBe(false)
   })
 
@@ -794,11 +888,11 @@ describe('background execution through the job runtime', () => {
     bash.backgroundHandler = () => killableProcess()
     await call(ctx, 'pwsh', { command: 'Start-Sleep -Seconds 60', description: 'test command', run_in_background: true })
 
-    const killed = await call(ctx, 'job_kill', { job_id: 'pwsh-1' })
-    expect(text(killed)).toBe('requested cancellation of job pwsh-1')
+    const killed = await call(ctx, 'job_kill', { job_id: currentId(ctx) })
+    expect(text(killed)).toBe(`requested cancellation of job ${currentId(ctx)}`)
     // The cancel reached the process handle; the task settles as killed with
     // the signal detail mapped by processOutcome.
-    const final = await call(ctx, 'job_output', { job_id: 'pwsh-1', wait: true })
+    const final = await call(ctx, 'job_output', { job_id: currentId(ctx), wait: true })
     expect(text(final)).toContain('[status: killed, signal: SIGTERM]')
   })
 
@@ -806,21 +900,24 @@ describe('background execution through the job runtime', () => {
     const { ctx } = await setupWithJobs()
     const agent = await registerFakeAgent(ctx, 'sess-owner')
     const started = await call(ctx, 'pwsh', { command: 'Start-Sleep -Seconds 60', description: 'test command', run_in_background: true }, agent)
-    expect(text(started)).toBe('started background job pwsh-1')
+    expect(text(started)).toBe(`started background job ${currentId(ctx, agent)}`)
 
-    const anon = await call(ctx, 'job_output', { job_id: 'pwsh-1' })
+    const anon = await call(ctx, 'job_output', { job_id: currentId(ctx, agent) })
     expect(anon.isError).toBe(true)
     expect(text(anon)).toMatch(/belongs to another session/)
 
-    const killed = await call(ctx, 'job_kill', { job_id: 'pwsh-1' }, agent)
+    const killed = await call(ctx, 'job_kill', { job_id: currentId(ctx, agent) }, agent)
     expect(killed.isError).toBe(false)
-    await call(ctx, 'job_output', { job_id: 'pwsh-1', wait: true }, agent) // await settlement — no orphan
+    await call(ctx, 'job_output', { job_id: currentId(ctx, agent), wait: true }, agent) // await settlement — no orphan
   })
 
   it('fails loud when the job runtime is not loaded', async () => {
     const { ctx } = await setup() // no LocalJobRegistry / ToolJobs
     const result = await call(ctx, 'pwsh', { command: 'Start-Sleep -Seconds 60', description: 'test command', run_in_background: true })
-    expect(result.isError).toBe(true)
+    expect(result).toMatchObject({
+      isError: true,
+      error: { info: { name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' } },
+    })
     expect(text(result)).toContain('background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs')
   })
 
@@ -828,8 +925,8 @@ describe('background execution through the job runtime', () => {
     const { ctx, bash } = await setupWithJobs()
     const controller = new AbortController()
     controller.abort()
-    const result = await ctx.tools.execute({
-      callId: ToolCallId('call-pre-aborted'),
+    const result = await executeToolFixture(ctx, {
+      callId: brandString<ToolCallId>('call-pre-aborted'),
       name: 'pwsh',
       arguments: { command: 'Start-Sleep -Seconds 60', description: 'test command', run_in_background: true },
       signal: controller.signal,
@@ -845,12 +942,16 @@ describe('background execution through the job runtime', () => {
   it('never spawns the process when tasks.start preflight throws (no orphan, by construction)', async () => {
     // With no job controller, preflight fails before the executor can spawn.
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakeBash)
-    await ctx.plugin(ToolPwsh)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakeBash)
+    await ctx.use(ToolPwsh)
     const bash = ctx.shell as FakeBash
 
     const result = await call(ctx, 'pwsh', { command: 'Start-Sleep -Seconds 60', description: 'test command', run_in_background: true })
@@ -862,15 +963,15 @@ describe('background execution through the job runtime', () => {
 
   it('enableRunInBackground: false removes the parameter and rejects the call', async () => {
     const { ctx } = await setup({ enableRunInBackground: false })
-    const schema = ctx.tools.schemas().find(s => s.name === 'pwsh')!
+    const schema = ctx.tools.getAll().find(s => s.name === 'pwsh')!
     expect(Object.keys(schema.parameters.properties as Record<string, unknown>))
-      .toEqual(['command', 'description', 'timeoutMs', 'workdir'])
+      .toEqual(['description', 'command', 'timeoutMs', 'workdir'])
     expect(schema.description).not.toContain('run_in_background')
 
     // Schema omission is advertising; execution must also enforce the opt-out.
     const forced = await call(ctx, 'pwsh', { command: 'Write-Output hi', description: 'test command', run_in_background: true })
-    expect(forced.isError).toBe(true)
-    expect(text(forced)).toContain('run_in_background is disabled for this deployment')
+    expect(forced).toMatchObject({ isError: true, error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } } })
+    expect(text(forced)).toContain('invalid arguments: run_in_background is disabled for this deployment (enableRunInBackground: false)')
     const foreground = await call(ctx, 'pwsh', { command: 'Write-Output hi', description: 'test command' })
     expect(foreground.isError).toBe(false)
   })
@@ -879,16 +980,20 @@ describe('background execution through the job runtime', () => {
     // Bypasses the schemastery defaults on purpose: apply() must stand on its
     // own `?? true` fallback when embedded programmatically without the schema.
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakeBash)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakeBash)
     ToolPwsh.apply(ctx, {})
     // The job-backed variant registers from the registry fork, one turn later.
     await new Promise(resolve => setTimeout(resolve, 0))
-    const schema = ctx.tools.schemas()[0]!
+    const schema = ctx.tools.getAll()[0]!
     expect(schema.parameters.properties).toHaveProperty('run_in_background')
     expect(JSON.stringify(schema.parameters)).toContain('job_output')
   })
@@ -897,11 +1002,15 @@ describe('background execution through the job runtime', () => {
 describe('the background surface follows the job registry', () => {
   async function bare() {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakeBash)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakeBash)
     return { ctx, bash: ctx.shell as FakeBash }
   }
   const backgroundAdvertised = (ctx: Context): boolean =>
@@ -909,15 +1018,15 @@ describe('the background surface follows the job registry', () => {
 
   it('switches to the job-backed variant when a registry loads later, and back when it unloads', async () => {
     const { ctx, bash } = await bare()
-    await ctx.plugin(ToolPwsh)
+    await ctx.use(ToolPwsh)
     expect(backgroundAdvertised(ctx)).toBe(false)
 
-    const registry = await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
+    const registry = await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(backgroundAdvertised(ctx)).toBe(true)
     const started = await call(ctx, 'pwsh', { command: 'Write-Output swapped', description: 'test command', run_in_background: true })
-    expect(text(started)).toBe('started background job pwsh-1')
+    expect(text(started)).toBe(`started background job ${currentId(ctx)}`)
 
     // The registry leaves; the foreground-only variant returns in its place,
     // and the tool never disappears in between.
@@ -933,10 +1042,10 @@ describe('the background surface follows the job registry', () => {
 
   it('disposing the tool plugin while a registry is present removes the tool without restoring anything', async () => {
     const { ctx } = await bare()
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolJobs)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolJobs)
     const errors = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
-    const fiber = await ctx.plugin(ToolPwsh)
+    const fiber = await ctx.use(ToolPwsh)
     expect(backgroundAdvertised(ctx)).toBe(true)
     await fiber.dispose()
     await new Promise(resolve => setTimeout(resolve, 0))
@@ -981,6 +1090,17 @@ describe('UI presentation', () => {
       rawInput: 'Start-Sleep -Seconds 60',
       content: [{ type: 'text', text: 'long wait' }],
     })
+  })
+
+  it('shows a background command without a description block when omitted', async () => {
+    const { ctx } = await setupWithJobs()
+    expect(ctx.tools.get('pwsh')?.presentCall?.({ command: 'Get-Process', run_in_background: true }))
+      .toStrictEqual({ card: 'generic', title: 'Get-Process', kind: 'execute', rawInput: 'Get-Process' })
+  })
+
+  it('presentCall returns undefined for a missing command', async () => {
+    const { ctx } = await setup()
+    expect(ctx.tools.get('pwsh')?.presentCall?.({ description: 'List processes' })).toBeUndefined()
   })
 
   it('presentResult: a non-zero exit and a signal kill parse into exitCode / signal', async () => {
@@ -1171,12 +1291,12 @@ describe('processOutcome', () => {
 
   it('maps a completed process to its exit code', () => {
     expect(processOutcome(settled({ exitCode: 3 })))
-      .toEqual({ status: 'completed', detail: 'exit code: 3' })
+      .toEqual({ status: 'completed', detail: 'exit code: 3', exitCode: 3 })
   })
 
   it('defensively reads a null exit code as 0 (handle shapes from other executors)', () => {
     expect(processOutcome(settled({ exitCode: null })))
-      .toEqual({ status: 'completed', detail: 'exit code: 0' })
+      .toEqual({ status: 'completed', detail: 'exit code: 0', exitCode: 0 })
   })
 
   it('appends sandbox facts to the terminal detail', () => {
@@ -1187,5 +1307,89 @@ describe('processOutcome', () => {
     const runnerFailed = processOutcome(settled({ exitCode: 1, sandbox: { mode: 'read-only', denied: false, runnerFailed: true } }))
     expect(runnerFailed.detail).toContain('the sandbox runner itself failed under read-only mode')
     expect(processOutcome(settled({ sandbox: { mode: 'read-only', denied: false } })).detail).toBe('exit code: 0')
+  })
+})
+
+
+describe('resolved launch directory metadata', () => {
+  it.each([
+    { background: false, workdir: undefined },
+    { background: false, workdir: 'relative' },
+    { background: true, workdir: undefined },
+    { background: true, workdir: 'relative' },
+  ])('records the executor directory for background=$background and workdir=$workdir', async ({ background, workdir }) => {
+    const { ctx, bash } = await setupWithJobs()
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-pwsh-cwd-meta-'))
+    bash.handler = () => runResult('metadata-ok')
+    bash.backgroundHandler = () => fakeProcess('metadata-ok')
+    const current = join(directory, 'current')
+    const ensure = vi.spyOn(ctx.workingDirectory, 'ensure').mockResolvedValue(current)
+    const resolve = ctx.shell.resolve.bind(ctx.shell)
+    const resolving = vi.spyOn(ctx.shell, 'resolve').mockImplementation(request => ({ ...resolve(request), workdir: directory }))
+    const launch = vi.spyOn(ctx.shell, 'execute')
+    try {
+      const owner = await registerFakeAgent(ctx, 'directory-metadata')
+      const result = await call(ctx, 'pwsh', {
+        command: "[Console]::Out.Write('metadata-ok')", description: 'Read launch metadata', run_in_background: background,
+        ...workdir === undefined ? {} : { workdir },
+      }, owner)
+      expect(result.isError).toBe(false)
+      if (result.isError) throw new Error('expected shell success')
+      expect(result.value).toMatchObject({ cwd: directory })
+      expect(result.meta).toEqual({ cwd: directory })
+      expect(resolving).toHaveBeenCalledOnce()
+      expect(resolving).toHaveBeenCalledWith(expect.objectContaining({ workdir: workdir === undefined ? current : join(current, workdir) }))
+      expect(launch).toHaveBeenCalledWith(expect.objectContaining({ workdir: directory }))
+      expect(text(result)).toBe(background ? `started background job ${currentId(ctx, owner)}` : 'metadata-ok')
+      if (background) await call(ctx, 'job_output', { job_id: currentId(ctx, owner), wait: true }, owner)
+    } finally {
+      ensure.mockRestore()
+      resolving.mockRestore()
+      launch.mockRestore()
+      await ctx.fiber.dispose()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('launch failures without a job registry', () => {
+  it('classifies a platform spawn error and keeps this call\'s cancellation', async () => {
+    const { ctx } = await setup()
+    const missing = vi.spyOn(ctx.shell, 'execute').mockRejectedValueOnce(Object.assign(new Error('spawn pwsh ENOENT'), { code: 'ENOENT' }))
+    expect(await call(ctx, 'pwsh', { command: 'Write-Output ok', description: 'd' })).toMatchObject({
+      isError: true,
+      error: { info: { name: 'SubprocessError', code: 'SUBPROCESS_SPAWN_NOT_FOUND' } },
+    })
+    missing.mockRestore()
+
+    const controller = new AbortController()
+    const reason = new Error('caller stopped')
+    vi.spyOn(ctx.shell, 'execute').mockImplementationOnce(() => {
+      controller.abort(reason)
+      return Promise.reject(reason)
+    })
+    const aborted = await executeToolFixture(ctx, {
+      signal: controller.signal,
+      callId: brandString<ToolCallId>('launch-aborted'),
+      name: 'pwsh',
+      arguments: { command: 'Write-Output ok', description: 'd' },
+    })
+    expect(aborted).toMatchObject({ isError: true, error: { info: { name: 'AbortError', code: TOOL_ABORTED } } })
+  })
+
+  it('classifies a spawn error that settles after this call was cancelled', async () => {
+    const { ctx } = await setup()
+    const controller = new AbortController()
+    vi.spyOn(ctx.shell, 'execute').mockImplementationOnce(() => {
+      controller.abort(new Error('caller stopped'))
+      return Promise.reject(Object.assign(new Error('spawn pwsh ENOENT'), { code: 'ENOENT' }))
+    })
+    const result = await executeToolFixture(ctx, {
+      signal: controller.signal,
+      callId: brandString<ToolCallId>('launch-aborted-spawn-error'),
+      name: 'pwsh',
+      arguments: { command: 'Write-Output ok', description: 'd' },
+    })
+    expect(result).toMatchObject({ isError: true, error: { info: { name: 'SubprocessError', code: 'SUBPROCESS_SPAWN_NOT_FOUND' } } })
   })
 })

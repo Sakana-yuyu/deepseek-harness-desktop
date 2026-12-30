@@ -1,16 +1,17 @@
 /** Native JSONL reads enforce developer relationships before exposing stored data. */
 import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import { SessionPersistenceCorruptionError } from '@deepseek-ai/dsh-session-persistence'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { generationLogPath } from '../src/format.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
-const id = SessionId('native-developer-admission')
+const id = brandString<SessionId>('native-developer-admission')
 const modes = (['none', 'zstd'] as const).flatMap(compression => (['read', 'write'] as const).map(access => ({ compression, access })))
 const coordinates = { turn: 1, step: 1 }
 const developer = { type: 'developer/message', surfaceOp: 'append', data: {
@@ -44,7 +45,7 @@ describe.each(modes)('native developer admission ($compression, $access)', ({ co
     const path = generationLogPath(root, undefined, id, SESSION_FORMAT_VERSION, compression)
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, bytes)
-    await ctx.plugin(JsonlSessionPersistence, { root, compression })
+    await ctx.use(JsonlSessionPersistence, { root, compression })
     return { ctx, path, bytes, events }
   }
 

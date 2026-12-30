@@ -2,13 +2,14 @@
 // substructure references. Stable node and location stores make old snapshots
 // live readers rather than time-point views.
 
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands/types'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm/types'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
 import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry/types'
 import type { TodoItem } from '@deepseek-ai/dsh-tool-todo/client'
 import type { ContextProducerView, KnownContextForm } from './context-producer.ts'
+import type { PartialArguments } from '@deepseek-ai/dsh-util-values'
 export type { TodoItem }
 
 /** Request configuration recorded for one provider call. */
@@ -40,6 +41,8 @@ export type AssistantBlock =
 /** A finalized user message. */
 export interface UserMessageNode {
   kind: 'user'
+  /** Durable identity, absent only in synthetic projections. */
+  messageId?: MessageId
   seq: number
   /** Unix epoch ms from the source session event. */
   time: number
@@ -123,8 +126,9 @@ export type ModelRetryNode = LlmRetryEventData & {
 }
 
 /**
- * Durable terminal failure for a turn that ended with an error reason; the
- * turn's settled retry chain renders separately and never replaces this node.
+ * Durable terminal notice for a turn that ended with an error, a sign-out
+ * cancellation, or an interruption by a DSH stop; the turn's settled retry
+ * chain renders separately and never replaces this node.
  */
 export interface TurnErrorNode {
   kind: 'turn-error'
@@ -136,7 +140,11 @@ export interface TurnErrorNode {
   step: number
   /** Sanitized provider message; empty when a known code owns localized copy. */
   message: string
-  /** Stable provider failure code, when recorded. */
+  /**
+   * Stable provider failure code when recorded, or a Client display code:
+   * `ACCOUNT_SIGNED_OUT` for a sign-out cancellation, `INTERRUPTED` for a
+   * turn closed after DSH stopped.
+   */
   code?: string
 }
 
@@ -160,6 +168,10 @@ export interface ToolResultNode {
   callId: string
   /** Parent Tool call for a PTC dispatch result; absent on a root Session result. */
   parentCallId?: string
+  /** Wire tool name from the paired tool/call; empty when that call left the loaded window. */
+  name: string
+  /** The argument view of the paired call; see {@link ToolArgs}. */
+  args: ToolArgs
   /** Call head backfilled from the in-window tool/call; null when window truncation left the call outside (card head shows callId). */
   call: { name: string; argsRaw: string } | null
   /** Unix epoch ms of the paired tool/call when the call is still in-window; used for call-row duration. */
@@ -185,10 +197,7 @@ export interface CompactionSummaryNode {
   seq: number
   /** Unix epoch ms of the checkpoint event. */
   time: number
-  /** Summary text from the checkpoint's cited `compaction/summary` event; null when
-   *  the window cut left that event outside (the marker is then not expandable). */
-  summary: string | null
-  /** Seq of the loaded `compaction/summary` event, or null when that event is outside the window. */
+  /** Sequence of the loaded compaction/summary event, or null outside the loaded window. */
   summaryEventSeq: number | null
   /** Number of surface items replaced, or null when the summary event is unavailable or malformed. */
   shadowedItemCount: number | null
@@ -269,9 +278,23 @@ interface ToolCallHead {
   time: number
   /** Child calls owned by this call, in dispatch order. */
   subCalls: readonly ToolCallBlock[]
+  /** The argument view; see {@link ToolArgs}. */
+  args: ToolArgs
 }
 
-/** A named model call whose arguments are not yet available to tool views. */
+/**
+ * Lazy top-level argument readers shared by preparing, start, and result;
+ * {@link PartialArguments} defines field, prefix, length, and completion reads.
+ * A preparing view grows in place. Read it during render or view construction,
+ * not into independent state keyed only by the args or block object identity.
+ * The Definition publishes the initial named block, then republishes when an
+ * observed answer changes. Unread fields alone do not request republication.
+ * Dispatched views are sealed over finished text or parsed values. The view is
+ * empty for a result whose `tool/call` left the loaded window.
+ */
+export type ToolArgs = PartialArguments
+
+/** A named model call whose complete arguments are not yet available to tool views. */
 export interface PreparingToolCall extends ToolCallHead {
   readonly phase: 'preparing'
 }

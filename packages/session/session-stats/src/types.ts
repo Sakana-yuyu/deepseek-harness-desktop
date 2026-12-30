@@ -8,6 +8,8 @@
  * @module @deepseek-ai/dsh-session-stats/types
  */
 
+import type { SessionProjectionSummaryExcluded } from '@deepseek-ai/dsh-session-projection/types'
+
 // Marks this file a module so the declaration below AUGMENTS the projection
 // table instead of declaring an ambient module.
 export {}
@@ -15,9 +17,7 @@ export {}
 /**
  * Whole-log conversation figures, independent of how much history a client
  * has paged in. Counts and wall times all fold from the complete durable log;
- * every field is 0 until its first contributing event lands. Field names
- * mirror the client window fold so an assembly without this unit can fall
- * back to it wholesale.
+ * every field is 0 until its first contributing event lands.
  */
 export interface SessionStatsProjection {
   /** Distinct turns carrying at least one closed step (`step/end`); rejected or empty turns are uncounted. */
@@ -40,7 +40,11 @@ export interface SessionStatsProjection {
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
-    /** Whole-log turn/step counts and wall times; see {@link SessionStatsProjection}. */
-    sessionStats: SessionStatsProjection
+    /**
+     * Whole-log turn/step counts and wall times; see
+     * {@link SessionStatsProjection}. Excluded from Session summary payloads:
+     * no list row renders these figures.
+     */
+    sessionStats: SessionProjectionSummaryExcluded<SessionStatsProjection>
   }
 }

@@ -109,8 +109,10 @@
   background: transparent;
 }
 
-.linkButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .linkButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .linkButton:focus-visible {
@@ -126,14 +128,16 @@
   text-underline-offset: 3px;
 }
 
-.unavailableLink:hover {
-  color: var(--dsw-alias-label-primary);
+@media (hover: hover) {
+  .unavailableLink:hover {
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .unavailableLink:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: var(--dsw-radius-xs);
 }
 
 .primary {
@@ -143,8 +147,10 @@
   border-color: transparent;
 }
 
-.primary:hover {
-  background: var(--dsw-alias-button-primary-hover);
+@media (hover: hover) {
+  .primary:hover {
+    background: var(--dsw-alias-button-primary-hover);
+  }
 }
 
 .signedOut {
@@ -203,7 +209,7 @@
   font-weight: 510;
 }
 
-.amount > span + span::before {
+.amount > span:not(:first-child)::before {
   content: ' + ';
   white-space: pre;
 }

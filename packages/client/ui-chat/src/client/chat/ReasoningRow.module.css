@@ -9,13 +9,12 @@
 }
 
 .row {
-  position: relative;
   overflow: hidden;
 }
 
 /* The uncapped body scrolls with the conversation; keep its collapse toggle
    reachable. Compact Markdown code banners stay in flow below this header. */
-.root[data-expanded] [data-open] [data-disclosure-row] {
+.root[data-expanded] [data-open] [data-disclosure-header] {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -24,10 +23,6 @@
 
 .leading {
   flex-shrink: 0;
-}
-
-.chevron {
-  color: var(--dsw-alias-label-secondary);
 }
 
 .title {
@@ -39,7 +34,8 @@
   width: 2px;
   height: 2px;
   margin: 0 8px;
-  border-radius: 1px;
+  border-radius: 999px;
+  corner-shape: round;
   background: var(--dsw-alias-label-caption);
 }
 
@@ -50,7 +46,6 @@
   min-width: 0;
   overflow: hidden;
   flex: 1 1 auto;
-  color: var(--dsw-alias-label-tertiary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
   white-space: nowrap;

@@ -1,21 +1,22 @@
 /**
  * AST helpers for the client slot surface: the `SlotMap` declaration merges
  * that type every slot, and the `slots.register` / `slots.registerFactory`
- * call sites that say who occupies or declares one. Both readings are lexical:
- * the client catalog generator consumes them, and the same scan doubles as its
- * own exhaustiveness backstop because it reads every source file rather than a
- * reachable-export closure.
+ * call sites that say who occupies or declares one. The scanner resolves named
+ * child tables through local bindings and relative imports.
  */
 
 import { globSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import ts from 'typescript'
 
-/** The module whose `SlotMap` / standard-kit interfaces every slot owner merges into. */
-const SLOTS_MODULE = '@deepseek-ai/dsh-client-ui-slots'
+/**
+ * The module names under which slot owners merge into the `SlotMap` / standard-kit interfaces: the package root and
+ * its `/client` subpath, which publish one declaration file.
+ */
+const SLOTS_MODULES: ReadonlySet<string> = new Set(['@deepseek-ai/dsh-client-ui-slots', '@deepseek-ai/dsh-client-ui-slots/client'])
 
 /** Cheap textual prefilter for a slot-contract merge, quote-style agnostic. */
-const MERGE_HEAD = /declare module ['"]@deepseek-ai\/dsh-client-ui-slots['"]/
+const MERGE_HEAD = /declare module ['"]@deepseek-ai\/dsh-client-ui-slots(?:\/client)?['"]/
 
 /** Cheap textual prefilter for a Slot or Factory registration call site. */
 const REGISTER_HEAD = /\.(?:register|registerFactory)\(/
@@ -24,7 +25,7 @@ const REGISTER_HEAD = /\.(?:register|registerFactory)\(/
 export interface SlotDeclaration {
   /** SlotMap key, e.g. `settings.section`. */
   key: string
-  /** Cardinality literal (`single` / `list` / `keyed` / `chain`), or '' when not a literal. */
+  /** Cardinality literal (`single` / `list` / `keyed` / `chain` / `hoc`), or '' when not a literal. */
   kind: string
   /** Data-scope literal (`root` / `session` / `session-maybe`), or '' when not a literal. */
   scope: string
@@ -195,6 +196,8 @@ export function slotDeclarations(file: ScannedFile): SlotDeclaration[] {
  */
 export function slotRegistrations(file: ScannedFile): SlotRegistration[] {
   const out: SlotRegistration[] = []
+  let checker: ts.TypeChecker | undefined
+  const bindings = () => checker ??= localBindings(file.sf)
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)
       && ts.isPropertyAccessExpression(node.expression)
@@ -214,7 +217,7 @@ export function slotRegistrations(file: ScannedFile): SlotRegistration[] {
             ...node.expression.name.text === 'registerFactory' ? { factory: true } : {},
             ...id === undefined ? {} : { id },
             ...entryKey === undefined ? {} : { entryKey },
-            children: childKeys(options),
+            children: childKeys(options, bindings),
             source: `${file.rel}:${String(lineOf(file.sf, node))}`,
           })
         }
@@ -257,6 +260,10 @@ export function standardKitMembers(files: readonly ScannedFile[], interfaceName:
  * documentation, while the shapes its fields reference belong to the subsystems
  * that own them and would otherwise drag the entire session model into a single
  * slot's report.
+ *
+ * Comment text, JSDoc included, mentions nothing. The TypeScript scanner removes
+ * comments before matching, so a `//` or `/*` inside a string or template
+ * literal is not taken for a comment.
  * @param seeds - declaration or signature texts to search.
  * @param index - the type index from {@link indexExportedTypes}.
  * @returns the mentioned names, sorted.
@@ -265,10 +272,11 @@ export function referencedTypeNames(
   seeds: readonly string[],
   index: ReadonlyMap<string, TypeDeclaration>,
 ): string[] {
+  const texts = seeds.map(withoutComments)
   const found: string[] = []
   for (const name of index.keys()) {
     const pattern = new RegExp(`\\b${name}\\b`)
-    if (seeds.some(text => pattern.test(text))) found.push(name)
+    if (texts.some(text => pattern.test(text))) found.push(name)
   }
   return found.sort()
 }
@@ -293,7 +301,7 @@ function slotModuleBodies(sf: ts.SourceFile): ts.ModuleBlock[] {
   const bodies: ts.ModuleBlock[] = []
   for (const statement of sf.statements) {
     if (!ts.isModuleDeclaration(statement) || !ts.isStringLiteral(statement.name)) continue
-    if (statement.name.text !== SLOTS_MODULE) continue
+    if (!SLOTS_MODULES.has(statement.name.text)) continue
     if (statement.body !== undefined && ts.isModuleBlock(statement.body)) bodies.push(statement.body)
   }
   return bodies
@@ -316,14 +324,15 @@ function packageNameOf(scanRoot: string, rel: string, cache: Map<string, string>
   while (dir.length > scanRoot.length) {
     const cached = cache.get(dir)
     if (cached !== undefined) return cached
+    let manifest: { name?: unknown } | null | undefined
     try {
-      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name?: unknown }
-      if (typeof manifest.name === 'string') {
-        cache.set(dir, manifest.name)
-        return manifest.name
-      }
-    } catch {
-      // No manifest at this level: keep walking up to the owning package root.
+      manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { name?: unknown } | null
+    } catch (_noManifest) {
+      // No readable manifest at this level: keep walking up to the owning package root.
+    }
+    if (typeof manifest?.name === 'string') {
+      cache.set(dir, manifest.name)
+      return manifest.name
     }
     dir = dirname(dir)
   }
@@ -369,6 +378,27 @@ function collapse(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+/**
+ * A seed text's tokens separated by spaces, without its comments. A `}` that
+ * closes a template-literal substitution is rescanned as the rest of the
+ * literal, so the literal's remaining text is not read as code.
+ */
+function withoutComments(text: string): string {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text)
+  // One flag per open brace: whether a template-literal substitution opened it.
+  const substitutions: boolean[] = []
+  const tokens: string[] = []
+  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
+    const token = kind === ts.SyntaxKind.CloseBraceToken && substitutions.pop() === true
+      ? scanner.reScanTemplateToken(false)
+      : kind
+    if (token === ts.SyntaxKind.OpenBraceToken) substitutions.push(false)
+    if (token === ts.SyntaxKind.TemplateHead || token === ts.SyntaxKind.TemplateMiddle) substitutions.push(true)
+    tokens.push(scanner.getTokenText())
+  }
+  return tokens.join(' ')
+}
+
 /** A type-literal member's string-literal type text, '' when absent or computed. */
 function literalMember(entry: ts.TypeLiteralNode | undefined, name: string): string {
   const member = namedMember(entry, name)
@@ -412,16 +442,50 @@ function stringProperty(options: ts.ObjectLiteralExpression, name: string): stri
   return undefined
 }
 
+/** Bind the scanned AST and its relative imports without loading installed packages or build outputs. */
+function localBindings(source: ts.SourceFile): ts.TypeChecker {
+  const options: ts.CompilerOptions = { noLib: true, types: [], module: ts.ModuleKind.Preserve }
+  const host = ts.createCompilerHost(options, true)
+  const read = host.getSourceFile.bind(host)
+  host.getSourceFile = (name, ...args) => name === source.fileName ? source : read(name, ...args)
+  host.resolveModuleNameLiterals = (imports, from) => imports.map(({ text }) => text.startsWith('.')
+    ? ts.resolveModuleName(text, from, options, host)
+    : { resolvedModule: undefined })
+  return ts.createProgram([source.fileName], options, host).getTypeChecker()
+}
+
 /** The SlotMap keys a registration's `children` table declares. */
-function childKeys(options: ts.ObjectLiteralExpression): string[] {
+function childKeys(options: ts.ObjectLiteralExpression, bindings: () => ts.TypeChecker): string[] {
   for (const property of options.properties) {
-    if (!ts.isPropertyAssignment(property)) continue
+    if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) continue
     if (memberName(property.name) !== 'children') continue
-    if (!ts.isObjectLiteralExpression(property.initializer)) return []
-    return property.initializer.properties
-      .flatMap(child => (child.name === undefined ? [] : [memberName(child.name)]))
+    const table = ts.isPropertyAssignment(property) ? property.initializer : property.name
+    return [...new Set(tableKeys(table, bindings, new Set()))]
   }
   return []
+}
+
+/** Read literal keys, including those contributed by const tables and their spreads. */
+function tableKeys(expr: ts.Expression, bindings: () => ts.TypeChecker, seen: Set<ts.Declaration>): string[] {
+  if (ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr) || ts.isParenthesizedExpression(expr)) {
+    return tableKeys(expr.expression, bindings, seen)
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return expr.properties.flatMap(child => ts.isSpreadAssignment(child)
+      ? tableKeys(child.expression, bindings, seen)
+      : [memberName(child.name)])
+  }
+  if (!ts.isIdentifier(expr)) return []
+  const checker = bindings()
+  const symbol = ts.isShorthandPropertyAssignment(expr.parent)
+    ? checker.getShorthandAssignmentValueSymbol(expr.parent)
+    : checker.getSymbolAtLocation(expr)
+  if (symbol === undefined) return []
+  const variable = (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol).valueDeclaration
+  if (variable === undefined || !ts.isVariableDeclaration(variable) || variable.initializer === undefined
+    || !(variable.parent.flags & ts.NodeFlags.Const) || seen.has(variable)) return []
+  seen.add(variable)
+  return tableKeys(variable.initializer, bindings, seen)
 }
 
 /** The component argument as written; a non-identifier expression is collapsed. */

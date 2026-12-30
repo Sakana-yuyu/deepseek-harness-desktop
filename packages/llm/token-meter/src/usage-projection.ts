@@ -85,13 +85,6 @@ function usageOf(event: SessionEvent): TokenUsage | undefined {
   return lastAssistantStreamChunk(event.data.stream, 'usage')?.usage
 }
 
-declare module '@deepseek-ai/dsh-session-projection/types' {
-  interface SessionProjectionStateMap {
-    tokenUsage: TokenUsageState
-    contextPressure: ContextPressureState
-  }
-}
-
 /** The context-pressure state schema and source of its inferred type. */
 const contextPressureStateSchema = z.object({
   contextWindow: z.number().int().positive().optional(),
@@ -105,18 +98,20 @@ const contextPressureStateSchema = z.object({
   }).optional(),
 }).strict()
 
-type ContextPressureState = z.infer<typeof contextPressureStateSchema>
+/** Host fold state for provider pressure and surface adjustments. */
+export type ContextPressureState = z.infer<typeof contextPressureStateSchema>
 
 /**
  * Token-meter's session projection unit.
  *
  * Each v2 Assistant settlement contributes the last usage sample embedded in
- * its stream. `llm/retry-started` closes the replacement slot so the retried
+ * its stream. `llm/retry-started`, or an `assistant/attempt` whose stream
+ * reached its `finish` chunk, closes the replacement slot so the step's next
  * attempt adds to the total.
  */
 export const tokenUsageProjectionDefinition = {
   key: 'tokenUsage',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: tokenUsageStateSchema,
   init: () => ({ totals: zeroBuckets(), last: null }),
   apply: (state, event) => {
@@ -139,11 +134,14 @@ export const tokenUsageProjectionDefinition = {
       && state.last.step === step
       ? state.last.buckets
       : undefined
-    if (previous !== undefined && bucketsEqual(previous, buckets)) return state
+    const last = event.type === 'assistant/attempt' && lastAssistantStreamChunk(event.data.stream, 'finish') !== undefined
+      ? null
+      : { turn, step, buckets }
+    if (previous !== undefined && bucketsEqual(previous, buckets)) return last === null ? { ...state, last } : state
 
     return {
       totals: addReplacing(state.totals, previous, buckets),
-      last: { turn, step, buckets },
+      last,
     }
   },
   wire: { viewSchema: projectionSchema, view: state => state.totals },
@@ -172,7 +170,7 @@ export const tokenUsageProjectionDefinition = {
  */
 export const contextPressureProjectionDefinition = {
   key: 'contextPressure',
-  stateVersion: 5,
+  stateVersion: 6,
   stateSchema: contextPressureStateSchema,
   init: () => ({ surfaceTokens: 0 }),
   apply: (state, event) => {
@@ -214,5 +212,6 @@ export const contextPressureProjectionDefinition = {
         ? {}
         : { projectedTokens: Math.max(0, pressureTokens + surfaceTokens - sampledSurfaceTokens) },
     }),
+    summary: false,
   },
 } satisfies ProjectionDefinition<'contextPressure', ContextPressureState>

@@ -1,29 +1,49 @@
 /** Editor-facing ranges, reference projections, and the composer keyboard interface. */
+import type { ArbitrateKey, ArbitrateOutcome, ReferenceInsert } from '@deepseek-ai/dsh-client-input-trigger/client'
 import type { LexicalEditor } from 'lexical'
+import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InputState } from './input.ts'
 import type { InputSubmitMode } from './composer-submission.ts'
 
-/** Pick-time draft span guarded by the input revision. */
-export interface TokenSpan {
-  readonly start: number
-  readonly end: number
-  readonly draftRev: number
+export type { ArbitrateKey, ArbitrateOutcome, ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-input-trigger/client'
+
+/** Persisted reference data without the current editor's occurrence identity. */
+export type DraftReference = Omit<Occurrence, 'occurrenceId'>
+
+/** One atomic quote in clipboard-text coordinates. */
+export interface DraftQuote {
+  readonly offset: number
+  readonly length: number
+  /** Selected text before Markdown quote prefixes are added. */
+  readonly text: string
+  /** Readable display the inserting owner supplied; the draft text and the sent message still carry `text`. */
+  readonly summary?: QuoteSummary | undefined
 }
 
-/** Structured reference inserted by an input-trigger source. */
-export interface ReferenceInsert {
-  readonly source: string
-  readonly ref: string
-  readonly label: string
-  readonly appearance?: 'session' | 'file' | 'folder'
-  readonly clipboardText: string
+/**
+ * Persisted command chip opening a draft. The claim itself (its submit
+ * closure) is not persisted; the input rebuilds it from the token through the
+ * trigger pipeline when the draft is restored.
+ */
+export interface DraftCommand {
+  /** Claim token with its argument separator, e.g. `/goal `; the draft text starts with the token without the separator. */
+  readonly token: string
 }
 
-/** Keyboard keys intercepted by an open trigger menu. */
-export type ArbitrateKey = 'up' | 'down' | 'enter' | 'escape' | 'tab' | 'tabBack'
+/**
+ * Editor-independent content. Reference spans are ordered, non-overlapping UTF-16
+ * ranges whose text equals clipboardText and that follow a leading command
+ * token; runtime node identities are excluded.
+ */
+export interface DraftSnapshot {
+  readonly text: string
+  readonly references: readonly DraftReference[]
+  readonly command?: DraftCommand
+  readonly quotes?: readonly DraftQuote[]
+}
 
-/** Trigger-menu keyboard routing result. */
-export type ArbitrateOutcome = 'consumed' | 'pick-highlighted' | 'pass'
+/** Plain initial text or an existing document with explicit reference identities. */
+export type DraftInput = string | DraftSnapshot
 
 /**
  * The InputBar-exclusive keyboard/DOM command face: synchronous
@@ -61,6 +81,18 @@ export interface ComposerKeyboard {
   space(): boolean
   /** Dismiss the popupSelect shell (any interaction outside the box). */
   dismissPopup(): void
+  /**
+   * Replace the draft with the text of an adjacent human prompt in the loaded
+   * Session history; the caller passes only arrows with the caret at the
+   * draft end. Browsing starts from an empty draft and continues only while
+   * the draft is the unedited prompt it last showed, so typed or edited text
+   * is never replaced; moving past the newest prompt returns to the empty
+   * draft. Each step is an ordinary undoable edit.
+   * @param direction - history direction.
+   * @returns whether an adjacent prompt exists and the replacement is scheduled;
+   * inside a key command it runs after that update, and the caller consumes the key.
+   */
+  recallHistory(direction: 'older' | 'newer'): boolean
   /**
    * Bind the mounted composer's file action and live intake availability.
    * @param picker - availability query and native file-dialog opener.

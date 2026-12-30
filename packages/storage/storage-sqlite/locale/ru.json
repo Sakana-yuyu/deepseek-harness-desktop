@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Хранилище SQLite",
+    "description": "Хранит данные «ключ — значение» Harness в SQLite."
+  }
+}

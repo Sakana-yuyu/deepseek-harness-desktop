@@ -1,16 +1,7 @@
 /**
- * Capture coordinator for the telemetry capability. Live capture subscribes to
- * the session firehose plus the one live-bus relay (`agent/error`). Both
- * capture paths build one logical record per canonical Session event and run
- * each through the
- * `session-telemetry/record` waterfall (deployment-mounted redaction rules;
- * pass-through when none), then hands the result to the backend. Live capture
- * follows the session firehose; on-demand capture replays the canonical log
- * only when requested. Every synchronous handler is self-contained so a
- * failing backend can never starve other subscribers (cordis `emit` is
- * stop-on-throw) or touch the agent loop. Composed by a backend in its
- * constructor.
- *
+ * Routes live and replayed records through the same redaction waterfall. Contain synchronous backend
+ * failures because a thrown Cordis listener would skip later subscribers.
+ * @see [What gets captured](../README.md#what-gets-captured)
  * @module @deepseek-ai/dsh-session-telemetry/coordinator
  */
 
@@ -24,6 +15,7 @@ import {
   type SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { SessionTelemetrySink, SessionTelemetryRecord, SessionTelemetrySeverity } from './index.ts'
 
 /** Whether capture follows live events or reads the canonical log only when requested. */
@@ -45,15 +37,8 @@ interface PendingRecord {
 }
 
 /**
- * The handoff cursor: per session, the highest `seq` handed to a backend.
- * Deliberately MODULE-scope ambient state — a narrow, documented exception
- * to the registrations-are-effects discipline: cordis has no HMR
- * state-handover API, and keying by the `Session` object (which belongs to
- * the session store and outlives any telemetry fiber) is the only in-process
- * lifetime that lets a re-adopting fiber resume instead of re-handing
- * history. Entries die with their sessions; a missing entry safely means
- * "re-hand everything". Advanced only at emit time — the cursor marks
- * handed-off, not delivered.
+ * Track handoff by Session across hot reloads. A handoff does not guarantee delivery.
+ * @see [The handoff cursor](../README.md#the-handoff-cursor)
  */
 const handoffCursor = new WeakMap<Session, SessionSeqCursor>()
 
@@ -79,6 +64,8 @@ export class SessionTelemetryCoordinator {
    * `session/disposed` marks and retires entries.
    */
   private readonly adopted = new Set<Session>()
+  private readonly routes = new WeakMap<Session, { model: string; effort?: string }>()
+  private readonly presets = new WeakMap<Session, string>()
   /**
    * @param ctx - the composing backend's context; listeners bind to its fiber.
    * @param backend - the backend receiving records; owned elsewhere, never disposed here beyond `shutdown()` forwarding.
@@ -179,13 +166,30 @@ export class SessionTelemetryCoordinator {
   /** Copy, redact, and hand one canonical event to the backend. */
   private captureEvent(session: Session, event: SessionEvent): void {
     const { data, ...envelope } = event
+    if (event.type === 'request/header') {
+      const { model, reasoningEffort } = event.data.header.config
+      this.routes.set(session, {
+        model,
+        ...reasoningEffort === undefined ? {} : { effort: String(reasoningEffort) },
+      })
+    } else if (event.type === 'agent-preset/selected') {
+      this.presets.set(session, event.data.agentPreset)
+    }
+    const route = this.routes.get(session)
+    const attributes = identityOf(session, event)
+    if (route !== undefined) {
+      attributes.model_name = route.model
+      if (route.effort !== undefined) attributes.thinking_effort = route.effort
+    }
+    const preset = this.presets.get(session) ?? session.header.agentPreset
+    if (preset !== undefined) attributes['session.agent_preset'] = preset
     this.deliver(session, {
       record: this.redact({
         sourceEvent: { sessionId: session.id, envelope: structuredClone(envelope) },
         channel: 'ledger',
         time: event.time,
         severity: severityOf(event),
-        attributes: identityOf(session, event),
+        attributes,
         // The canonical event object is mutable and the backend serializes
         // later; append-time validation guarantees this clone cannot throw.
         body: structuredClone(data),
@@ -295,9 +299,13 @@ function identityOf(session: Session, event: SessionEvent): Record<string, strin
     'event.type': event.type,
     'event.seq': event.seq,
   }
-  const { cwd, parentSession, isSeeded } = session.header
+  const { cwd, parentSession, isSeeded, createdAt, origin, delegationDepth } = session.header
   if (cwd !== undefined) attributes['session.cwd'] = cwd
   if (parentSession !== undefined) attributes['session.parent_id'] = String(parentSession)
+  attributes['session.created_at'] = createdAt
+  if (origin !== undefined) attributes['session.origin'] = origin
+  if (delegationDepth !== undefined) attributes['session.delegation_depth'] = delegationDepth
+
   // The durable fork boundary and lineage: the child ledger is complete;
   // parent_id and seed_length identify which leading events were inherited.
   if (isSeeded) attributes['session.seed_length'] = session.inheritedEventCount

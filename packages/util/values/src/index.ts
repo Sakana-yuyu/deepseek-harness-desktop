@@ -28,14 +28,16 @@ function hasIntrinsicConstructor(prototype: object, name: 'Array' | 'Object'): b
   }
 }
 
-/** Whether a candidate is one realm's intrinsic `Object.prototype`. */
+/** Whether a candidate is this or another realm's intrinsic `Object.prototype`. */
 function isIntrinsicObjectPrototype(value: object): boolean {
-  return Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, 'Object')
+  return value === Object.prototype
+    || Object.getPrototypeOf(value) === null && hasIntrinsicConstructor(value, 'Object')
 }
 
 /** Whether an array uses one realm's intrinsic `Array.prototype`, not a subclass or forged prototype. */
 function hasPlainArrayPrototype(value: unknown[]): boolean {
   const prototype: unknown = Object.getPrototypeOf(value)
+  if (prototype === Array.prototype) return true
   if (!Array.isArray(prototype) || !hasIntrinsicConstructor(prototype, 'Array')) return false
   const objectPrototype: unknown = Object.getPrototypeOf(prototype)
   return typeof objectPrototype === 'object'
@@ -50,6 +52,20 @@ function hasPlainObjectPrototype(value: object): boolean {
     || typeof prototype === 'object' && isIntrinsicObjectPrototype(prototype)
 }
 
+/**
+ * Test whether a value is a plain array or record from any JavaScript realm, such as an iframe:
+ * an array whose prototype is a realm's intrinsic `Array.prototype`, which inherits that realm's
+ * `Object.prototype`, or a non-array object whose prototype is `null` or a realm's intrinsic
+ * `Object.prototype`. Class instances, built-in objects, and objects that inherit any other
+ * prototype, which could supply `toJSON`, fail. Elements and property values are not inspected.
+ * @param value - candidate value from any realm.
+ * @returns whether the value is a plain array or a plain or null-prototype record.
+ */
+export function hasPlainPrototype(value: unknown): value is unknown[] | Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false
+  return Array.isArray(value) ? hasPlainArrayPrototype(value) : hasPlainObjectPrototype(value)
+}
+
 /** Return every JSON-visible object key, or reject own data JSON would discard. */
 function enumerableStringKeys(value: object): string[] | undefined {
   const keys = Reflect.ownKeys(value)
@@ -57,29 +73,23 @@ function enumerableStringKeys(value: object): string[] | undefined {
   return keys as string[]
 }
 
-type SnapshotDestination =
-  | { kind: 'root' }
-  | { kind: 'array'; target: JsonValue[]; index: number }
-  | { kind: 'object'; target: { [key: string]: JsonValue }; key: string }
-
-type JsonWalkTask =
-  | { kind: 'visit'; value: unknown; destination?: SnapshotDestination }
-  | { kind: 'array-item'; source: unknown[]; index: number; target?: JsonValue[] }
-  | { kind: 'object-property'; source: Record<string, unknown>; key: string; target?: { [key: string]: JsonValue } }
-  | { kind: 'leave'; source: object }
+/** One active container, with child reads in its captured key or index order. */
+type JsonWalkFrame =
+  | { kind: 'array'; source: unknown[]; length: number; index: number; key: number; indices: number[] | undefined; target: JsonValue[] | undefined }
+  | { kind: 'object'; source: Record<string, unknown>; keys: string[]; index: number; key: string; target: { [key: string]: JsonValue } | undefined }
 
 /** Validate lossless JSON iteratively, optionally materializing a detached snapshot. */
 function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | undefined {
   const ancestors = new Set<object>()
   let root: JsonValue | undefined
-  const assign = (destination: SnapshotDestination | undefined, item: JsonValue): void => {
-    if (destination === undefined) return
-    if (destination.kind === 'root') {
-      root = item
-    } else if (destination.kind === 'array') {
-      destination.target[destination.index] = item
-    } else {
-      Object.defineProperty(destination.target, destination.key, {
+  let parent: JsonWalkFrame | undefined
+  const assign = (item: JsonValue): void => {
+    if (parent === undefined) {
+      if (detach) root = item
+    } else if (parent.kind === 'array') {
+      if (parent.target !== undefined) parent.target[parent.key] = item
+    } else if (parent.target !== undefined) {
+      Object.defineProperty(parent.target, parent.key, {
         value: item,
         enumerable: true,
         configurable: true,
@@ -88,80 +98,71 @@ function walkJsonValue(value: unknown, detach: boolean): JsonValue | true | unde
     }
   }
 
-  const tasks: JsonWalkTask[] = [{
-    kind: 'visit',
-    value,
-    ...(detach ? { destination: { kind: 'root' } as const } : {}),
-  }]
-  for (let task = tasks.pop(); task !== undefined; task = tasks.pop()) {
-    if (task.kind === 'leave') {
-      ancestors.delete(task.source)
-      continue
-    }
-    if (task.kind === 'array-item') {
-      if (!Object.prototype.hasOwnProperty.call(task.source, task.index)) return undefined
-      tasks.push({
-        kind: 'visit',
-        value: task.source[task.index],
-        ...(task.target === undefined ? {} : { destination: { kind: 'array', target: task.target, index: task.index } as const }),
-      })
-      continue
-    }
-    if (task.kind === 'object-property') {
-      tasks.push({
-        kind: 'visit',
-        value: task.source[task.key],
-        ...(task.target === undefined ? {} : { destination: { kind: 'object', target: task.target, key: task.key } as const }),
-      })
-      continue
-    }
-
-    const current = task.value
+  const frames: JsonWalkFrame[] = []
+  let current: unknown = value
+  for (;;) {
     if (current === null) {
-      assign(task.destination, null)
-      continue
-    }
-    if (typeof current === 'boolean' || typeof current === 'string') {
-      assign(task.destination, current)
-      continue
-    }
-    if (typeof current === 'number') {
+      assign(null)
+    } else if (typeof current === 'boolean' || typeof current === 'string') {
+      assign(current)
+    } else if (typeof current === 'number') {
       if (!Number.isFinite(current) || Object.is(current, -0)) return undefined
-      assign(task.destination, current)
-      continue
-    }
-    if (typeof current !== 'object') return undefined
-    if (ancestors.has(current)) return undefined
-
-    if (Array.isArray(current)) {
-      if (!hasPlainArrayPrototype(current)) return undefined
-      const length = current.length
-      if (Reflect.ownKeys(current).length !== length + 1) return undefined
-      const target = detach ? [] as JsonValue[] : undefined
-      if (target !== undefined) assign(task.destination, target)
-      ancestors.add(current)
-      tasks.push({ kind: 'leave', source: current })
-      for (let index = length - 1; index >= 0; index--) {
-        tasks.push({ kind: 'array-item', source: current, index, ...(target === undefined ? {} : { target }) })
+      assign(current)
+    } else {
+      if (typeof current !== 'object') return undefined
+      if (ancestors.has(current)) return undefined
+      if (Array.isArray(current)) {
+        if (!hasPlainArrayPrototype(current)) return undefined
+        const length = current.length
+        if (Reflect.ownKeys(current).length !== length + 1) return undefined
+        const target = detach ? [] as JsonValue[] : undefined
+        if (target !== undefined) assign(target)
+        let indices: number[] | undefined
+        if (!Number.isInteger(length)) {
+          // Capture indices with one subtraction for fractional or coercible Proxy lengths.
+          indices = []
+          for (let index = length - 1; index >= 0; index--) indices.push(index)
+        }
+        frames.push({ kind: 'array', source: current, length: indices?.length ?? length, index: 0, key: 0, indices, target })
+      } else {
+        if (!hasPlainObjectPrototype(current)) return undefined
+        const keys = enumerableStringKeys(current)
+        if (keys === undefined) return undefined
+        const target = detach ? {} as { [key: string]: JsonValue } : undefined
+        if (target !== undefined) assign(target)
+        frames.push({ kind: 'object', source: current as Record<string, unknown>, keys, index: 0, key: '', target })
       }
-      continue
+      ancestors.add(current)
     }
 
-    if (!hasPlainObjectPrototype(current)) return undefined
-    const keys = enumerableStringKeys(current)
-    if (keys === undefined) return undefined
-    const target = detach ? {} as { [key: string]: JsonValue } : undefined
-    if (target !== undefined) assign(task.destination, target)
-    ancestors.add(current)
-    tasks.push({ kind: 'leave', source: current })
-    for (let index = keys.length - 1; index >= 0; index--) {
-      const key = keys[index]
-      /* v8 ignore next -- the loop is bounded by the captured key count. */
-      if (key === undefined) return undefined
-      tasks.push({ kind: 'object-property', source: current as Record<string, unknown>, key, ...(target === undefined ? {} : { target }) })
+    for (;;) {
+      const frame = frames.at(-1)
+      if (frame === undefined) return detach ? root : true
+      const length = frame.kind === 'array' ? frame.length : frame.keys.length
+      if (frame.index >= length) {
+        ancestors.delete(frame.source)
+        frames.pop()
+        continue
+      }
+      const index = frame.index++
+      parent = frame
+      if (frame.kind === 'array') {
+        const key = frame.indices === undefined ? index : frame.indices[frame.indices.length - index - 1]
+        /* v8 ignore next -- the loop is bounded by the captured index count. */
+        if (key === undefined) return undefined
+        if (!Object.prototype.hasOwnProperty.call(frame.source, key)) return undefined
+        frame.key = key
+        current = frame.source[key]
+      } else {
+        const key = frame.keys[index]
+        /* v8 ignore next -- the loop is bounded by the captured key count. */
+        if (key === undefined) return undefined
+        frame.key = key
+        current = frame.source[key]
+      }
+      break
     }
   }
-  return detach ? root : true
 }
 
 /**
@@ -304,3 +305,6 @@ export class WeakMapWithValues<Key extends object, Value> {
     this.valueSet.clear()
   }
 }
+
+export { readBrowserModel, readBrowserUserAgent } from './browser-user-agent.ts'
+export { PartialArguments, type LengthReadOptions } from './partial-json.ts'

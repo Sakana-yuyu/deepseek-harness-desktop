@@ -1,16 +1,7 @@
 /**
- * SessionTelemetryBackend Service Definition for the DeepSeek Harness.
- *
- * This package owns the CAPTURE side of session-event reporting — the complete
- * one-record-per-event ledger mirror, what records carry, when
- * they are captured (adoption, the per-append firehose, lifecycle
- * forwarding), live versus on-demand canonical-log capture, and the HMR
- * cursor. Everything downstream of
- * {@link SessionTelemetryBackend.emit} — batching, retry, queueing, and loss policy — is the
- * backend's responsibility and is deliberately not modelled here. The
- * design and its trade-offs are pinned in
- * .agents/notes/implemented/feature/2026-07-23-session-telemetry-otel-revival.md.
- *
+ * Captures Session events and tracks progress across reloads. The backend owns batching, retries and data
+ * loss after SessionTelemetryBackend.emit.
+ * @see [Understand the implementation](../README.md#understand-the-implementation)
  * @module @deepseek-ai/dsh-session-telemetry
  */
 

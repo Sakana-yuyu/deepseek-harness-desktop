@@ -9,10 +9,16 @@
   ],
   "references": [
     {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
       "path": "../../api/session-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../../boot/plugin-manager"
     },
     {
       "path": "../../core/session"
@@ -27,13 +33,16 @@
       "path": "../ui-renderer"
     },
     {
-      "path": "../ui-tool"
+      "path": "../ui-conversation/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-tool/tsconfig.client.json"
     },
     {
       "path": "../ui-primitives"
     },
     {
-      "path": "../ui-input-trigger"
+      "path": "../input-trigger"
     },
     {
       "path": "../ui-slots"
@@ -43,6 +52,9 @@
     },
     {
       "path": "../../util/workspace-path"
+    },
+    {
+      "path": "../../session/working-directory"
     }
   ]
 }

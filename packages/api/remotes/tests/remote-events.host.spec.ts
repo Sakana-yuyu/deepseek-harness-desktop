@@ -1,3 +1,5 @@
+/* oxlint-disable typescript/no-unsafe-assignment -- Vitest asymmetric matchers are typed as any. */
+
 import { Context } from '@deepseek-ai/cordis'
 import type { Fiber } from '@deepseek-ai/cordis'
 import type {
@@ -41,7 +43,7 @@ async function setup(): Promise<{
     },
   }
   ctx.reflect.provide('typertGateway', gateway)
-  const fiber = ctx.plugin({ inject: [...inject], apply })
+  const fiber = ctx.use({ inject: [...inject], apply })
   await fiber
   return { ctx, gateway, fiber }
 }
@@ -133,6 +135,16 @@ describe('Remote event Host source', () => {
       value: { event: 'schedule/changed', args: [] },
     })
 
+    emitRaw(ctx, 'web/providers-changed', [])
+    await expect(first.next()).resolves.toEqual({
+      done: false,
+      value: { event: 'web/providers-changed', args: [] },
+    })
+    await expect(second.next()).resolves.toEqual({
+      done: false,
+      value: { event: 'web/providers-changed', args: [] },
+    })
+
     const firstDone = first.next()
     firstAbort.abort(new Error('first Client disconnected'))
     emitRaw(ctx, 'commands/change', [])
@@ -152,6 +164,33 @@ describe('Remote event Host source', () => {
     await ctx.fiber.dispose()
   })
 
+  it('attaches each declared resource reader to its forwarded notification', async () => {
+    const { ctx, gateway, fiber } = await setup()
+    const abort = new AbortController()
+    const stream = sourceOf(gateway)(abort.signal)[Symbol.asyncIterator]()
+    const cases: readonly (readonly [string, readonly unknown[], string])[] = [
+      ['api-session/activity', ['s-activity', 1], 's-activity'],
+      ['api-session/added', [{ sessionId: 's-added' }], 's-added'],
+      ['api-session/error', ['s-error', 'boom'], 's-error'],
+      ['api-session/removed', ['s-removed'], 's-removed'],
+      ['api-session/status', ['s-status', true], 's-status'],
+    ]
+    for (const [event, args, sessionId] of cases) {
+      emitRaw(ctx, event, args)
+      const next = await stream.next()
+      if (next.done === true || 'context' in next.value) throw new Error(`${event} was not forwarded as a notification`)
+      const frame = next.value
+      expect(frame).toMatchObject({ event, args })
+      expect(frame.resources?.['session']?.(...frame.args)).toBe(sessionId)
+    }
+    // An event that declares no resources carries no readers, so access control sees the global resource.
+    emitRaw(ctx, 'commands/change', [])
+    await expect(stream.next()).resolves.toEqual({ done: false, value: { event: 'commands/change', args: [] } })
+    abort.abort(new Error('Client disconnected'))
+    await fiber.dispose()
+    await ctx.fiber.dispose()
+  })
+
   it('rejects a non-JSON argument without poisoning the stream', async () => {
     const { ctx, gateway } = await setup()
     const abort = new AbortController()
@@ -160,7 +199,9 @@ describe('Remote event Host source', () => {
 
     expect(() => {
       emitRaw(ctx, 'settings/document-updated', ['ui-theme', 1n])
-    }).toThrow('argument 1 is not lossless JSON data')
+    }).toThrow(expect.objectContaining({
+      errors: expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining('argument 1 is not lossless JSON data') })]),
+    }))
     emitRaw(ctx, 'settings/document-updated', ['ui-theme', 2])
     await expect(pending).resolves.toEqual({
       done: false,

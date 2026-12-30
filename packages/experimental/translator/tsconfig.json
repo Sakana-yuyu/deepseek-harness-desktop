@@ -1,0 +1,42 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "lib/types"
+  },
+  "include": [
+    "src"
+  ],
+  "references": [
+    {
+      "path": "../../../vendor/cordis"
+    },
+    {
+      "path": "../../../vendor/schemastery"
+    },
+    {
+      "path": "../../util/timeout"
+    },
+    {
+      "path": "../../util/values"
+    },
+    {
+      "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-data"
+    },
+    {
+      "path": "../../core/session-store"
+    },
+    {
+      "path": "../../session/session-persistence"
+    },
+    {
+      "path": "../../llm/llm"
+    },
+    {
+      "path": "../../llm/auxiliary-model"
+    }
+  ]
+}

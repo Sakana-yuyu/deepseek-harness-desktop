@@ -1,16 +1,61 @@
-import { describe, expect, it } from 'vitest'
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { createUnpublishedSession, MemorySessionDataService, unsupportedModel } from '@deepseek-ai/dsh-agent-loop-testkit'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.use(MemorySessionDataService)
+  return fixtureCtx
+}
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createToolResultMessage, type ToolCallId, type ToolSchema } from '@deepseek-ai/dsh-llm'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
+import { type SessionId, SessionSeq, SESSION_FORMAT_VERSION, type SessionEvent } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { projectToolSchema } from '@deepseek-ai/dsh-tools'
 import UserQuestionService, {
+  isTimedAskUserQuestionSchema,
   type AskUserQuestionAnswer,
   type AskUserQuestionRequest,
 } from '@deepseek-ai/dsh-user-questions'
+// The fold is the projection's own reader of a recorded result, not a service method.
+import { foldUserQuestions } from '@deepseek-ai/dsh-user-questions/src/projection.ts'
 import * as toolAskUser from '@deepseek-ai/dsh-tool-ask-user'
 
 const testToolSignal = new AbortController().signal
+
+/** The `request/header` event that records the exact tool schemas the model saw. */
+function headerEvent(seq: number, tools: ToolSchema[]): SessionEvent {
+  return {
+    type: 'request/header', seq: SessionSeq(seq), time: seq,
+    data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, tools }, reason: 'initial' },
+  }
+}
+
+/** The `tool/call` event a recorded `ask_user_question` call appends. */
+function askedEvent(seq: number, callId: string, argumentsText: string): SessionEvent {
+  return {
+    type: 'tool/call', seq: SessionSeq(seq), time: seq,
+    data: { turn: 1, step: 1, callId: brandString<ToolCallId>(callId), name: 'ask_user_question', arguments: argumentsText },
+  }
+}
+
+/** The `tool/result` event that records one rendered result text. */
+function resultedEvent(seq: number, callId: string, text: string): SessionEvent {
+  return {
+    type: 'tool/result', seq: SessionSeq(seq), time: seq,
+    data: {
+      turn: 1, step: 1,
+      message: createToolResultMessage({ callId: brandString<ToolCallId>(callId), content: [{ type: 'text', text }], isError: false }),
+    },
+  } as SessionEvent
+}
 
 interface QuestionAnswerer {
   ask(request: AskUserQuestionRequest): Promise<AskUserQuestionAnswer>
@@ -36,28 +81,123 @@ interface OptionSchemaShape {
   }
 }
 
-async function setup() {
+async function setup(config: toolAskUser.Config = { mode: 'timed', timeout: -1 }) {
   const ctx = new Context()
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(UserQuestionService)
-  await ctx.plugin(toolAskUser)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(UserQuestionService)
+  await ctx.use(toolAskUser, config)
   return ctx
 }
 
-function stubAgent(id: string, delegationDepth = 0): Agent {
-  const agentId = id as Agent['id']
-  return {
+async function stubAgent(id: string, delegationDepth = 0, origin?: 'subagent'): Promise<Agent> {
+  const agentId = brandString<SessionId>(id)
+  const agent: Agent = {
     id: agentId,
-    session: { id: agentId, header: { delegationDepth } },
-  } as unknown as Agent
+    options: {},
+    session: await createUnpublishedSession(await memoryFixtureContext(), {
+      id: agentId, seed: [], header: {
+        version: SESSION_FORMAT_VERSION, id: agentId, createdAt: 0, isSeeded: false, delegationDepth,
+        ...origin === undefined ? {} : { origin },
+      },
+    }),
+    model: unsupportedModel(),
+    inbox: {
+      nextTurn: [], nextStep: [], clear() {}, append() {}, prepend() {},
+      replace: () => false, remove: () => false, splice: () => [],
+    },
+    status: 'idle',
+    ctx: new Context(),
+    send() {}, followup() {}, steer() {}, inject() {}, wake() {}, cancel() {},
+    runMaintenance: task => task(new AbortController().signal),
+    whenIdle: () => Promise.resolve(),
+  }
+  return agent
 }
 
 describe('ask_user_question tool', () => {
+  it('keeps the blocking legacy tool when apply receives no config', async () => {
+    const ctx = new Context()
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(UserQuestionService)
+
+    toolAskUser.apply(ctx)
+
+    const schema = ctx.tools.getAll().find(tool => tool.name === 'ask_user_question')
+    expect(schema?.parameters).not.toHaveProperty('properties.timeout')
+    expect(schema?.description).toContain('Ask the user a concise question')
+  })
+
+  it('registers the timed tool only when the Cordis row opts in', async () => {
+    const ctx = await setup({ mode: 'timed' })
+
+    const schema = ctx.tools.getAll().find(tool => tool.name === 'ask_user_question')
+
+    expect(schema?.parameters).toHaveProperty('properties.timeout')
+    expect(JSON.stringify(schema)).toContain('pending')
+    expect(JSON.stringify(schema)).toContain('Wait seconds for the entire batch (default 120)')
+  })
+
+  it('falls back to the 120 second wait when apply receives a row without a timeout', async () => {
+    const ctx = new Context()
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(UserQuestionService)
+
+    toolAskUser.apply(ctx, { mode: 'timed' })
+
+    expect(JSON.stringify(ctx.tools.getAll().find(tool => tool.name === 'ask_user_question'))).toContain('Wait seconds for the entire batch (default 120)')
+  })
+
+  it('returns the answer batch when the Client answers inside the configured wait', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: 30 })
+    registerQuestionAnswerer(ctx, {
+      async ask() {
+        return { answers: [{ id: 'continue', selected: ['yes'] }] }
+      },
+    })
+    const agent = { ...await stubAgent('timed-in-time'), steer: vi.fn() } as Agent
+    ctx.agents.enter(agent)
+
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-in-time'),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
+      agent,
+    })
+
+    expect(result).toMatchObject({
+      isError: false,
+      content: [{ type: 'text', text: '{"answers":[{"id":"continue","selected":["yes"]}]}' }],
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('describes the configured default timeout to the model', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: 45 })
+
+    const schema = ctx.tools.getAll().find(tool => tool.name === 'ask_user_question')
+
+    expect(ctx.tools.get('ask_user_question')?.host).toBe('independent')
+    expect(JSON.stringify(schema)).toContain('Wait seconds for the entire batch (default 45); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding.')
+    expect(JSON.stringify(schema)).not.toContain('Wait seconds for the entire batch (default 120)')
+  })
+
   it('registers a model-facing tool schema', async () => {
     const ctx = await setup()
-    const schema = ctx.tools.schemas().find(tool => tool.name === 'ask_user_question')
+    const schema = ctx.tools.getAll().find(tool => tool.name === 'ask_user_question')
 
     expect(schema).toMatchObject({
       name: 'ask_user_question',
@@ -65,6 +205,7 @@ describe('ask_user_question tool', () => {
         type: 'object',
         properties: {
           questions: { type: 'array' },
+          timeout: { type: 'integer' },
         },
         required: ['questions'],
       },
@@ -84,6 +225,83 @@ describe('ask_user_question tool', () => {
     expect(parameters.properties.questions.items.properties.options.items.properties).not.toHaveProperty('value')
     expect(parameters.properties.questions.items.properties.options.items.properties).not.toHaveProperty('recommended')
     expect(parameters.properties.questions.items.properties.options.items.properties).not.toHaveProperty('preview')
+    expect(schema?.description).toContain('An answer item with empty selected and no custom means the user skipped that question: '
+      + 'continue without it, do not ask it again, and do not treat the skip as permission.')
+  })
+
+  it('lets Cordis select the exact legacy blocking tool instead of the timed tool', async () => {
+    const ctx = await setup({ mode: 'legacy' })
+    const seen: AskUserQuestionRequest[] = []
+    const firstAnswerer = registerQuestionAnswerer(ctx, {
+      async ask(request) {
+        seen.push(request)
+        return { answers: [{ id: 'continue', selected: ['yes'] }] }
+      },
+    })
+    const schemas = ctx.tools.getAll().filter(tool => tool.name === 'ask_user_question')
+
+    expect(schemas).toHaveLength(1)
+    expect(schemas[0]).toMatchObject({
+      description: 'Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. '
+        + 'An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission.',
+      parameters: { properties: { questions: { description: 'Questions to ask the user before continuing.' } } },
+    })
+    expect(schemas[0]?.parameters.properties).not.toHaveProperty('timeout')
+    // The projection tells the two tools apart by this schema alone, so a
+    // legacy Session never folds into a question card or a transcript pill.
+    expect(isTimedAskUserQuestionSchema(schemas[0]!)).toBe(false)
+    expect(foldUserQuestions([
+      headerEvent(0, ctx.tools.getAll().map(tool => projectToolSchema(tool, true))),
+      askedEvent(1, 'ask-legacy', '{"questions":[{"id":"continue","question":"Continue?"}]}'),
+    ])).toEqual({ active: [], settled: [] })
+
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-legacy'),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
+    })
+    expect(result).toMatchObject({
+      isError: false,
+      value: { answers: [{ id: 'continue', selected: ['yes'] }] },
+      content: [{ type: 'text', text: '{"answers":[{"id":"continue","selected":["yes"]}]}' }],
+    })
+    // The legacy request stays unkeyed: its Client card has no tool call row to
+    // reopen from, so closing that card still cancels the whole request.
+    expect(seen[0]?.wait).toBeUndefined()
+    expect(seen[0]?.agent).toBeUndefined()
+    expect(seen[0]?.questions).toEqual([{ id: 'continue', question: 'Continue?' }])
+
+    // Every optional field crosses the seam exactly as the original tool
+    // carried it, and a custom answer comes back verbatim.
+    firstAnswerer()
+    registerQuestionAnswerer(ctx, {
+      async ask(request) {
+        seen.push(request)
+        return { answers: [{ id: 'pkg', selected: [], custom: 'bun' }] }
+      },
+    })
+    const agent = await stubAgent('legacy-agent')
+    ctx.agents.enter(agent)
+    const detailed = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-legacy-detailed'),
+      name: 'ask_user_question',
+      arguments: { questions: [{
+        id: 'pkg', question: 'Which package manager?', header: 'Setup', multi_select: false,
+        options: [{ label: 'pnpm (Recommended)', description: 'Workspace default.' }, { label: 'npm' }],
+      }] },
+      agent,
+    })
+    expect(seen[1]?.agent).toBe(agent)
+    expect(seen[1]?.questions).toEqual([{
+      id: 'pkg', question: 'Which package manager?', header: 'Setup', multiSelect: false,
+      options: [{ label: 'pnpm (Recommended)', description: 'Workspace default.' }, { label: 'npm' }],
+    }])
+    expect(detailed).toMatchObject({
+      isError: false,
+      content: [{ type: 'text', text: '{"answers":[{"id":"pkg","selected":[],"custom":"bun"}]}' }],
+    })
   })
 
   it('asks the registered user-questions provider and projects structured answers to text', async () => {
@@ -96,9 +314,9 @@ describe('ask_user_question tool', () => {
       },
     })
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-1'),
+      callId: brandString<ToolCallId>('ask-1'),
       name: 'ask_user_question',
       arguments: {
         questions: [{
@@ -119,7 +337,11 @@ describe('ask_user_question tool', () => {
         question: 'Which package manager should I use?',
         options: [{ label: 'pnpm', description: 'Use pnpm workspaces.' }],
       }],
+      // Keyed by the call with no deadline: the Client card is reopenable from
+      // the tool call row, and the wait itself stays indefinite.
+      wait: { callId: 'ask-1' },
     }])
+    expect(seen[0]?.wait?.timed).toBeUndefined()
   })
 
   it('passes recommended option labels through without adding schema fields', async () => {
@@ -132,9 +354,9 @@ describe('ask_user_question tool', () => {
       },
     })
 
-    await ctx.tools.execute({
+    await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-recommended'),
+      callId: brandString<ToolCallId>('ask-recommended'),
       name: 'ask_user_question',
       arguments: {
         questions: [{
@@ -163,14 +385,15 @@ describe('ask_user_question tool', () => {
             { id: 'targets', selected: ['tests', 'docs'], custom: 'release notes' },
             { id: 'labels-only', selected: ['tests'] },
             { id: 'notes', selected: [], custom: 'ship today' },
+            { id: 'optional', selected: [] },
           ],
         }
       },
     })
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-multi'),
+      callId: brandString<ToolCallId>('ask-multi'),
       name: 'ask_user_question',
       arguments: {
         questions: [
@@ -187,6 +410,7 @@ describe('ask_user_question tool', () => {
             multi_select: true,
           },
           { id: 'notes', question: 'Any note?' },
+          { id: 'optional', question: 'Anything else?' },
         ],
       },
     })
@@ -198,11 +422,12 @@ describe('ask_user_question tool', () => {
         { id: 'targets', selected: ['tests', 'docs'], custom: 'release notes' },
         { id: 'labels-only', selected: ['tests'] },
         { id: 'notes', selected: [], custom: 'ship today' },
+        { id: 'optional', selected: [] },
       ],
     })
     expect(result.content).toEqual([{
       type: 'text',
-      text: '{"answers":[{"id":"targets","selected":["tests","docs"],"custom":"release notes"},{"id":"labels-only","selected":["tests"]},{"id":"notes","selected":[],"custom":"ship today"}]}',
+      text: '{"answers":[{"id":"targets","selected":["tests","docs"],"custom":"release notes"},{"id":"labels-only","selected":["tests"]},{"id":"notes","selected":[],"custom":"ship today"},{"id":"optional","selected":[]}]}',
     }])
   })
 
@@ -217,8 +442,8 @@ describe('ask_user_question tool', () => {
     })
     const controller = new AbortController()
 
-    await ctx.tools.execute({
-      callId: ToolCallId('ask-2'),
+    await executeToolFixture(ctx, {
+      callId: brandString<ToolCallId>('ask-2'),
       name: 'ask_user_question',
       arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
       signal: controller.signal,
@@ -236,27 +461,185 @@ describe('ask_user_question tool', () => {
         return { answers: [{ id: 'continue', selected: ['ok'] }] }
       },
     })
-    const agent = stubAgent('resumed-root', 1)
-    ctx.agents.enter(agent, undefined)
+    const agent = await stubAgent('resumed-root', 1)
+    ctx.agents.enter(agent)
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-3'),
+      callId: brandString<ToolCallId>('ask-3'),
       name: 'ask_user_question',
       arguments: { questions: [{ id: 'continue', header: 'Confirm', question: 'Continue?' }] },
       agent,
     })
 
     expect(result.content).toEqual([{ type: 'text', text: '{"answers":[{"id":"continue","selected":["ok"]}]}' }])
-    expect(seen[0]).toMatchObject({ questions: [{ id: 'continue', header: 'Confirm', question: 'Continue?' }], agent })
+    expect(seen[0]).toMatchObject({
+      questions: [{ id: 'continue', header: 'Confirm', question: 'Continue?' }],
+      agent: { id: agent.id },
+    })
+  })
+
+  it('reports a pending question when the Client settles the configured deadline', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: 1 })
+    const seen: AskUserQuestionRequest[] = []
+    registerQuestionAnswerer(ctx, {
+      ask: (request) => {
+        seen.push(request)
+        const timedOut = new Error('client countdown ended') as Error & { code: string }
+        timedOut.name = 'UserQuestionError'
+        timedOut.code = 'ASK_TIMED_OUT'
+        return Promise.reject(timedOut)
+      },
+    })
+    const agent = { ...await stubAgent('timed-root'), steer: vi.fn() } as Agent
+    ctx.agents.enter(agent)
+    const settled = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-timeout'),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
+      agent,
+    })
+
+    expect(seen[0]?.wait?.callId).toBe('ask-timeout')
+    expect(seen[0]?.wait?.timed).toBe(true)
+    expect(settled).toMatchObject({
+      isError: false,
+      value: { pending: true, callId: 'ask-timeout' },
+    })
+    const content = settled.content[0]
+    expect(content?.type).toBe('text')
+    if (content?.type !== 'text') throw new Error('expected a text tool result')
+    // One JSON object, instruction included: the `userQuestions` projection and
+    // the Client question row both read this recorded text back as JSON, and a
+    // prose prefix would make them read a timed-out call as a closed one.
+    const payload: unknown = JSON.parse(content.text)
+    expect(payload).toEqual({
+      pending: true,
+      callId: 'ask-timeout',
+      message: expect.stringContaining('This is pending, not a skipped answer.') as string,
+    })
+    expect(content.text).toContain('No answer batch arrived before the timeout.')
+    expect(content.text).toContain('Do not treat this as permission.')
+    // The question the model timed out on stays answerable: the projection
+    // reads the same recorded text, so this pins the two readings together.
+    expect(isTimedAskUserQuestionSchema(ctx.tools.getAll().find(tool => tool.name === 'ask_user_question')!)).toBe(true)
+    expect(foldUserQuestions([
+      headerEvent(0, ctx.tools.getAll().map(tool => projectToolSchema(tool, true))),
+      askedEvent(1, 'ask-timeout', '{"questions":[{"id":"continue","question":"Continue?"}]}'),
+      resultedEvent(2, 'ask-timeout', content.text),
+    ]).active).toEqual([{
+      callId: 'ask-timeout',
+      questions: [{ id: 'continue', question: 'Continue?' }],
+      state: 'continued',
+    }])
+    await ctx.fiber.dispose()
+  })
+
+  it('holds an unclaimed timed question until the deadline and then reports it pending', async () => {
+    vi.useFakeTimers()
+    try {
+      const ctx = await setup({ mode: 'timed', timeout: 1 })
+      const agent = { ...await stubAgent('timed-unclaimed'), steer: vi.fn() } as Agent
+      ctx.agents.enter(agent)
+      const result = executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: brandString<ToolCallId>('ask-unclaimed'),
+        name: 'ask_user_question',
+        arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
+        agent,
+      })
+
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      await expect(result).resolves.toMatchObject({ isError: false, value: { pending: true, callId: 'ask-unclaimed' } })
+      await ctx.fiber.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('requires a live agent for the timed path', async () => {
+    const ctx = await setup({ mode: 'timed' })
+
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-no-agent'),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
+    })
+
+    expect(result).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: 'Error: timed questions require a live agent' }],
+      error: { info: { name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' } },
+    })
+  })
+
+  it.each([0, 1.5, 2_147_484])('rejects invalid timeout %s', async (timeout) => {
+    const ctx = await setup({ mode: 'timed', timeout: -1 })
+
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>(`ask-invalid-${timeout}`),
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'continue', question: 'Continue?' }], timeout },
+    })
+
+    expect(result.isError).toBe(true)
+    expect(result.content[0]).toMatchObject({ type: 'text' })
+    expect(result.content[0]?.type === 'text' ? result.content[0].text : '').toMatch(/timeout.*integer/i)
+    expect(result.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+  })
+
+  it('rejects duplicate question ids before dispatching a timed call', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: -1 })
+    const answerer = vi.fn(async (): Promise<AskUserQuestionAnswer> => ({ answers: [] }))
+    registerQuestionAnswerer(ctx, { ask: answerer })
+
+    const result = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('ask-duplicate-ids'),
+      name: 'ask_user_question',
+      arguments: { questions: [
+        { id: 'scope', question: 'Choose a scope.' },
+        { id: 'scope', question: 'Confirm the scope.' },
+      ], timeout: -1 },
+    })
+
+    expect(result).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: 'Error: invalid arguments: question id "scope" must be unique within this call' }],
+      error: { info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } },
+    })
+    expect(answerer).not.toHaveBeenCalled()
+  })
+
+  it('allows separate timed calls to reuse a question id', async () => {
+    const ctx = await setup({ mode: 'timed', timeout: -1 })
+    const answerer = vi.fn(async (): Promise<AskUserQuestionAnswer> => ({
+      answers: [{ id: 'scope', selected: ['Tools'] }],
+    }))
+    registerQuestionAnswerer(ctx, { ask: answerer })
+
+    for (const callId of ['first-scope', 'second-scope']) {
+      const result = await executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: brandString<ToolCallId>(callId),
+        name: 'ask_user_question',
+        arguments: { questions: [{ id: 'scope', question: 'Choose a scope.' }], timeout: -1 },
+      })
+      expect(result.isError).toBe(false)
+    }
+    expect(answerer).toHaveBeenCalledTimes(2)
   })
 
   it('returns structured user-questions errors through tool execution', async () => {
     const ctx = await setup()
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-no-provider'),
+      callId: brandString<ToolCallId>('ask-no-provider'),
       name: 'ask_user_question',
       arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
     })
@@ -267,7 +650,7 @@ describe('ask_user_question tool', () => {
     })
   })
 
-  it('rejects a live runtime-owned agent with a structured DELEGATED_CALLER error', async () => {
+  it('rejects a live subagent with a structured DELEGATED_CALLER error', async () => {
     const ctx = await setup()
     const seen: AskUserQuestionRequest[] = []
     registerQuestionAnswerer(ctx, {
@@ -276,14 +659,14 @@ describe('ask_user_question tool', () => {
         return { answers: [{ id: 'continue', selected: ['ok'] }] }
       },
     })
-    const root = stubAgent('root', 0)
-    const child = stubAgent('child', 0)
-    ctx.agents.enter(root, undefined)
-    ctx.agents.enter(child, root)
+    const root = await stubAgent('root', 0)
+    const child = await stubAgent('child', 0, 'subagent')
+    ctx.agents.enter(root)
+    ctx.agents.enter(child)
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-delegated'),
+      callId: brandString<ToolCallId>('ask-delegated'),
       name: 'ask_user_question',
       arguments: { questions: [{ id: 'continue', question: 'Continue?' }] },
       agent: child,
@@ -303,9 +686,9 @@ describe('ask_user_question tool', () => {
   it('returns a structured error for empty question batches', async () => {
     const ctx = await setup()
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('ask-empty'),
+      callId: brandString<ToolCallId>('ask-empty'),
       name: 'ask_user_question',
       arguments: { questions: [] },
     })
@@ -318,11 +701,15 @@ describe('ask_user_question tool', () => {
 
   it('unregisters the tool when its plugin fiber is disposed', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(UserQuestionService)
-    const fiber = await ctx.plugin(toolAskUser)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(UserQuestionService)
+    const fiber = await ctx.use(toolAskUser)
     expect(ctx.tools.get('ask_user_question')).toBeDefined()
+    expect(ctx.tools.get('ask_user_question')?.host).toBe('independent')
 
     await fiber.dispose()
 

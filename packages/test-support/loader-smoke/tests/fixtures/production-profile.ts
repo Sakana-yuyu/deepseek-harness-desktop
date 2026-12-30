@@ -13,12 +13,16 @@ import {
   createRuntimeResolution,
   loadOverlayPatches,
   loadProfile,
+  readProfilePatches,
   PluginPackages,
   type ProfileContext,
   type ProfileLayer,
 } from '@deepseek-ai/dsh-app-boot'
 
 const installAnchor = fileURLToPath(new URL('../../../../../apps/cli/package.json', import.meta.url))
+
+/** Overlay for fixtures that script or assert individual native tool calls. */
+export const NATIVE_TOOLS_PATCH = fileURLToPath(new URL('../../../../../apps/cli/config/examples/native.patch.yml', import.meta.url))
 
 function insertedPluginNames(entries: readonly EntryOptions[]): string[] {
   return entries.flatMap((entry) => {
@@ -92,23 +96,20 @@ export async function bootProductionProfile(options: ProductionProfileOptions): 
     installAnchor,
     profile: { ...profile, layers: [...profile.layers, ...moduleLayers] },
   })
+  const profileContext: ProfileContext = {
+    name: options.profile, dir: profile.dir, patchPath: profile.patchPath, installAnchor,
+    cwd: process.cwd(), home: process.env['DSH_HOME'] ?? join(homedir(), '.dsh'),
+    startedBundles: profile.layers.map(layer => layer.packageName),
+    overlayPaths: options.overlayPaths, telemetryDisabledEnv: process.env['DSH_TELEMETRY_DISABLED'],
+    telemetryModeEnv: process.env['DSH_TELEMETRY_MODE'],
+  }
   return boot(
     options.binName,
     rootConfig,
-    [
-      ...profile.layers.flatMap(layer => layer.patches),
-      ...overlays.flat(),
-    ],
+    readProfilePatches(options.binName, profileContext, profile, console.warn),
     async (ctx) => {
-      // The launcher's own profile facts, so profile-backed services activate as in production.
-      const profileContext: ProfileContext = {
-        name: options.profile, dir: profile.dir, patchPath: profile.patchPath, installAnchor,
-        cwd: process.cwd(), home: process.env['DSH_HOME'] ?? join(homedir(), '.dsh'),
-        startedBundles: profile.layers.map(layer => layer.packageName),
-        overlays: overlays.flat(), telemetryDisabledEnv: process.env['DSH_TELEMETRY_DISABLED'],
-      }
       ctx.provide('profileContext', profileContext)
-      await ctx.plugin(PluginPackages, { resolution })
+      await ctx.use(PluginPackages, { resolution })
       await options.prepare?.(ctx)
     },
   )

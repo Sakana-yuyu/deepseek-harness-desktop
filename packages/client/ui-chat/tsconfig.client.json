@@ -34,16 +34,13 @@
       "path": "../../attachment/attachment"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../compaction/compaction/tsconfig.client.json"
     },
     {
       "path": "../../core/agent"
     },
     {
       "path": "../../core/session"
-    },
-    {
-      "path": "../../core/tools"
     },
     {
       "path": "../../interaction/commands"
@@ -61,6 +58,9 @@
       "path": "../../util/workspace-path"
     },
     {
+      "path": "../../session/working-directory"
+    },
+    {
       "path": "../../session/session-stats"
     },
     {
@@ -68,6 +68,9 @@
     },
     {
       "path": "../../subagent/subagent"
+    },
+    {
+      "path": "../connection/tsconfig.client.json"
     },
     {
       "path": "../locale/tsconfig.client.json"
@@ -106,16 +109,25 @@
       "path": "../ui-slots"
     },
     {
-      "path": "../ui-workspace"
+      "path": "../ui-workspace/tsconfig.client.json"
     },
     {
       "path": "../ui-sidebar-documentpreview/tsconfig.client.json"
     },
     {
-      "path": "../ui-input-trigger"
+      "path": "../input-trigger"
     },
     {
       "path": "../product-analytics/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-file-drag"
+    },
+    {
+      "path": "../../core/tool-registry-ptc"
+    },
+    {
+      "path": "../ui-context-menu"
     }
   ],
   "exclude": [

@@ -1,30 +1,17 @@
 /**
- * Models-page extension slots — the two seats through which a plugin
- * distributed outside this repository adds UI to the Models settings section
- * without editing it.
- *
- * `settings.models.provider-card` is keyed by the row's owning settings
- * namespace (`ProviderDirectoryEntry.settingsNs`): an adapter family's
- * companion plugin registers one entry under the family's namespace and
- * receives every card of that family — shipped, added, and hand-declared rows
- * alike — while the section never learns what the namespace means. Keying on
- * the namespace follows `settings.plugin.item`, and the key domain stays the
- * open string space because hand-declared route ids are user-chosen at
- * runtime.
- *
- * TYPE HOME RATIONALE: the Models section declares these slots at runtime,
- * and a plugin registering an extension already depends on this package for
- * the declaration. The types therefore live with their declarer.
+ * Dispatch provider cards by adapter namespace, which may differ from the row's own settings namespace for
+ * standalone pi-ai rows. Keep the key space open to routes declared at runtime.
+ * @see [Extension slots](../../README.md#extension-slots)
  */
 
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ProviderDirectoryEntry } from './store.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /**
-     * One provider card's adapter extension area, dispatched with
-     * `entryKey = settingsNs` on every card that renders a directory row: a
+     * One provider card's adapter extension area, dispatched with the serving
+     * adapter's namespace as `entryKey` on every card that renders a directory row: a
      * saved row's card (its first-run setup posture included) and the
      * add-provider draft card. The hand-declared draft card has no directory
      * row yet, so it dispatches nothing until saved. Without a registrant the

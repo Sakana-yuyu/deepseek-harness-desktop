@@ -1,0 +1,31 @@
+# Bilingual-pair consistency record for 2026-12-07-session-state-ownership.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-12-07-session-state-ownership.md
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views:
+  en: cb99033bd6ee34e4
+  zh: f1768e531f421ae6
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/problem:
+  en: 305afe3de0be722c
+  zh: 54d0d700778714b3
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/decision:
+  en: b677b9f769262204
+  zh: fa2965aad9672fdc
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/decision/shipped-interfaces:
+  en: 032a5a7f5d192583
+  zh: c6445f9303db1ea8
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/decision/dependency-and-injection-direction:
+  en: fd1572f3c0c7aef7
+  zh: d82d9002159e731b
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/decision/runtime-paths:
+  en: 0ee7cf7ccb759252
+  zh: 7c74b249858e1d31
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/relationship-to-existing-agent-notes:
+  en: 8e77dfa37f3ee5a4
+  zh: e79411acd5e278bc
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/alternatives-considered:
+  en: e4c21de994cda014
+  zh: cf467a706039c319
+/agent-note-session-state-ownership-sessiondata-owns-the-event-log-and-the-state-map-projection-only-produces-views/consequences:
+  en: d107c9b9273618e4
+  zh: 427b74a1a7c5d8ee

@@ -1,0 +1,4 @@
+- id: ptc-runtime
+  config:
+    timeoutMs: 10000
+    stopGraceMs: 1000

@@ -1,43 +1,25 @@
 /**
- * Answering "which models can this provider serve?" for the configuration
- * surface's "fetch available models" action.
- *
- * A route the installed pi-ai catalog ships is answered **from that catalog**,
- * with no network call at all: pi-ai's registry is the authoritative list for
- * its own providers, and it carries the capacities a listing endpoint would
- * not disclose. Only a route the catalog does not describe — a gateway, a
- * self-hosted server — is interrogated over the wire.
- *
- * Neither path is a catalog refresh. Nothing here is stored: the request
- * carries a draft the user is still editing, and the reply is candidate
- * metadata the surface offers for adoption. `cordis.patch.yml` remains the only
- * thing that decides what a route serves.
- *
- * OpenAI-compatible and Anthropic Messages protocols are interrogated through
- * their native model-listing endpoints. The parser accepts the standard
- * `data` array and the enriched `models` map some compatible gateways expose.
- * Every other protocol reports that it cannot be interrogated so the surface
- * falls back to hand-entry rather than guessing its response fields.
- *
+ * Lists model candidates for an unsaved provider draft. Use the installed catalog offline for known
+ * routes. Query only supported protocols for unknown routes and leave other models to manual entry.
+ * Discovery never updates configuration.
+ * @see [Discover models from endpoints](../README.md#discover-models-from-endpoints)
  * @module dsh-llm-pi-ai/discovery
  */
 
-import { INVALID_CREDENTIAL_CODE, LlmError, normalizeApiKey } from '@deepseek-ai/dsh-llm'
+import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
+import { INVALID_CREDENTIAL_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmDiscoveredModel, LlmModelDiscoveryOperation } from '@deepseek-ai/dsh-llm'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
 import { catalogModels } from './catalog.ts'
 
 /**
- * Protocols whose model listing this module can read. OpenAI protocols use
- * bearer auth at `GET {baseURL}/models`; Anthropic Messages uses `x-api-key`
- * and `anthropic-version` at its native `GET /v1/models`. Azure is absent
- * despite its OpenAI lineage — it authenticates with an `api-key` header and
- * requires an `api-version` query — and Codex authenticates through OAuth;
- * guessing at either would report an authentication failure as a provider
- * with no models. pi-ai's remaining protocols are absent for the same reason.
+ * Only list models for protocols with known authentication and reply formats. A route can support
+ * inference without supporting discovery. Report unsupported discovery explicitly instead of returning
+ * an empty catalog.
  */
 const LISTABLE_PROTOCOLS: ReadonlySet<string> = new Set([
   'anthropic-messages',
+  'google-generative-ai',
   'openai-completions',
   'openai-responses',
 ])
@@ -47,6 +29,9 @@ const ANTHROPIC_VERSION = '2023-06-01'
 
 /** Largest model-list page accepted by Anthropic's public endpoint; discovery reads one page and does not follow `has_more`. */
 const ANTHROPIC_MODEL_LIMIT = 1000
+
+/** Largest model-list page accepted by the Gemini API; discovery reads one page and does not follow `nextPageToken`. */
+const GEMINI_MODEL_LIMIT = 1000
 
 /**
  * Endpoint replies larger than this are refused. The endpoint is whatever URL
@@ -104,18 +89,12 @@ function label(...candidates: readonly unknown[]): string | undefined {
 }
 
 /**
- * Join the endpoint base with the protocol's listing path. The base is
- * treated as a prefix rather than a URL to resolve against, so a deployment
- * path such as `https://gateway.example/openai/v1` keeps its segments instead
- * of losing them to `URL` resolution. OpenAI protocols list at
- * `{baseURL}/models`. Anthropic lists at `{root}/v1/models`, where the root is
- * the base without trailing slashes and without one trailing `/v1` segment:
- * gateway documentation publishes both spellings of the same root. Only this
- * listing URL normalizes that segment; model requests receive the configured
- * `baseURL` unchanged.
+ * Append the listing path to the full configured prefix so gateway path segments survive. Normalize
+ * one trailing /v1 only for Anthropic listing. Leave the inference URL untouched.
  */
 function listingUrl(baseURL: string, api: string): string {
   const base = baseURL.replace(/\/+$/, '')
+  if (api === 'google-generative-ai') return `${base}/models?pageSize=${String(GEMINI_MODEL_LIMIT)}`
   if (api !== 'anthropic-messages') return `${base}/models`
   const root = base.endsWith('/v1') ? base.slice(0, -3) : base
   return `${root}/v1/models?limit=${String(ANTHROPIC_MODEL_LIMIT)}`
@@ -165,18 +144,8 @@ async function readBounded(response: Response, url: string): Promise<string> {
 }
 
 /**
- * Read one supported model-listing reply. The standard `data` array takes
- * precedence when both supported formats are present. An enriched `models`
- * map uses each property key as the endpoint-facing id; its nested `id` is
- * only a fallback for an empty key because gateways may put a canonical model
- * identity there instead of the alias they accept on requests. Only
- * object-valued map entries are models; primitive properties are ignored
- * because they may be directory metadata rather than model records.
- *
- * Entries without a usable id are skipped rather than failing the whole
- * interrogation: a single malformed row should not deny the user the rest of
- * a working endpoint's catalog. Missing names fall back to the adopted id so
- * the Web form receives a complete human-readable row.
+ * Prefer the standard data array. In a models map the key is the request alias and the nested ID is
+ * only a fallback. Ignore metadata and unusable rows without discarding the remaining candidates.
  */
 function readListing(body: unknown): LlmDiscoveredModel[] {
   const listing = body as { data?: unknown; models?: unknown } | null
@@ -222,6 +191,49 @@ function readListing(body: unknown): LlmDiscoveredModel[] {
     models.push({
       id,
       name,
+      ...contextWindow === undefined ? {} : { contextWindow },
+      ...maxTokens === undefined ? {} : { maxTokens },
+    })
+  }
+  return models
+}
+
+/** One entry of a Gemini `GET /models` reply. */
+interface GeminiListingEntry {
+  name?: unknown
+  displayName?: unknown
+  inputTokenLimit?: unknown
+  outputTokenLimit?: unknown
+  supportedGenerationMethods?: unknown
+}
+
+/**
+ * Read a Gemini model-listing reply. Each entry's `name` is a resource name
+ * such as `models/gemini-2.5-pro`; the request id is that name without the
+ * `models/` prefix, because pi-ai's Gemini protocol sends the bare id. Entries
+ * that declare generation methods without `generateContent`, such as embedding
+ * models, cannot serve a conversation and are skipped.
+ */
+function readGeminiListing(body: unknown): LlmDiscoveredModel[] {
+  const listed = (body as { models?: unknown } | null)?.models
+  if (!Array.isArray(listed)) {
+    throw new LlmError(
+      'the endpoint\'s model listing has no "models" array; enter this provider\'s models by hand',
+      'DISCOVERY_FAILED',
+    )
+  }
+  const models: LlmDiscoveredModel[] = []
+  for (const raw of listed as readonly unknown[]) {
+    const entry = raw as GeminiListingEntry | null
+    const methods = entry?.supportedGenerationMethods
+    if (Array.isArray(methods) && !methods.includes('generateContent')) continue
+    const id = label(entry?.name)?.replace(/^models\//, '')
+    if (id === undefined || id.length === 0) continue
+    const contextWindow = capacity(entry?.inputTokenLimit)
+    const maxTokens = capacity(entry?.outputTokenLimit)
+    models.push({
+      id,
+      name: label(entry?.displayName) ?? id,
       ...contextWindow === undefined ? {} : { contextWindow },
       ...maxTokens === undefined ? {} : { maxTokens },
     })
@@ -320,6 +332,8 @@ export async function discoverModels(
     if (api === 'anthropic-messages') {
       headers.set('anthropic-version', ANTHROPIC_VERSION)
       if (apiKey !== undefined) headers.set('x-api-key', apiKey)
+    } else if (api === 'google-generative-ai') {
+      if (apiKey !== undefined) headers.set('x-goog-api-key', apiKey)
     } else if (apiKey !== undefined) {
       headers.set('authorization', `Bearer ${apiKey}`)
     }
@@ -359,5 +373,5 @@ export async function discoverModels(
   } catch (error: unknown) {
     throw new LlmError(`${url} did not answer with JSON`, 'DISCOVERY_FAILED', { cause: error })
   }
-  return readListing(body)
+  return api === 'google-generative-ai' ? readGeminiListing(body) : readListing(body)
 }

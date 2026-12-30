@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Host",
+    "description": "Fügt einen Ordner auf einem registrierten Host als Arbeitsbereich hinzu, sodass dessen Sitzungen ihre Werkzeugaufrufe dort ausführen.",
+    "detail": "docs/DETAIL.md"
+  }
+}

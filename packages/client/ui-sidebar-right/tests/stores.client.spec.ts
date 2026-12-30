@@ -9,8 +9,8 @@
  * default page arrives with the expansion that would otherwise show nothing.
  */
 import { describe, expect, it, vi } from 'vitest'
-import type { LayoutState, PaneId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
-import { dockPaneIds, findTabPane, getPane, getSplit } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { LayoutState, PaneId, TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
+import { dockPaneIds, findTabPane, getPane, getSplit } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import { createSidebarRightStore } from '../src/client/stores.ts'
 import { pageAddress } from '../src/client/contract/seed.ts'
 
@@ -37,6 +37,19 @@ function harness() {
 }
 
 describe('createSidebarRightStore — the sequence', () => {
+  it('opens a background tab in a collapsed column without selecting it', () => {
+    const { actions, layout, guide, expand } = harness()
+    expand()
+    actions.setExpanded(SESSION, false)
+    const selected = guide()
+    const settled = vi.fn()
+    actions.openContent(SESSION, { kind: 'browser', contentId: 'browser:tab', title: 'Page', openMode: 'background-lazy' }, settled)
+    const pane = getPane(layout(), layout().activePaneId)
+    expect(layout().expanded).toBe(false)
+    expect(pane.tabs).toEqual([selected, settled.mock.calls[0]![0]])
+    expect(pane.activeTabId).toBe(selected)
+  })
+
   it.each(['left', 'right'] as const)('splits one pane at its %s edge and records the tab move as one reversible intent', (zone) => {
     const { actions, layout, entries, guide, expand } = harness()
     expand()
@@ -448,5 +461,47 @@ describe('createSidebarRightStore — page uniqueness', () => {
     actions.placeTab(SESSION, guide(), pane, 2)
     expect(getPane(layout(), pane).tabs.at(-1)).toBe(guide())
     expect(Object.values(layout().tabs).filter(tab => tab.kind === 'guide')).toHaveLength(1)
+  })
+})
+
+describe('createSidebarRightStore — reveals of floating tabs', () => {
+  it('leaves a collapsed column collapsed when an open from one floating panel reveals another', () => {
+    const { actions, layout, expand } = harness()
+    expand()
+    const open = (name: string): TabId => {
+      let tabId: TabId | undefined
+      actions.openContent(SESSION, { kind: 'text', contentId: `dsh-resource://file/session/s-test/${name}`, title: name }, (id) => { tabId = id })
+      return tabId!
+    }
+    const a = open('a.txt')
+    const b = open('b.txt')
+    actions.floatTab(SESSION, a)
+    actions.floatTab(SESSION, b)
+    const panelB = findTabPane(layout(), b).id
+    actions.setExpanded(SESSION, false)
+    const tabs = Object.keys(layout().tabs).length
+    let settled: TabId | undefined
+    actions.openContent(SESSION, {
+      kind: 'text', contentId: 'dsh-resource://file/session/s-test/b.txt', title: 'b.txt', replaceTab: a,
+    }, (id) => { settled = id })
+    expect(settled).toBe(b)
+    expect(layout().expanded).toBe(false)
+    expect(layout().activePaneId).toBe(panelB)
+    expect(Object.keys(layout().tabs)).toHaveLength(tabs)
+    expect(layout().tabs[a]).toBeDefined()
+  })
+
+  it('finds a page a replaced floating tab would open only in that tab\'s panel', () => {
+    const { actions, layout, expand, guide } = harness()
+    expand()
+    actions.openContent(SESSION, { kind: 'files', contentId: pageAddress('files'), title: 'Files' }, () => {})
+    const seeded = guide()
+    actions.floatTab(SESSION, seeded)
+    const panel = findTabPane(layout(), seeded)
+    let settled: TabId | undefined
+    actions.openContent(SESSION, { kind: 'files', contentId: pageAddress('files'), title: 'Files', replaceTab: seeded }, (id) => { settled = id })
+    expect(layout().tabs[seeded]).toBeUndefined()
+    expect(findTabPane(layout(), settled!)).toMatchObject({ id: panel.id, host: 'float', rect: panel.rect })
+    expect(Object.values(layout().tabs).filter(tab => tab.kind === 'files')).toHaveLength(2)
   })
 })

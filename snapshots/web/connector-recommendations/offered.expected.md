@@ -1,0 +1,6 @@
+- region "Feishu":
+  - strong: Feishu
+  - text: Official plugin
+  - paragraph: Use Feishu documents, messages, and other authorized features in conversations.
+  - button "Not now"
+  - button "Install and enable"

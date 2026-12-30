@@ -1,12 +1,61 @@
-/* Feature-contributed rows own their chrome and separators; the section
- * strips the trailing separator wherever the column ends. */
-
 .section {
   display: flex;
   flex-direction: column;
+  gap: 28px;
   width: 100%;
+  min-width: 0;
+  padding: 8px 0;
+  color: var(--dsw-alias-label-primary);
 }
 
-.section > :global([data-slot='settings.general.item']) > :last-child {
+/* The page title keeps a 24px gap before the first visible group. */
+.title {
+  margin: 0 0 -4px;
+  font-size: 18px;
+  line-height: 28px;
+  font-weight: 500;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.card {
+  min-width: 0;
+  padding: 0 16px;
+  border: 0.5px solid var(--dsw-alias-settings-card-stroke);
+  border-radius: var(--dsw-radius-xl);
+  background: var(--dsw-alias-settings-card-fill);
+}
+
+.groupTitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+/* Empty outlets remain mounted so late registrations can reveal the group. */
+.group:has(.card > [data-slot='settings.general.group'] > [data-slot-item]:empty),
+.group:has(.card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot]:only-child:empty) {
+  display: none;
+}
+
+/* One line between two registrations. It is drawn before the lower one: taking a line away below the last one needs
+   :has(), which makes Chromium restyle the whole Conversation on small changes anywhere on the page.
+   A registration that renders nothing has an empty wrapper and gets no line; a failed one counts as a row. */
+.card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot] > :is([data-slot-item]:not(:empty), [data-slot-error]) ~ [data-slot-item]:not(:empty)::before,
+.card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot] > :is([data-slot-item]:not(:empty), [data-slot-error]) ~ [data-slot-error]::before {
+  content: '';
+  display: block;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+
+/* The line above replaces the bottom border that rows draw themselves. */
+.card > [data-slot='settings.general.group'] > [data-slot-item] > [data-slot] > [data-slot-item] > :last-child {
   border-bottom: none;
 }

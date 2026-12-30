@@ -1,18 +1,31 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
-import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.use(MemorySessionDataService)
+  return fixtureCtx
+}
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionTitleProviderId } from '@deepseek-ai/dsh-session-title/types'
 import SessionTitleService, {
-  SessionTitleProviderId,
   fallbackSessionTitle,
   foldSessionTitle,
   normalizeSessionTitle,
   truncateTitleUtf8,
 } from '@deepseek-ai/dsh-session-title'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'seed': { kind: 'seed' } & ContextFormed
   }
@@ -46,10 +59,12 @@ describe('session title normalization', () => {
 describe('SessionTitleService', () => {
   it('logs and folds an immediate fallback after the first eligible human text message', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(SessionId('fresh'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('fresh') })
     session.append('turn/start', {
       turn: 1,
     })
@@ -83,10 +98,12 @@ describe('SessionTitleService', () => {
 
   it('derives a fallback title from the direct prompt instead of injected context', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(SessionId('prefixed-title'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('prefixed-title') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'Referenced session snapshot' }],
       source: {
@@ -111,10 +128,12 @@ describe('SessionTitleService', () => {
 
   it('waits through synthetic, empty, and non-text messages, then keeps the first fallback', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SessionTitleService, CONFIG)
-    const session = ctx.sessions.create(SessionId('eligibility'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SessionTitleService, CONFIG)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('eligibility') })
     session.append('turn/start', {
       turn: 1,
     })
@@ -150,8 +169,8 @@ describe('SessionTitleService', () => {
     expect(session.snapshotEvents().filter(event => event.type === 'session/title')).toHaveLength(1)
   })
 
-  it('folds the latest title event during replay', () => {
-    const seed = Session.create(SessionId('source'))
+  it('folds the latest title event during replay', async () => {
+    const seed = await createUnpublishedSession(await memoryFixtureContext(), { id: brandString<SessionId>('source') })
     seed.append('session/title', {
       title: 'Earlier',
       messageSeqs: [SessionSeq(1)],
@@ -162,7 +181,7 @@ describe('SessionTitleService', () => {
       messageSeqs: [SessionSeq(1), SessionSeq(4)],
       source: {
         kind: 'provider',
-        provider: SessionTitleProviderId('test-provider'),
+        provider: brandString<SessionTitleProviderId>('test-provider'),
         model: { provider: 'mock', model: 'title-model' },
       },
     })
@@ -172,7 +191,7 @@ describe('SessionTitleService', () => {
       messageSeqs: [1, 4],
       source: {
         kind: 'provider',
-        provider: SessionTitleProviderId('test-provider'),
+        provider: brandString<SessionTitleProviderId>('test-provider'),
         model: { provider: 'mock', model: 'title-model' },
       },
       eventSeq: 1,
@@ -180,9 +199,9 @@ describe('SessionTitleService', () => {
     })
   })
 
-  it('folds an empty or title-less log to undefined', () => {
+  it('folds an empty or title-less log to undefined', async () => {
     expect(foldSessionTitle([])).toBeUndefined()
-    const empty = Session.create(SessionId('no-title'))
+    const empty = await createUnpublishedSession(await memoryFixtureContext(), { id: brandString<SessionId>('no-title') })
     expect(foldSessionTitle(empty.snapshotEvents())).toBeUndefined()
   })
 })

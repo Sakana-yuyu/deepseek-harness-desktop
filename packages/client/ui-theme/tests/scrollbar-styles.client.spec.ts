@@ -273,6 +273,17 @@ describe('scrollbar.css base-surface binding', () => {
     expect(indirection).toBe(`${INDIRECTION_PREFIX}thumb`)
     expect(varReferences(declaration(scrollbarRules, 'background', '::-webkit-scrollbar-thumb')!)).toEqual([indirection])
   })
+
+  it('registers the thumb pair as inherited colours so a rebinding can transition', () => {
+    const comments = /\/\*[\s\S]*?\*\//g
+    const registered = [...scrollbarCss.replace(comments, ' ').matchAll(/@property\s+(--[\w-]+)\s*\{([^{}]*)\}/g)]
+      .map(([, name, body]) => [name, body!.split(';').map(part => part.trim()).filter(Boolean).sort()])
+    const descriptors = ['inherits: true', 'initial-value: transparent', "syntax: '<color>'"]
+    expect(registered).toEqual([
+      [`${INDIRECTION_PREFIX}thumb`, descriptors],
+      [`${INDIRECTION_PREFIX}thumb-hover`, descriptors],
+    ])
+  })
 })
 
 describe('scrollbar.css geometry variables', () => {
@@ -303,12 +314,10 @@ describe('scrollbar.css geometry variables', () => {
   })
 
   it('every reader of the width variable outside ui-theme references a defined variable', () => {
-    // The consumer is ConversationRoot's overlay composer seat
-    // (`right: var(--dsh-scrollbar-width)`); a rename in scrollbar.css without
-    // the consumer, or a typo in the consumer, leaves the value
-    // guaranteed-invalid and the seat loses the band. The equal-rectangle e2e
-    // would catch it only on an engine that draws the bar, so the sheet
-    // contract states it here.
+    // Such a reader aligns itself beside a space-consuming bar, for example
+    // ui-plugin-manager's MyPluginsWorkspace list in its `padding-inline-end`.
+    // A rename in scrollbar.css without the readers leaves their values
+    // guaranteed-invalid, and they lose that alignment.
     const defined = new Set(
       scrollbarRules
         .flatMap(rule => rule.declarations)
@@ -327,7 +336,7 @@ describe('scrollbar.css geometry variables', () => {
         }
       }
     }
-    expect(readers.length, 'compensation consumer').toBeGreaterThan(0)
+    expect(readers.length, 'readers of the width variable').toBeGreaterThan(0)
   })
 })
 

@@ -4,7 +4,8 @@ import type { Browser, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
   assertFixtureInventory,
@@ -26,8 +27,9 @@ const DONE = 'THINKING_MARKDOWN_DONE'
 const LONG_TOKEN = 'workspace/packages/client/secondary-markdown/'.repeat(12)
 
 /** Closed Session using semantic Markdown and content wider than the message column. */
-function thinkingFixture(): string {
-  const session = Session.create(SessionId('thinking-markdown-source'))
+async function thinkingFixture(): Promise<string> {
+  await using fixture = await openSyntheticSession('thinking-markdown-source')
+  const { session } = fixture
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Show reasoning and a main answer.' }],
@@ -112,7 +114,7 @@ describe('web e2e: secondary Thinking Markdown', () => {
 
   beforeAll(async () => {
     scaffold = await launchWebScaffold({})
-    await seedSession(scaffold, thinkingFixture(), SEED_ID)
+    await seedSession(scaffold, await thinkingFixture(), SEED_ID)
     browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] })
     page = await newEnglishPage(browser)
     tripwire = watchConsole(page)
@@ -202,6 +204,15 @@ describe('web e2e: secondary Thinking Markdown', () => {
           tertiaryColor: elements.every(element => getComputedStyle(element).color === secondary.color),
           tertiaryMarkers: [...root.querySelectorAll('li')]
             .every(element => getComputedStyle(element, '::marker').color === secondary.color),
+          linkUnderline: [...root.querySelectorAll('a')].every((element) => {
+            const style = getComputedStyle(element)
+            return style.fontWeight === '400'
+              && style.textDecorationLine === 'underline'
+              && style.textDecorationStyle === 'solid'
+              && style.textDecorationColor === 'rgb(225, 229, 238)'
+              && style.textDecorationThickness === '1.5px'
+              && style.textUnderlineOffset === '3px'
+          }),
           contained: root.scrollWidth <= root.clientWidth + 1,
           bannerStatic: banner !== undefined && banner !== null && getComputedStyle(banner).position === 'static',
           looseSpacing: loose !== undefined && getComputedStyle(loose).marginTop === '4px' && getComputedStyle(loose).marginBottom === '4px',
@@ -222,7 +233,7 @@ describe('web e2e: secondary Thinking Markdown', () => {
         }
       }, summaryStyle)
       expect(styles, `Thinking typography at ${String(width)}px`).toEqual({
-        secondarySize: true, secondaryLine: true, codeTypography: true, tertiaryColor: true, tertiaryMarkers: true,
+        secondarySize: true, secondaryLine: true, codeTypography: true, tertiaryColor: true, tertiaryMarkers: true, linkUnderline: true,
         contained: true, bannerStatic: true, looseSpacing: true,
         wideContentBounded: true, displayMathScrolls: true,
         shortMathNaturalHeight: true, shortMathNoScrollbar: true, longAtomScrolls: true, mathListMarkerSpace: true,

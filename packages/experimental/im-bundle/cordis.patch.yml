@@ -1,0 +1,69 @@
+# Experimental IM automation as a Host layer of any profile. Bots are created
+# at run time through the IM connector (the plugin page, or `ctx.imConnector`),
+# each with its own credentials, admission rule and dispatcher session; no
+# platform row needs credentials here.
+- insert:
+    # `timeout` bounds every platform request up to its response headers. A
+    # read the IM host stops waiting for (`platformTimeoutMs`) is abandoned,
+    # not cancelled, because `Bot.getMessage` takes no signal; this deadline
+    # is what eventually ends such a request. It is generous so a large upload
+    # still finishes, and `isolate: { http: im }` confines this `http` service
+    # (and `im-core`'s `satori:` fetch hook) to the IM rows so the rest of the
+    # profile keeps its own `http` defaults.
+    - id: im-http
+      name: '@deepseek-ai/cordis-plugin-http'
+      isolate:
+        http: im
+      config:
+        timeout: 120000
+
+    # The `satori` service: every bot adapter registers its bot here.
+    - id: im-core
+      name: '@deepseek-ai/cordis-plugin-im-core'
+      isolate:
+        http: im
+
+    # Registers the `<markdown>` element and the `markdown` factory every
+    # answer the model writes is built from, so each mode receives ordinary
+    # elements and serializes them in its own dialect. Without this plugin an
+    # answer reaches the chat as its literal markdown source.
+    - id: im-markdown
+      name: '@deepseek-ai/cordis-plugin-im-markdown'
+
+    # Durable intake, the `im/message` waterfall, hosted sessions and outbound
+    # publication; the IM tools (`im_read`, `im_send`, …) are mounted globally.
+    # Each connector bot provides its own admission rule and dispatcher session.
+    - id: im
+      name: '@deepseek-ai/dsh-im'
+      isolate:
+        http: im
+
+    # `/stop`, `/clear`, `/new`, `/status`, `/help` and passthrough commands
+    # (`/compact`). First in the waterfall, so a command never reaches a
+    # dispatcher session as model input.
+    - id: im-session-commands
+      name: '@deepseek-ai/dsh-im-session-commands'
+
+    # Bot records, secrets in the credential store, one adapter per enabled bot.
+    - id: im-connector
+      name: '@deepseek-ai/dsh-im-connector'
+      isolate:
+        http: im
+
+    # The plugin page of this bundle: create bots by scanning or from
+    # credentials, edit their access and agent, check and remove them.
+    - id: im-connector-ui
+      name: '@deepseek-ai/dsh-client-ui-im-connector'
+
+    # Platforms: Feishu / Lark applications created by scanning, and QQ bots
+    # bound by scanning. Each runs no adapter until a bot of it exists. The
+    # connector and both platforms share the IM `http` isolation, so their
+    # registration requests and the adapters they start use `im-http`.
+    - id: im-connector-lark
+      name: '@deepseek-ai/dsh-im-connector-lark'
+      isolate:
+        http: im
+    - id: im-connector-qq
+      name: '@deepseek-ai/dsh-im-connector-qq'
+      isolate:
+        http: im

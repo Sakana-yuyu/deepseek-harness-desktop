@@ -1,5 +1,5 @@
 /**
- * Shared service mounting, real AgentLoop drivers, and structural Inbox stubs
+ * Shared service mounting, real AgentLoop drivers, and structural Agent stubs
  * for agent-loop tests. Callers retain ownership of their contexts, adapters,
  * optional plugins, agents, and teardown.
  * @module @deepseek-ai/dsh-agent-loop-testkit
@@ -10,15 +10,31 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentOptions, Inbox, InboxTarget } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore from '@deepseek-ai/dsh-session'
-import type { SessionHeader, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { Session, SessionHeader, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import type { Config as SystemPromptConfig } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import type { Config as ToolRuntimeConfig } from '@deepseek-ai/dsh-tools'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
+import FsLocal from '@deepseek-ai/dsh-fs-local'
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
+import * as WorkingDirectoryContext from '@deepseek-ai/dsh-working-directory-context'
+
+import { unsupportedInbox } from './inbox.ts'
+import { unsupportedModel } from './model.ts'
 
 export { createInboxStub, unsupportedInbox } from './inbox.ts'
+export { unsupportedModel } from './model.ts'
+export { provideWorkingDirectoryFixture } from './working-directory-fixture.ts'
+export { MemorySessionDataService } from './session-data.ts'
+export type { DecodedSessionLog, ReplayDecodedLogOptions } from './session-data.ts'
+export { checkpointRowsOf, restoreCheckpoint } from './session-checkpoint.ts'
+export type { CheckpointRows, RestoredCheckpoint } from './session-checkpoint.ts'
+export { createDetachedSession, createLiveSession, createUnpublishedSession, prepareStoredSession, replaySessionFixture } from './session-fixtures.ts'
+export type { LiveSessionOptions, PrepareStoredSessionOptions, ReplaySessionFixtureOptions, UnpublishedSessionOptions } from './session-fixtures.ts'
 
 interface DriverInbox extends Inbox {
   claim(target: InboxTarget, turn: number): UserMessage[]
@@ -46,10 +62,63 @@ export interface AgentLoopTestHarness {
 
 /** Configuration forwarded to the prerequisite service plugins. */
 export interface AgentLoopTestDependenciesOptions {
+  /** Mount the real directory owner, its runtime context, and a local filesystem for directory-aware tests. */
+  readonly workingDirectory?: boolean
   /** Configuration for the system-prompt registry. */
-  readonly systemPrompt?: SystemPromptConfig
+  readonly systemPrompt?: NonNullable<Parameters<typeof SystemPrompt.Config>[0]>
   /** Configuration for the tool registry. */
-  readonly tools?: ToolRuntimeConfig
+  readonly tools?: { mode?: 'native' | 'ptc'; maxParallelSubCalls?: number }
+}
+
+/**
+ * Register and announce an already-constructed structural Agent fixture with
+ * source `startup`, returning the awaitable Cordis effect disposer. The
+ * caller-scoped effect unregisters and emits `agent/disposed` on dispose.
+ * @param ctx - context carrying the mounted AgentRegistry whose scope owns the registration.
+ * @param agent - unpublished fixture implementing the full runtime Agent interface.
+ * @returns the awaitable Cordis effect disposer with single-shot teardown.
+ */
+export function registerTestAgent(ctx: Context, agent: Agent): ReturnType<Context['effect']> {
+  return ctx.effect(async function* () {
+    yield ctx.agents.enter(agent)
+    await ctx.agents.announce(agent, 'startup')
+  }, 'registerTestAgent()')
+}
+
+/**
+ * Create an Agent over one Session whose `ctx` carries its own scope, as the Agent loop mints it, without registering
+ * it. Registrations through that `ctx`, such as a tool restriction, apply to this Agent alone.
+ * @param ctx - context with the `tools` service.
+ * @param session - the Agent's Session, whose id the Agent takes.
+ * @param options - model options of the Agent.
+ * @returns the Agent, which the caller enters and announces.
+ */
+export async function scopedAgent(ctx: Context, session: Session, options: Agent['options'] = {}): Promise<Agent> {
+  // Minted below, before the Agent leaves this function.
+  let scoped!: Context
+  const value: Agent = {
+    id: session.id, options, session, model: unsupportedModel(), inbox: unsupportedInbox(), status: 'idle',
+    get ctx(): Context { return scoped },
+    followup: () => {}, steer: () => {}, inject: () => {}, send: () => {}, wake: () => {}, cancel() {},
+    runMaintenance: task => task(new AbortController().signal),
+    whenIdle: () => Promise.resolve(),
+  }
+  // A scope inherits the dependency API of the plugin that mints it.
+  await ctx.use(Object.assign((inner: Context) => { scoped = createScope(inner, value).ctx }, { inject: ['tools'] }))
+  return value
+}
+
+/**
+ * Register an Agent over one Session, as {@link scopedAgent} creates it.
+ * @param ctx - context with the `agents` and `tools` services.
+ * @param session - the Agent's Session, whose id the Agent takes.
+ * @param options - model options of the Agent.
+ * @returns the registered Agent, announced with `agent/created`.
+ */
+export async function registerScopedAgent(ctx: Context, session: Session, options: Agent['options'] = {}): Promise<Agent> {
+  const value = await scopedAgent(ctx, session, options)
+  await registerTestAgent(ctx, value)
+  return value
 }
 
 /**
@@ -68,12 +137,37 @@ export async function mountAgentLoopTestDependencies(
   ctx: Context,
   options: AgentLoopTestDependenciesOptions = {},
 ): Promise<void> {
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(SystemPrompt, options.systemPrompt ?? {})
-  await ctx.plugin(ToolRuntime, options.tools ?? {})
-  await ctx.plugin(AgentRegistry)
+  await ctx.use(LlmRuntime)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt, options.systemPrompt ?? {})
+  if (options.workingDirectory) {
+    if (ctx.get('fs') === undefined) await ctx.use(FsLocal)
+    await ctx.use(WorkingDirectory)
+    await ctx.use(WorkingDirectoryContext)
+  }
+  await ctx.use(ToolRuntime)
+  if (options.tools?.mode === 'ptc') await ctx.use(PtcToolRegistry, { ...options.tools.maxParallelSubCalls !== undefined ? { maxParallelSubCalls: options.tools.maxParallelSubCalls } : {} })
+  else await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+}
+
+/**
+ * Create a production Agent that the test context disposes on unload.
+ * @param ctx - test context with the Agent registry and loop mounted.
+ * @param sessionId - shared Agent and Session identity.
+ * @param agentOptions - loop options for this Agent.
+ * @param meta - optional initial working directory.
+ * @returns the published Agent.
+ */
+export async function createTestAgent(
+  ctx: Context,
+  sessionId: SessionId,
+  agentOptions: AgentOptions = {},
+  meta: Pick<SessionHeader, 'cwd'> = {},
+): Promise<Agent> {
+  return (await ctx.agents.create({ sessionId, agentOptions, meta })).agent
 }
 
 /**
@@ -85,9 +179,9 @@ export async function mountAgentLoopTestDependencies(
  * @returns a driver that creates production Agents and claims their real Inbox.
  */
 export async function mountAgentLoopTestHarness(ctx: Context): Promise<AgentLoopTestHarness> {
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(AgentLoop, {})
   return {
-    create: async (id, options = {}, meta = {}) => ctx.agentLoop.create(id, options, meta),
+    create: (id, options, meta) => createTestAgent(ctx, id, options, meta),
     claim: (agent, target, turn) => (agent.inbox as DriverInbox).claim(target, turn),
   }
 }

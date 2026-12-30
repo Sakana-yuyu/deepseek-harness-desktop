@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Automatischer Berechtigungsmodus",
+    "description": "Fügt den Automatikmodus hinzu, der vor der Ausführung mithilfe eines Modells automatisch beurteilt, ob Aktionen des Agenten gefährlich sind.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,5 +1,6 @@
 /** Session-owned observable state excluding Conversation target data. */
-import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
+import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
@@ -34,19 +35,19 @@ export type PendingSubmissionAttachment =
   | PendingSubmissionImageAttachment
   | PendingSubmissionFileAttachment
 
-/** Client surface selected when a local submission begins. */
-export type PendingSubmissionPlacement = 'transcript' | 'queued' | 'steering'
+/** Delivery surface for a local submission echo (`queued` for `queue` mode; `steering` for `steer` mode). */
+export type PendingSubmissionPlacement = 'queued' | 'steering'
 
 /**
- * One local prompt-submission echo: inserted synchronously when a submission
- * begins, so the conversation can show the message before serialization,
- * transport, and durable admission complete. Client-memory only — reload and
- * reconnect rebuild the conversation from durable events alone.
+ * One local prompt-submission echo: registered when a submission begins and
+ * published once the Host accepts the prompt, so the conversation shows the
+ * message before its durable admission completes. Client-memory only — reload
+ * and reconnect rebuild the conversation from durable events alone.
  */
 export interface PendingSubmission {
   /** The prompt RPC identity; the durable `user/message` source echoes it as `rpcId`. */
   readonly requestId: SessionRequestId
-  /** Surface fixed at submission time; Inbox acceptance does not move a Chat echo into the dock. */
+  /** Delivery surface derived from the prompt mode (`queued` or `steering`); Host `inbox` projection owns live placement. */
   readonly placement: PendingSubmissionPlacement
   /** Client wall-clock ms when the submission began. */
   readonly time: number
@@ -55,6 +56,45 @@ export interface PendingSubmission {
   /** Ordered image previews and durable file metadata matching the prompt attachments. */
   readonly attachments: readonly PendingSubmissionAttachment[]
 }
+
+/** One QueueDock or ChatFlow input row: either a local submission echo or a Host-projected Inbox message. */
+export type InboxDisplayItem = PendingSubmission | UserMessage
+
+/**
+ * Reconciled client-side display of unsettled inputs across QueueDock and Chat,
+ * derived from local submissions, the Host `inbox` projection, and durable
+ * `user/message` history in the Session event window.
+ */
+export interface InboxDisplay {
+  /** QueueDock rows: Host `next-turn` messages followed by accepted local `queued` echoes not yet in Host Inbox. */
+  readonly queue: readonly InboxDisplayItem[]
+  /** Chat rows claimed by `preStep()` (plus retained `committed` rows awaiting durable `user/message`), rendered above `RunningStatus`. */
+  readonly admitting: readonly InboxDisplayItem[]
+  /**
+   * Chat pending steering rows (`next-step` user messages plus accepted local
+   * `steering` echoes not yet in Host Inbox), rendered below `RunningStatus`.
+   */
+  readonly steering: readonly InboxDisplayItem[]
+  /** Latest local submission currently rendered in Chat (`admitting` or `steering`), for own-input scroll follow. */
+  readonly latestLocalChat: {
+    readonly requestId: SessionRequestId
+    readonly steers: boolean
+  } | null
+  /** Stable identity of the latest Host-projected `steering` row, for remote steering scroll follow. */
+  readonly steeringId: string | null
+  /** Whether any unsettled human or queued input is active (`queue`, `admitting`, or `steering`). */
+  readonly hasUnsettled: boolean
+}
+
+/** Stable empty reconciled Inbox display for Sessions with no unsettled inputs. */
+export const EMPTY_INBOX_DISPLAY: InboxDisplay = Object.freeze({
+  queue: Object.freeze([]),
+  admitting: Object.freeze([]),
+  steering: Object.freeze([]),
+  latestLocalChat: null,
+  steeringId: null,
+  hasUnsettled: false,
+})
 
 /** History-open lifecycle of a Session event window. */
 export type OpenState = 'cold' | 'loading' | 'open' | 'error'
@@ -67,20 +107,26 @@ export interface PromptError {
 
 /** Immutable Session lifecycle and control snapshot. */
 export interface SessionSnapshot {
+  /** Original project directory from the Session header, absent until a catalog row or the follow opening supplies it. */
+  readonly cwd?: string
   readonly sessionId: SessionId
-  /** Local prompt-submission echoes not yet observed as durable events or queue occurrences. */
-  readonly pendingSubmissions: readonly PendingSubmission[]
+  /** Reconciled QueueDock and Chat display of unsettled local submissions and Host Inbox rows. */
+  readonly inbox: InboxDisplay
   readonly running: boolean
   readonly subagent: {
     readonly address: SubagentAddress
-    /** Absent until the direct-parent catalog resolves. */
-    readonly parentAvailable?: boolean
   } | null
+  /** Whether the Host Session list omits this Session: true after `api-session/removed`, false again once the Host adds or lists it. */
   readonly removed: boolean
   readonly openState: OpenState
   readonly openError: RemoteFailure | null
   readonly hasMore: boolean
+  /** This Client Session has exposed an incomplete history window; remains true across replacements. */
+  readonly historyWasPartial: boolean
+  /** Whether historyLoadStatus is loading, including Turn-jump requests. */
   readonly loadingOlder: boolean
+  /** History request status; pendingConsumption retains an unpublished ordinary page. */
+  readonly historyLoadStatus: 'idle' | 'loading' | 'pendingConsumption' | 'error'
   readonly promptError: PromptError | null
   readonly blank: boolean
   readonly lastAgentError: string | null

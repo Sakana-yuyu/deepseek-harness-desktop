@@ -1,0 +1,97 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/tool-session-query/README.md
+/:
+  en: f6e08c67514237ad
+  zh: cfcb09b6263a9b00
+/deepseek-ai-dsh-tool-session-query:
+  en: b5808fddb3f84df3
+  zh: becb2efb056e9db9
+/deepseek-ai-dsh-tool-session-query/summary:
+  en: 8f37f26ebcb6c746
+  zh: 63f2a7f393822280
+/deepseek-ai-dsh-tool-session-query/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-tool-session-query/use-this-package:
+  en: 2348f72cfe7b174a
+  zh: 76f2b3a22f216305
+/deepseek-ai-dsh-tool-session-query/use-this-package/when-to-choose-it:
+  en: edc68d80474e669f
+  zh: 8dd71860e6a1bc50
+/deepseek-ai-dsh-tool-session-query/use-this-package/configuration:
+  en: 86517fff7b539e7d
+  zh: 46a37ee4f8e81b22
+/deepseek-ai-dsh-tool-session-query/use-this-package/what-the-model-can-do:
+  en: e310d400b910a018
+  zh: 0367c4c0002b95eb
+/deepseek-ai-dsh-tool-session-query/use-this-package/failures-and-recovery:
+  en: cae0705953cba77c
+  zh: 2862a6d1a4a34db9
+/deepseek-ai-dsh-tool-session-query/understand-the-implementation:
+  en: 32a36a3fe388e2c1
+  zh: f4bd2866fff6fa8d
+/deepseek-ai-dsh-tool-session-query/understand-the-implementation/design-philosophy:
+  en: 406b37ec367294dc
+  zh: bc1c75a16044a79e
+/deepseek-ai-dsh-tool-session-query/understand-the-implementation/source-map:
+  en: 605c35617d9555a6
+  zh: fe0b245ff86505ea
+/deepseek-ai-dsh-tool-session-query/understand-the-implementation/operation-flow:
+  en: cb3ede27a968ece4
+  zh: 3524b93cadff0a4d
+/deepseek-ai-dsh-tool-session-query/further-exploration:
+  en: befca571ad6c277b
+  zh: 7c5cbfd890c44415
+/deepseek-ai-dsh-tool-session-query/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-tool-session-query/model-experience/system-prompt:
+  en: cf78b9dd5596495f
+  zh: bd44560f8c2435e8
+/deepseek-ai-dsh-tool-session-query/model-experience/system-prompt/what-the-model-sees:
+  en: 820d213b56d19115
+  zh: 857735c2d9975538
+/deepseek-ai-dsh-tool-session-query/model-experience/system-prompt/what-the-model-sees/prior-history-guidance:
+  en: aaefd28412255851
+  zh: 33147597191b2786
+/deepseek-ai-dsh-tool-session-query/model-experience/system-prompt/token-effect:
+  en: 6ee4d42e6b3b56c1
+  zh: e6f8cc5d9461dcac
+/deepseek-ai-dsh-tool-session-query/model-experience/system-prompt/kv-cache-effect:
+  en: 3bca5cdc9c4f1ad8
+  zh: b4add65a8423ea2f
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-schemas:
+  en: 3039bc5e7a796b21
+  zh: 6b7a9eaf69c9ea53
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-schemas/what-the-model-sees:
+  en: 1065617c0db3cfe3
+  zh: d56b1dbd0e2407a2
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-schemas/token-effect:
+  en: 3c001ca824c5bc52
+  zh: 314a8fdf37a470c1
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-schemas/kv-cache-effect:
+  en: c8cbbef533bdb90f
+  zh: 9477247f981b9e7d
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-results:
+  en: beaabb79f229692a
+  zh: 8573891441963be4
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-results/what-the-model-sees:
+  en: 549373bb7d16aa24
+  zh: 36b2b9d9ed302041
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-results/token-effect:
+  en: 8078153192ce8c6b
+  zh: 839e94c31f741241
+/deepseek-ai-dsh-tool-session-query/model-experience/tool-results/kv-cache-effect:
+  en: 9dbeb5d10d26d110
+  zh: 277d8574207bcb90
+/deepseek-ai-dsh-tool-session-query/known-limitations-and-deferred-work:
+  en: 6aaaf928811fde0d
+  zh: ee1735af14560915
+/deepseek-ai-dsh-tool-session-query/known-limitations-and-deferred-work/dev-note:
+  en: d2f0d68fe29fb750
+  zh: 323d21ee73a9e3f6
+/deepseek-ai-dsh-tool-session-query/known-limitations-and-deferred-work/dev-note/future-broader-workspace-semantics:
+  en: 10cb8ae346c8183f
+  zh: d37674a97b5f99d5

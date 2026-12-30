@@ -1,10 +1,7 @@
 /** Browser caller for generic Connection unary RPC channels. */
 
-import {
-  RpcId,
-  type ClientRequest,
-  type RpcId as RpcIdType,
-} from '../rpc.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ClientRequest, RpcId as RpcIdType } from '../rpc.ts'
 import type { ClientConnectionRpc, ConnectionRpcResult } from '../rpc.ts'
 import { randomUuid } from './random-uuid.ts'
 
@@ -29,14 +26,14 @@ export type RpcStreamOpen = (
  * Create the browser-backed generic RPC caller.
  * @param doFetch - transport override; defaults to the page's global fetch.
  * @param openStream - optional worker-local Gateway stream carrier.
- * @returns caller that owns request correlation and response-envelope validation.
+ * @returns caller that validates response envelopes and restores binary attachments as Blobs.
  */
 export function createWebConnectionRpc(doFetch?: RpcFetch, openStream?: RpcStreamOpen): ClientConnectionRpc {
   const send: RpcFetch = doFetch ?? ((input, init) => globalThis.fetch(input, init))
   return {
     async call(channel, endpoint, payload, signal) {
       assertTarget(channel, endpoint)
-      const rpcId = RpcId(randomUuid())
+      const rpcId = brandString<RpcIdType>(randomUuid())
       const message: ClientRequest = {
         type: 'client-request',
         rpcId,
@@ -128,7 +125,7 @@ async function parseBinaryResponse(response: Response): Promise<ReturnType<typeo
     }
     if (Reflect.get(parent, key) !== null) throw new TypeError('connection: invalid binary response placeholder')
     Object.defineProperty(parent, key, {
-      value: new Uint8Array(await data.arrayBuffer()), enumerable: true, writable: true, configurable: true,
+      value: data, enumerable: true, writable: true, configurable: true,
     })
   }
   if (fields.size !== 0) throw new TypeError('connection: invalid binary response fields')
@@ -149,7 +146,7 @@ function parseConnectionResponse(value: unknown): {
   if (!isRecord(result)) throw new TypeError('connection: invalid server-response result')
   if (result.ok === true) {
     return {
-      rpcId: RpcId(value.rpcId),
+      rpcId: brandString<RpcIdType>(value.rpcId),
       result: { ok: true, value: result.value },
     }
   }
@@ -161,7 +158,7 @@ function parseConnectionResponse(value: unknown): {
     throw new TypeError('connection: invalid server-response failure')
   }
   return {
-    rpcId: RpcId(value.rpcId),
+    rpcId: brandString<RpcIdType>(value.rpcId),
     result: {
       ok: false,
       error: { code: error.code, message: error.message, details: error.details },

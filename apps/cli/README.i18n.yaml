@@ -6,17 +6,20 @@
   en: ebdc75fa0da18801
   zh: 5c6cd2554b8f8a98
 /deepseek-ai-dsh/entry-modes:
-  en: 093936b9e1a59bea
-  zh: 12be7d2d931d9671
+  en: f27497a33325aad7
+  zh: 62fd75ae87f4528c
 /deepseek-ai-dsh/app-arguments:
   en: cc03e6b75206661b
   zh: 99e41f4143198352
 /deepseek-ai-dsh/profiles:
-  en: 79cad979b0f7895c
-  zh: b0f922a4b43accf8
+  en: 410f74c29f15ba9c
+  zh: 7a84ab7a93b9d091
 /deepseek-ai-dsh/optional-overlays:
-  en: 3a40ddc44e55f79c
-  zh: 8d3949132e1ef93c
+  en: bedb55bd3a80599c
+  zh: a381da5cd5db885b
+/deepseek-ai-dsh/installed-payload:
+  en: c8f1ae2b3a9a1850
+  zh: 924081b10f6bdc99
 /deepseek-ai-dsh/development:
-  en: 99a36e4f7ea3f9c7
-  zh: 07ca2934de700caa
+  en: af30070f13e99c4f
+  zh: c4059dd035493a67

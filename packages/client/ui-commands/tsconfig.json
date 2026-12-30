@@ -9,6 +9,12 @@
   ],
   "references": [
     {
+      "path": "../commands"
+    },
+    {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
@@ -36,7 +42,7 @@
       "path": "../ui-session"
     },
     {
-      "path": "../ui-input-trigger"
+      "path": "../input-trigger"
     },
     {
       "path": "../ui-slots"

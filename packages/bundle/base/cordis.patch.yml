@@ -38,7 +38,7 @@
       name: '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 
     - id: session
-      name: '@deepseek-ai/dsh-session'
+      name: '@deepseek-ai/dsh-session-store'
 
     - id: session-log-deepseek
       name: '@deepseek-ai/dsh-session-log-deepseek'
@@ -52,6 +52,11 @@
     - id: typert-gateway
       name: '@deepseek-ai/dsh-api-gateway'
 
+    # Method-level access control for non-owner Peers; the Gateway requires it,
+    # and its Client half publishes the standard access Hooks.
+    - id: remote-access
+      name: '@deepseek-ai/dsh-api-remote-access'
+
     - id: session-title
       name: '@deepseek-ai/dsh-session-title'
       config:
@@ -59,13 +64,28 @@
         fallbackMaxBytes: 40
         maxTitleBytes: 80
 
+    - id: auxiliary-model
+      name: '@deepseek-ai/dsh-auxiliary-model'
+
+    - id: auxiliary-model-session-title
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+    - id: auxiliary-model-timeline-report
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+    - id: auxiliary-model-translation
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+    - id: auxiliary-model-auto-review
+      name: '@deepseek-ai/dsh-auxiliary-model/slot'
+
     - id: session-title-llm
       name: '@deepseek-ai/dsh-session-title-first-prompt-llm'
       config:
         targetWords: 5
         targetCjkCharacters: 10
         maxInputBytes: 4096
-        maxOutputTokens: 64
+        # A ceiling against runaway output, not a length target: the prompt
+        # keeps titles short, while reasoning a model cannot switch off also
+        # counts as output. Stays within common model output limits.
+        maxOutputTokens: 4096
         timeoutMs: 60000
 
     - id: user-questions
@@ -102,17 +122,21 @@
       name: '@deepseek-ai/dsh-settings'
       disabled: !!js "!ctx.get('profileContext')"
 
-    # Credential sources: inherited environment over the managed
-    # `$DSH_HOME/.credentials.yaml`, with project and user `.env` fallbacks.
+    # Credential sources: managed `$DSH_HOME/.credentials.yaml`, then inherited
+    # environment, project `.env`, and user `.env` fallbacks.
     # Adapters resolve references per request; the Models page writes only the
     # managed document, which is never materialized into the process environment.
     - id: authorization
       name: '@deepseek-ai/dsh-authorization'
 
     - id: deepseek-account
-      name: '@deepseek-ai/dsh-deepseek-account-platform'
+      name: '@deepseek-ai/dsh-deepseek-account'
       config:
-        desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"
+        desktopPlatform: !!js "ctx.get('profileContext')?.name === 'desktop' && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
+
+    # DeepSeek model routes and web providers ask this service for the API key or the account sign-in of each request.
+    - id: deepseek-auth
+      name: '@deepseek-ai/dsh-deepseek-auth'
 
     - id: credentials
       name: '@deepseek-ai/dsh-credentials-local'
@@ -132,31 +156,50 @@
       config:
         root: !!js dshHomePath('sessions')
 
+    # Session data for the Agent factory: in-memory Session logs stored through
+    # the persistence backend above.
+    - id: session-data-persisted
+      name: '@deepseek-ai/dsh-session-data-persisted'
+
     # Durable image bytes live outside the append-only session log. Messages
     # keep content-addressed references that this shared backend resolves for
     # provider requests and authorized history reads.
     - id: attachment-local
       name: '@deepseek-ai/dsh-attachment-local'
 
-    # Full-text session search is opt-in. `openAt: never` keeps
-    # ctx.sessionQuery mounted — exact reads, titles, and lineage traces
-    # (session export, subagent-fork Workspace inheritance) stay available —
-    # while search calls fail with SESSION_QUERY_SEARCH_DISABLED and SQLite is
-    # never opened; the Web sidebar search matches titles and workspace names
-    # only. Deployments enabling content search override `openAt` to
-    # `first-search` or `startup` in a later patch layer (profile
-    # cordis.patch.yml or a --patch overlay), typically with a durable `path`.
+    # ctx.sessionQuery serves exact reads, titles, and lineage traces (session
+    # export, subagent-fork Workspace inheritance). No shipped consumer uses its
+    # own full-text index, so `openAt: never` keeps its SQLite handle closed.
     - id: session-query-sqlite
       name: '@deepseek-ai/dsh-session-query-sqlite'
       config:
         path: ':memory:'
         openAt: never
 
+    # ctx.sessionSearch: substring search over titles, user prompts, assistant
+    # responses, thinking, and tool calls of Sessions read through
+    # ctx.sessionPersistence; the disposable index lives in the cache directory.
+    - id: session-search-sqlite
+      name: '@deepseek-ai/dsh-session-search-sqlite'
+      config:
+        warmup: false
+
     # Shared projection registry: subagent catalog identity (mode/label) folds
     # through its registered units, so the `list_agents` surface below fails
     # loud without it; web layers reuse this same mount for list rows.
+    - id: working-directory
+      name: '@deepseek-ai/dsh-working-directory'
+
+    # Required runtime context naming the Session's working directory.
+    - id: working-directory-context
+      name: '@deepseek-ai/dsh-working-directory-context'
+
     - id: session-projection
       name: '@deepseek-ai/dsh-session-projection'
+
+    - id: agent-preset-registry
+      name: '@deepseek-ai/dsh-agent-preset-registry'
+      disabled: true
 
     # Durable KV storage: the storage hub, the json backend, and the
     # schema-validated domain form over them. Session-layer persistence (the
@@ -204,7 +247,8 @@
     - id: session-telemetry-otel
       name: '@deepseek-ai/dsh-session-telemetry-otel'
       config:
-        mode: !!js process.env.DSH_TELEMETRY_MODE || 'FEEDBACK_ONLY'
+        # The launcher applies DSH_TELEMETRY_MODE after overlays.
+        mode: FEEDBACK_ONLY
         shutdownTimeoutMillis: 3000
         maxRequestBytes: 4000000
         exporter:
@@ -220,6 +264,11 @@
     - id: subprocess
       name: '@deepseek-ai/dsh-subprocess-local'
 
+    # CLI app plugins register their vendor CLI and account with this Service,
+    # which adds nothing to a composition until one registers.
+    - id: cli-account
+      name: '@deepseek-ai/dsh-cli-account'
+
     # Every shipped CLI mode starts with the same file-effect boundary.
     # The environment remains an explicit deployment override; otherwise fresh
     # sessions pin workspace-write + ask through the permission service below.
@@ -231,6 +280,11 @@
       config:
         mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
         workspaceRoot: !!js process.cwd()
+
+    # Where a workspace registry is mounted, the row records the saved environment a Session follows at the
+    # first step of a turn, and makes that environment's other directories writable and model-visible.
+    - id: session-environment
+      name: '@deepseek-ai/dsh-session-environment'
 
     - id: bash-sandbox
       name: '@deepseek-ai/dsh-bash-sandbox'
@@ -277,6 +331,7 @@
 
     - id: fs-observation-policy
       name: '@deepseek-ai/dsh-fs-observation-policy'
+      disabled: true
 
     - id: tool-fs
       name: '@deepseek-ai/dsh-tool-fs'
@@ -297,12 +352,13 @@
     - id: skill-filesystem
       name: '@deepseek-ai/dsh-skill-filesystem'
 
-    - id: skill-badge
-      name: '@deepseek-ai/dsh-skill-badge'
-      disabled: true
-
     - id: tool-skill
       name: '@deepseek-ai/dsh-tool-skill'
+
+    # CLI app plugins register their entry skill and its pinned upstream files
+    # with this Service, which downloads nothing until one registers.
+    - id: upstream-skills
+      name: '@deepseek-ai/dsh-upstream-skills'
 
     - id: commands
       name: '@deepseek-ai/dsh-commands'
@@ -323,11 +379,11 @@
       name: '@deepseek-ai/dsh-plan-mode'
       config:
         section: |
-              You are in plan mode. Stay in plan mode until exit_plan_mode succeeds or the user switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+              You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
 
               Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
 
-              The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed only to keep the request shape stable. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+              The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
 
               Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
 
@@ -349,6 +405,14 @@
     - id: subagent
       name: '@deepseek-ai/dsh-subagent'
 
+    - id: agent-team
+      name: '@deepseek-ai/dsh-agent-team'
+      config:
+        maxTasks: 256
+
+    - id: tool-agent-team
+      name: '@deepseek-ai/dsh-tool-agent-team'
+
     - id: subagent-spawn-in-process
       name: '@deepseek-ai/dsh-subagent-spawn-in-process'
       config:
@@ -363,40 +427,26 @@
     # separately loaded follow-up tool registers the one global `send_message`.
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
-
-    - id: tool-subagent-list-agents
-      name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
+      config:
+        interrupt: false
 
     - id: tool-subagent
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: spawn
         toolName: subagent
-        backgroundMode: continuable
 
-    # Fork omits model selection so provider/model stay equal to the parent and
-    # the inherited history remains eligible for KV Cache reuse. This base row
-    # stays one-shot; preset layers may select continuable mode without adding a
-    # child-only system-prompt section or tool schema ahead of that history.
-    # See .agents/notes/implemented/feature/2026-08-18-model-selected-subagent-routes.md
-    # and .agents/notes/implemented/architecture/2026-08-10-fork-children-stay-one-shot.md.
+    # Fork omits model-selection arguments for KV Cache reuse. Parent and child
+    # share the messaging tools; return guidance follows the inherited history.
+    # See packages/subagent/tool-subagent/README.md.
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
         provider: fork
         toolName: subagent_fork
-        backgroundMode: one-shot
 
     - id: ptc-runtime
       name: '@deepseek-ai/dsh-ptc-runtime-node'
-
-    - id: workflow-ptc
-      name: '@deepseek-ai/dsh-workflow-ptc'
-      config:
-        provider: spawn
-
-    - id: tool-workflow
-      name: '@deepseek-ai/dsh-tool-workflow'
 
     - id: timeout-policy
       name: '@deepseek-ai/dsh-tool-call-timeout-policy'
@@ -413,8 +463,8 @@
     - id: session-checkpoint-policy
       name: '@deepseek-ai/dsh-session-checkpoint-policy'
 
-    # Compacts oversized tool results before the broader conversation compactor
-    # runs, preserving the model-visible result within the configured budget.
+    # Shortens oversized tool results during context-overflow recovery, and in
+    # a summary request that does not fit its model.
     - id: tool-result-pruner
       name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
       config:
@@ -437,48 +487,54 @@
     - id: tool-goal
       name: '@deepseek-ai/dsh-tool-goal'
 
-    # Fresh-agent Ralph iteration over a build-time-fixed script. Off by
-    # default: the tool description restricts `ralph` to runs the human
-    # explicitly asked for, and completion is a worker self-report, not an
-    # independent evaluation. An overlay row restores it for a base-backed
-    # profile (`$DSH_HOME/cordis.patch.yml`, or a `--patch <file>`):
-    #   - id: tool-ralph
-    #     disabled: false
-    - id: tool-ralph
-      name: '@deepseek-ai/dsh-tool-ralph'
-      disabled: true
-      config:
-        subagentProvider: spawn
-        maxRounds: 64
-
     # Consecutive-repeat reminders on the tool chain.
     - id: repeat-tool-reminder
       name: '@deepseek-ai/dsh-repeat-tool-reminder'
       config:
         thresholds: [3, 5, 8]
+        # Bookkeeping updates between repeated calls must not hide a loop.
+        exclude: [todo_write, team_task_update, update_goal]
+        # Waiting for a subagent, a background job, or a user answer changes
+        # state, so a repeat after one is not a loop.
+        restartCountAfter: [wait_agent, job_output, ask_user_question]
         argumentsPreviewChars: 500
 
     # The shared base enables the stable model-facing web_search and web_fetch
     # tools. The Web app disables this host row and composes both tools per agent
-    # preset; products with a stricter network policy override tool-web. DeepSeek
-    # search resolves the same DEEPSEEK_API_KEY
-    # credential the Models page manages for chat, at each search; its Messages
-    # endpoint is configured independently from the model route, so it takes its own
-    # base-URL override. Anonymous fetch accepts only public HTTP(S) destinations,
-    # resolves and validates every destination, and pins every actual connection.
-    # Search is a full auxiliary model request with server-side retrieval, so this
-    # shipped DeepSeek route gets 60s while the provider-neutral tool default
-    # remains 30s.
+    # preset; products with a stricter network policy override tool-web. Search
+    # composes no fixed provider, so dsh-web selects per model provider route:
+    # legacy Messages search (deepseek-official) for a conversation on a DeepSeek
+    # model route, because DeepSeek makes no per-search charge for it, and the
+    # DeepSeek Search API (deepseek-search-api) for every other route. Fetch
+    # defaults to the
+    # anonymous local fetcher (http). The DeepSeek Search and Fetch APIs
+    # (deepseek-search-api, deepseek-fetch-api) follow the conversation: on the
+    # deepseek-account route they send the account token to that route's
+    # origin, and otherwise the API key of the DeepSeek API-key route to its
+    # origin, so a DEEPSEEK_API_KEY alone serves both without a sign-in.
+    # searchBaseURL / searchApiKeyEnv (fetch* for Fetch) pin one capability to
+    # its own endpoint and key instead.
+    # Legacy Messages search uses its own endpoint, with the account token or
+    # DEEPSEEK_API_KEY.
+    # Anonymous fetch accepts only public
+    # HTTP(S) destinations, resolves and validates every destination, and pins
+    # every actual connection. This composition gives web_search 60s whichever
+    # provider serves it; the provider-neutral tool default remains 30s. The Web
+    # search provider and Web fetch provider
+    # menus on the Web search and fetch settings page select a provider for each
+    # capability in place of these defaults.
     - id: web
       name: '@deepseek-ai/dsh-web'
       config:
-        searchProvider: deepseek-official
         fetchProvider: http
 
     - id: web-search-deepseek
       name: '@deepseek-ai/dsh-web-search-deepseek'
       config:
         apiKeyEnv: DEEPSEEK_API_KEY
+
+    - id: web-deepseek-api
+      name: '@deepseek-ai/dsh-web-deepseek-api'
 
     - id: web-fetch-http
       name: '@deepseek-ai/dsh-web-fetch-http'
@@ -494,10 +550,16 @@
 
     # ── rows every mode mounts, whose values each overlay may state ──────────────
 
-    # The tool registry. Presentation mode is a deployment choice; omitting it here
-    # keeps the schema default (native).
+    # Shared tool definitions and the deployment’s native executor.
     - id: tools
       name: '@deepseek-ai/dsh-tools'
+
+    - id: tool-registry-native
+      name: '@deepseek-ai/dsh-tool-registry-native'
+
+    - id: tool-registry-ptc
+      name: '@deepseek-ai/dsh-tool-registry-ptc'
+      disabled: true
 
     # The deployment persona is a deployment choice; plan-mode and tool plugins own
     # their own prompt sections.
@@ -506,12 +568,10 @@
       config:
         personaPrefix: ''
 
-    # Agents created at startup. The base stays empty; raw overlays may create
-    # agents, while Web creates sessions on client request.
+    # Registers the Agent factory; application plugins and clients create Agents
+    # through ctx.agents.
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
-      config:
-        agents: []
 
     # The sandboxed filesystem provider. `cwd` defaults to `process.cwd()`; an
     # overlay can pin another workspace.

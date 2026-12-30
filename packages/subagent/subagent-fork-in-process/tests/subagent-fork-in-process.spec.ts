@@ -1,55 +1,42 @@
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { describe, expect, it } from 'vitest'
+import { mountWorkingDirectoryFixture } from '../../subagent/tests/working-directory-fixture.ts'
+import { mountLocalActivations, startTestActivation as start } from '../../subagent/tests/local-activation.ts'
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import InvariantRegistry from '@deepseek-ai/dsh-invariants'
-import * as SessionInvariant from '@deepseek-ai/dsh-session/invariant'
-import * as AgentInvariant from '@deepseek-ai/dsh-agent/invariant'
-import * as AgentLoopInvariant from '@deepseek-ai/dsh-agent-loop/invariant'
-import SubagentRuntime, { type SubagentStartRequest } from '@deepseek-ai/dsh-subagent'
+import { createTestAgent, mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
+import SubagentRuntime from '@deepseek-ai/dsh-subagent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import * as fork from '../src/index.ts'
-import { STRUCTURED_OUTPUT_TOOL } from '@deepseek-ai/dsh-subagent-in-process-driver'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 type Script = ConstructorParameters<typeof MockAdapter>[0]
-
-async function mountInvariants(ctx: Context): Promise<void> {
-  await ctx.plugin(InvariantRegistry)
-  await ctx.plugin(SessionInvariant)
-  await ctx.plugin(AgentInvariant)
-  await ctx.plugin(AgentLoopInvariant)
-}
-
-function start(ctx: Context, provider: string, request: Omit<SubagentStartRequest, 'signal'> & { signal?: AbortSignal }) {
-  return ctx.subagents.start(provider, { signal: request.signal ?? new AbortController().signal, ...request })
-}
 
 /** A bare `stop` finish that streams no content → the turn ends `completed`
  * with NO `assistant/message` of its own. */
 const emptyStop: StreamChunk[] = [{ type: 'finish', reason: { kind: 'stop' } }]
 
 /**
- * Drives the REAL fork backend with a real loop + scripted mock MODEL + the
- * real invariant service and package companions. The session contribution replays a seeded child log on
- * `session/created`, so a malformed (unbalanced) fork seed makes these tests
- * THROW — that is the regression guard for the completed-turn-prefix boundary.
+ * Drives the REAL fork backend with a real loop + scripted mock MODEL.
  */
 async function setup(script: Script) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  await mountInvariants(ctx)
-  await ctx.plugin(AgentLoop, { agents: [] })
-  await ctx.plugin(SubagentRuntime)
-  await ctx.plugin(fork, { providerName: 'fork' })
-  ctx.llm.registerAdapter(['mock'], new MockAdapter(script))
-  const parent = await ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
-  return { ctx, parent }
+  await mountLocalActivations(ctx)
+  await ctx.use(AgentLoop, {})
+  await mountWorkingDirectoryFixture(ctx)
+  await ctx.use(SubagentRuntime)
+  await ctx.use(fork, { providerName: 'fork' })
+  const adapter = new MockAdapter(script)
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const parent = await createTestAgent(ctx, brandString<SessionId>('parent'), { provider: 'mock', model: 'mock' })
+  return { ctx, parent, adapter }
 }
 
 function text(blocks: readonly { type: string; text?: string }[]): string {
@@ -74,20 +61,35 @@ describe('dsh-subagent-fork-in-process', () => {
     await run.dispose()
   })
 
-  it('forks an UNSEEDED (fresh) child when the parent has no completed turn', async () => {
-    // The parent has never completed a turn → empty prefix → the provider omits
-    // the seed → the child runs fresh. Exercises the `seed.length > 0` false arm.
+  it('starts a fresh child when the parent log is empty', async () => {
     const { ctx, parent } = await setup([textResponse('fresh child')])
     const run = await start(ctx, 'fork', { prompt: [{ type: 'text', text: 'child q' }], parent })
     const result = await run.result
     expect(result.stopReason).toBe('completed')
     expect(text(result.output)).toBe('fresh child')
-    const child = ctx.agents.get(run.id)!
+    const child = run.localAgent
     // Only the child's own turn — no seeded parent turns.
     expect(child.session.snapshotEvents().filter(e => e.type === 'turn/end')).toHaveLength(1)
     expect(child.session.header.isSeeded).toBe(false)
     expect(child.session.inheritedEventCount).toBe(0)
     await run.dispose()
+  })
+
+  it('captures an open turn before its first step even if the turn ends during startup', async () => {
+    const { ctx, parent } = await setup([textResponse('child answer')])
+    const turn = parent.session.append('turn/start', { turn: 1 })
+    const starting = start(ctx, 'fork', { parent, prompt: [{ type: 'text', text: 'child task' }] })
+    parent.session.append('turn/end', { turn: 1, reason: { kind: 'blocked' } })
+
+    const run = await starting
+    onTestFinished(() => run.dispose())
+    await run.result
+    const child = run.localAgent.session
+    expect(child.inheritedEventCount).toBe(turn.seq + 1)
+    expect((await child.readEvents()).slice(child.inheritedEventCount, child.inheritedEventCount + 2)).toMatchObject([
+      { type: 'session/end-seed', data: { inherited: true } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'forked' } } },
+    ])
   })
 
   it('seeds every completed parent turn through the last turn/end', async () => {
@@ -100,7 +102,7 @@ describe('dsh-subagent-fork-in-process', () => {
 
     const run = await start(ctx, 'fork', { prompt: [{ type: 'text', text: 'child q' }], parent })
     await run.result
-    const child = ctx.agents.get(run.id)!
+    const child = run.localAgent
     expect(child.session.header.isSeeded).toBe(true)
     expect(child.session.inheritedEventCount).toBe(parentPrefixLen)
     expect(child.session.snapshotEvents().slice(0, parentPrefixLen).at(-1)?.type).toBe('turn/end')
@@ -119,7 +121,7 @@ describe('dsh-subagent-fork-in-process', () => {
     expect(result.stopReason).toBe('completed')
     expect(text(result.output)).toBe('child answer')
 
-    const child = ctx.agents.get(run.id)!
+    const child = run.localAgent
     // The child's log STARTS with the parent's prefix (seeded), then its own turn.
     expect(child.session.snapshotEvents().length).toBeGreaterThan(parentPrefixLen)
     // The seeded prefix carried the parent's user message.
@@ -134,50 +136,166 @@ describe('dsh-subagent-fork-in-process', () => {
     await run.dispose()
   })
 
-  it('produces an invariant-CLEAN seed: forking mid-turn excludes the open turn', async () => {
-    // Drive the parent so it has one completed turn, then start a SECOND turn that is still
-    // open (a hanging model call), and fork while it's in flight. The seed must stop after the
-    // balanced first turn; including the open turn would fail invariant replay during start.
-    const { ctx, parent } = await setup([textResponse('done'), 'hang', textResponse('child')])
+  it('forks before the open first step of the next turn', async () => {
+    const { ctx, parent, adapter } = await setup([textResponse('done'), 'hang', textResponse('child')])
     parent.followup(createUserMessage({ content: [{ type: 'text', text: 'q1' }], source: { kind: 'user' } }))
     await parent.whenIdle()
-    // Start a second turn that hangs (open turn/start + open step, never ends).
+    onTestFinished(async () => {
+      parent.cancel({ kind: 'user' })
+      await parent.whenIdle()
+    })
     parent.followup(createUserMessage({ content: [{ type: 'text', text: 'q2' }], source: { kind: 'user' } }))
-    await new Promise(r => setTimeout(r, 20)) // let the hanging turn open
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    const open = await parent.session.readEvents()
+    const cut = open.findLast(event => event.type === 'step/start')?.seq
+    if (cut === undefined) throw new Error('The next turn opened no step')
 
-    // Forking now must NOT throw (the open second turn is excluded from the seed).
     const run = await start(ctx, 'fork', { prompt: [{ type: 'text', text: 'child q' }], parent })
-    const result = await run.result
-    expect(result.stopReason).toBe('completed')
-    expect(text(result.output)).toBe('child')
-
-    const child = ctx.agents.get(run.id)!
-    // The child's seed has exactly the ONE completed parent turn (the open one excluded).
-    const seedTurnEnds = child.session.snapshotEvents().filter(e => e.type === 'turn/end')
-    // 1 from the seeded parent turn + 1 from the child's own completed turn.
-    expect(seedTurnEnds.length).toBe(2)
-
-    parent.cancel({ kind: 'user' })
-    await run.dispose()
+    onTestFinished(() => run.dispose())
+    expect((await run.result).stopReason).toBe('completed')
+    expect(run.localAgent.session.inheritedEventCount).toBe(cut)
+    const events = await run.localAgent.session.readEvents()
+    expect(events.slice(0, cut)).toEqual(open.slice(0, cut))
+    expect(events.slice(cut, cut + 2)).toMatchObject([
+      { type: 'session/end-seed', data: { inherited: true } },
+      { type: 'turn/end', data: { turn: 2, reason: { kind: 'forked' } } },
+    ])
+    const messages = adapter.requests[2]?.messages.map(message => text(message.content))
+    expect(messages).toContain('q1')
+    expect(messages).not.toContain('q2')
   })
 
-  it('captures structured output through the shipped plugin (seeded child, driver runtime)', async () => {
-    const { ctx, parent } = await setup([
-      textResponse('parent turn'),
-      toolCallResponse('c1', STRUCTURED_OUTPUT_TOOL, { answer: 9 }),
+  it('inherits the previous tool step and leaves the delegating batch and queued input with the parent', async () => {
+    const { ctx, parent, adapter } = await setup([
+      toolCallResponse('lookup', 'probe', {}, 'first step'),
+      [
+        { type: 'block-start', index: 0, blockType: 'text' },
+        { type: 'block-end', index: 0, block: { type: 'text', text: 'delegating now' } },
+        { type: 'block-start', index: 1, blockType: 'tool-call' },
+        { type: 'block-end', index: 1, block: { type: 'tool-call', id: ToolCallId('sibling'), name: 'probe', arguments: '{}' } },
+        { type: 'block-start', index: 2, blockType: 'tool-call' },
+        { type: 'block-end', index: 2, block: { type: 'tool-call', id: ToolCallId('delegate'), name: 'probe', arguments: '{}' } },
+        { type: 'finish', reason: { kind: 'tool-calls' } },
+      ],
+      textResponse('child answer'), textResponse('parent answer'), textResponse('follow-up answer'),
     ])
-    parent.followup(createUserMessage({ content: [{ type: 'text', text: 'warm up' }], source: { kind: 'user' } }))
-    await parent.whenIdle()
-    const run = await start(ctx, 'fork', {
-      prompt: [{ type: 'text', text: 'report structured' }],
-      parent,
-      outputSchema: { type: 'object', properties: { answer: { type: 'number' } }, required: ['answer'] },
+    let child: typeof parent.session | undefined
+    ctx.tools.register({
+      name: 'probe', description: 'Probe the fork point', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, value: string) => [{ type: 'text', text: value }] },
+      async execute(_, { callId, signal }) {
+        if (callId === 'lookup') {
+          parent.steer(createUserMessage({ content: [{ type: 'text', text: 'parent steer' }], source: { kind: 'user' } }))
+          parent.followup(createUserMessage({ content: [{ type: 'text', text: 'parent follow-up' }], source: { kind: 'user' } }))
+          return 'lookup result'
+        }
+        if (callId === 'sibling') return 'sibling result'
+        const run = await start(ctx, 'fork', { parent, signal, prompt: [{ type: 'text', text: 'child task' }] })
+        try {
+          child = run.localAgent.session
+          return text((await run.result).output)
+        } finally {
+          await run.dispose()
+        }
+      },
     })
-    const result = await run.result
-    expect(result.stopReason).toBe('completed')
-    expect(result.structured).toEqual({ answer: 9 })
-    expect(ctx.tools.get(STRUCTURED_OUTPUT_TOOL)).toBeUndefined()
-    await run.dispose()
+    parent.followup(createUserMessage({ content: [{ type: 'text', text: 'parent task' }], source: { kind: 'user' } }))
+    await parent.whenIdle()
+
+    if (!child) throw new Error('The delegating tool did not start a child')
+    const source = await parent.session.readEvents()
+    const cut = source.find(event => event.type === 'step/start' && event.data.step === 2)?.seq
+    if (cut === undefined) throw new Error('The delegating step did not start')
+    expect(child.inheritedEventCount).toBe(cut)
+    const events = await child.readEvents()
+    expect(events.slice(0, cut)).toEqual(source.slice(0, cut))
+    expect(events.slice(cut, cut + 2)).toMatchObject([
+      { type: 'session/end-seed', data: { inherited: true } },
+      { type: 'turn/end', data: { turn: 1, reason: { kind: 'forked' } } },
+    ])
+    // The delegating step claimed the steer before it started; only the queued follow-up needs canceling.
+    const canceled = events.slice(cut).filter(event => event.type === 'agent/inbox/spliced' && event.data.outcome === 'canceled')
+    expect(canceled).toMatchObject([{ data: { target: 'next-turn', removedCount: 1 } }])
+    const requests = adapter.requests.map(request => JSON.stringify(request.messages))
+    expect(requests).toHaveLength(5)
+    expect(requests[1]).toContain('parent steer')
+    expect(requests[2]).toContain('lookup result')
+    expect(requests[2]).toContain('child task')
+    expect(requests[2]).not.toMatch(/delegating now|"sibling"|"delegate"|sibling result|parent steer|parent follow-up/)
+    expect(requests[3]).toContain('sibling result')
+    expect(requests[3]).toContain('child answer')
+    expect(requests[4]).toContain('parent follow-up')
+  })
+
+  it('inherits work done before the delegating step starts', async () => {
+    const { ctx, parent, adapter } = await setup([
+      toolCallResponse('lookup', 'probe', {}, 'first step'),
+      toolCallResponse('delegate', 'probe', {}, 'second step'),
+      textResponse('child answer'), textResponse('parent answer'),
+    ])
+    ctx.tools.register({
+      name: 'probe', description: 'Probe the fork point', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, value: string) => [{ type: 'text', text: value }] },
+      async execute(_, { callId, signal }) {
+        if (callId === 'lookup') return 'lookup result'
+        const run = await start(ctx, 'fork', { parent, signal, prompt: [{ type: 'text', text: 'child task' }] })
+        try {
+          return text((await run.result).output)
+        } finally {
+          await run.dispose()
+        }
+      },
+    })
+    // Tool-result pruning and compaction rewrite history this way between steps.
+    ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+      if (agent !== parent || step !== 2) return next()
+      const lookup = (await parent.session.readEvents()).find(event => event.type === 'tool/result')
+      if (lookup?.type !== 'tool/result') throw new Error('The first step recorded no tool result')
+      parent.session.append('tool/result', {
+        ...lookup.data,
+        message: { ...lookup.data.message, content: [{ type: 'text', text: 'pruned lookup' }] },
+      }, { surfaceOp: { op: 'replace', startSeq: lookup.seq, endSeq: lookup.seq }, sourceEventSeqs: [lookup.seq] })
+      return next()
+    })
+    parent.followup(createUserMessage({ content: [{ type: 'text', text: 'parent task' }], source: { kind: 'user' } }))
+    await parent.whenIdle()
+
+    const requests = adapter.requests.map(request => JSON.stringify(request.messages))
+    expect(requests).toHaveLength(4)
+    expect(requests[1]).toContain('pruned lookup')
+    expect(requests[2]).toContain('child task')
+    expect(requests[2]).toContain('pruned lookup')
+    expect(requests[2]).not.toContain('lookup result')
+  })
+
+  it('includes events appended between steps when a plugin forks in pre-step', async () => {
+    const { ctx, parent } = await setup([
+      toolCallResponse('lookup', 'probe', {}, 'first step'),
+      textResponse('child answer'), textResponse('parent answer'),
+    ])
+    ctx.tools.register({
+      name: 'probe', description: 'Probe the fork point', parameters: {},
+      output: { schema: { type: 'string' }, render: (_, value: string) => [{ type: 'text', text: value }] },
+      execute: () => Promise.resolve('lookup result'),
+    })
+    let lastInheritedType: string | undefined
+    ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+      if (agent !== parent || step !== 2) return next()
+      parent.session.append('permission/preset', { preset: 'auto' })
+      const run = await start(ctx, 'fork', { parent, prompt: [{ type: 'text', text: 'child task' }] })
+      try {
+        await run.result
+        const child = run.localAgent.session
+        lastInheritedType = (await child.readEvents(undefined, child.inheritedEventCount)).at(-1)?.type
+      } finally {
+        await run.dispose()
+      }
+      return next()
+    })
+    parent.followup(createUserMessage({ content: [{ type: 'text', text: 'parent task' }], source: { kind: 'user' } }))
+    await parent.whenIdle()
+
+    expect(lastInheritedType).toBe('permission/preset')
   })
 
   it('does NOT return the seeded parent output when the child produces no message of its own', async () => {
@@ -200,51 +318,46 @@ describe('dsh-subagent-fork-in-process', () => {
     const { ctx } = await setup([])
     expect(ctx.subagents.getProvider('fork')!.capabilities).toEqual({
       agentOptions: true,
-      outputSchema: true,
+      agentPreset: false,
       depthLimit: true,
-      toolFilter: true,
-      persona: true,
     })
   })
 
   it('unregisters the provider when its fiber is disposed (HMR safety)', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SubagentRuntime)
-    await ctx.plugin(AgentRegistry)
-    const fiber = await ctx.plugin(fork, { providerName: 'fork' })
-    expect(ctx.subagents.list()).toEqual(['fork'])
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+
+    await mountWorkingDirectoryFixture(ctx)
+    await ctx.use(SubagentRuntime)
+    await ctx.use(AgentRegistry)
+    const fiber = await ctx.use(fork, { providerName: 'fork' })
+    expect(ctx.subagents.getProvider('fork')).toBeDefined()
     await fiber.dispose()
-    expect(ctx.subagents.list()).toEqual([])
+    expect(ctx.subagents.getProvider('fork')).toBeUndefined()
   })
 
-  it('contributes the completed-turn prefix as a continuable child\'s seed', async () => {
-    const { ctx, parent } = await setup([textResponse('parent turn'), textResponse('child answer')])
-    const provider = ctx.subagents.getProvider('fork')!
-    const signal = new AbortController().signal
-
-    // Before any completed parent turn there is nothing to inherit, so the
-    // child starts fresh rather than carrying an empty seed.
-    const fresh = await provider.prepareContinuable!({
-      sessionId: SessionId('continuable-fresh'),
-      parent,
-      signal,
-    })
-    expect(fresh.seed).toBeUndefined()
-
-    // Complete one parent turn, then the prefix is captured once at creation.
+  it('inherits the latest events from an idle parent without consuming its queued input', async () => {
+    const { ctx, parent, adapter } = await setup([textResponse('parent turn'), textResponse('child answer')])
     parent.followup(createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }))
     await parent.whenIdle()
-    const seeded = await provider.prepareContinuable!({
-      sessionId: SessionId('continuable-seeded'),
-      parent,
-      signal,
-    })
-    expect(seeded.seed).toBeDefined()
-    const lastSeeded = seeded.seed!.at(-1)
-    // The seed ends at a completed turn, so it replays as a valid child log.
-    expect(lastSeeded?.type).toBe('turn/end')
-    expect(seeded.seed!.map(event => event.seq)).toEqual(seeded.seed!.map((_event, index) => index))
+    parent.session.append('permission/preset', { preset: 'auto' })
+    const pending = createUserMessage({ content: [{ type: 'text', text: 'parent only' }], source: { kind: 'user' } })
+    parent.inject(pending)
+    const prefix = await parent.session.readEvents()
+    const reading = vi.spyOn(parent.session, 'readEvents')
+    onTestFinished(() => { reading.mockRestore() })
+    const run = await start(ctx, 'fork', { prompt: [{ type: 'text', text: 'child q' }], parent })
+    onTestFinished(() => run.dispose())
+    await run.result
+    expect(reading).not.toHaveBeenCalled()
+    const child = run.localAgent.session
+    expect(child.inheritedEventCount).toBe(prefix.length)
+    expect(await child.readEvents(undefined, child.inheritedEventCount)).toEqual(prefix)
+    expect(parent.inbox.nextStep).toEqual([pending])
+    const messages = JSON.stringify(adapter.requests[1]?.messages)
+    expect(messages).toContain('child q')
+    expect(messages).not.toContain('parent only')
   })
 
   it('has the namespace-plugin export shape (no stray default)', () => {

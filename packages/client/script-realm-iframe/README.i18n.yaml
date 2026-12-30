@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/script-realm-iframe/README.md
+/:
+  en: ab83547c0e26bf9b
+  zh: 6cadc78b51ddf016
+/deepseek-ai-dsh-client-script-realm-iframe:
+  en: 507d4fed0b68c013
+  zh: b81e9465ebeb3ec4
+/deepseek-ai-dsh-client-script-realm-iframe/summary:
+  en: 9dce197ecd40e125
+  zh: ad60e8f0f7770edb
+/deepseek-ai-dsh-client-script-realm-iframe/table-of-contents:
+  en: 23386452a66b2fbd
+  zh: dc8dd4f5941b9f74
+/deepseek-ai-dsh-client-script-realm-iframe/use-this-package:
+  en: 5050ce063790379a
+  zh: b87084197cf6a59d
+/deepseek-ai-dsh-client-script-realm-iframe/understand-the-implementation:
+  en: 4941259f7f948d3e
+  zh: cbff0fe3744011be
+/deepseek-ai-dsh-client-script-realm-iframe/further-exploration:
+  en: f0659a0a6d6e9876
+  zh: 66d902d62dd6cd0e
+/deepseek-ai-dsh-client-script-realm-iframe/model-experience:
+  en: 91701b5ed41296fe
+  zh: caf84df42b9f91a8
+/deepseek-ai-dsh-client-script-realm-iframe/model-experience/kv-cache-effect:
+  en: ca75c51c89c2c9b0
+  zh: f57cc48a1b5cbfa9
+/deepseek-ai-dsh-client-script-realm-iframe/known-limitations-and-deferred-work:
+  en: 348fe6ff4ee15d69
+  zh: adc4f4542727cfde
+/deepseek-ai-dsh-client-script-realm-iframe/known-limitations-and-deferred-work/dev-note:
+  en: 0a1253c6f7b5e8b9
+  zh: 9f56528562c7c914

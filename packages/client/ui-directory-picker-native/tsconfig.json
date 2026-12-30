@@ -18,7 +18,10 @@
       "path": "../ui-renderer"
     },
     {
-      "path": "../ui-workspace"
+      "path": "../ui-slots"
+    },
+    {
+      "path": "../ui-workspace/tsconfig.client.json"
     }
   ]
 }

@@ -3,5 +3,5 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write benchmarks/active-stream-reconnect/README.md
 /active-assistant-reconnect-benchmark:
-  en: 74be7a07bbc676b8
-  zh: e6aeac1f27343c24
+  en: f116d4defefb785e
+  zh: c5f1c899d1b53540

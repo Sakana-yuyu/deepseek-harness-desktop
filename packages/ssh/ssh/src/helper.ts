@@ -4,33 +4,59 @@ import { readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import type { Readable, Writable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
-import { FsError, type FsTarget, type FsWriteIntent, type FsVersion } from '@deepseek-ai/dsh-fs'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { FsError, isFsCreateMode, type FsCreateMode, type FsTarget, type FsWriteIntent, type FsWriteOptions, type FsVersion } from '@deepseek-ai/dsh-fs'
 import { SandboxedFileSystem } from '@deepseek-ai/dsh-fs-sandbox'
-import { SubprocessExecutableNotFoundError } from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-subprocess'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
+import { PersistedSessionDataService } from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import type { SandboxExecutionPolicy, SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import { z } from 'zod'
 import { SshRpcPeer, RemoteOperationError, SSH_MAX_PROCESS_HANDLES, SSH_MAX_TEXT_STREAMS, SSH_PROTOCOL_VERSION } from './protocol.ts'
 import { RemoteProcesses } from './helper-processes.ts'
-import { editSchema, environmentSchema, intentSchema, policySchema, processIdSchema, remotePath, targetSchema, textStreamIdSchema } from './schemas.ts'
+import { MAX_BYTE_WRITE_BYTES, hunkSchema, moveOptionsSchema, versionGuardSchema, editSchema, environmentSchema, intentSchema, policySchema, processIdSchema, remotePath, targetSchema, textStreamIdSchema } from './schemas.ts'
 import type { SshTextStreamId } from './schemas.ts'
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024
 const MAX_TEXT_BYTES = 8 * 1024 * 1024
 const object = z.object({}).strict()
+const writeOptions = z.object({ createMode: z.custom<FsCreateMode>(isFsCreateMode), expected: intentSchema.optional() }).strict()
+const writeRequest = z.object({
+  target: targetSchema,
+  options: writeOptions,
+  policy: policySchema,
+}).strict()
+const writeTextRequest = writeRequest.extend({ content: z.string() })
+const writeBytesRequest = writeRequest.extend({ data: z.base64() })
 const processIdRequest = z.object({ id: processIdSchema }).strict()
 const textStreamIdRequest = z.object({ id: textStreamIdSchema }).strict()
 
+function parseWriteRequest<T>(schema: z.ZodType<T>, raw: unknown): T {
+  const result = schema.safeParse(raw)
+  if (result.success) return result.data
+  const subject = z.object({ target: targetSchema }).safeParse(raw)
+  if (!subject.success) throw new FsError('cannot write: supply a valid SSH file target', 'FS_IO_ERROR', { cause: result.error })
+  const display = subject.data.target.displayPath
+  const protocolIssue = result.error.issues.find(issue => issue.path[0] !== 'options')
+  if (protocolIssue !== undefined) {
+    const field = protocolIssue.path.join('.') || 'root'
+    throw new FsError(`cannot write "${display}": invalid SSH write request at ${field}`, 'FS_IO_ERROR', { cause: result.error })
+  }
+  throw new FsError(`cannot write "${display}": set createMode to an integer from 0o000 through 0o777 and put the write guard in options.expected`,
+    'FS_INVALID_ARGUMENT', { cause: result.error })
+}
+
 async function services() {
   const ctx = new Context()
-  const fibers = [await ctx.plugin(SessionProjectionRegistry)]
-  fibers.push(await ctx.plugin(SandboxPolicyService, { mode: 'read-only', workspaceRoot: process.cwd() }))
-  fibers.push(await ctx.plugin(SandboxedFileSystem, { cwd: process.cwd() }))
-  fibers.push(await ctx.plugin(LocalSubprocessRuntime))
-  fibers.push(await ctx.plugin(LocalSandboxProvider))
+  const fibers = [await ctx.use(PersistedSessionDataService)]
+  fibers.push(await ctx.use(SessionProjectionRegistry))
+  fibers.push(await ctx.use(SandboxPolicyService, { mode: 'read-only', workspaceRoot: process.cwd() }))
+  fibers.push(await ctx.use(SandboxedFileSystem, { cwd: process.cwd() }))
+  fibers.push(await ctx.use(LocalSubprocessRuntime))
+  fibers.push(await ctx.use(LocalSandboxProvider))
   return { ctx, close: async () => { for (const fiber of fibers.reverse()) await fiber.dispose() } }
 }
 
@@ -42,6 +68,8 @@ export interface HelperTransport {
   output: Writable
   /** Installed entry whose digest is compared by the client. */
   entryPath: string
+  /** Whether the installed entry includes its own Node and worker runtime. */
+  kind: 'node-script' | 'executable'
   /** Process termination joins the same cleanup as transport loss. */
   signal: AbortSignal
 }
@@ -85,8 +113,14 @@ export async function runSshHelper(transport: HelperTransport): Promise<void> {
   }
   const policy = async (raw: unknown, signal: AbortSignal): Promise<SandboxExecutionPolicy> => {
     const parsed = policySchema.parse(raw)
+    const { sessionId, additionalWritableRoots: additional, ...fields } = parsed
     const target = await ctx.fs.resolve(parsed.workspaceRoot, { signal })
-    return { ...parsed, workspaceRoot: ctx.fs.processPath(target) } as SandboxExecutionPolicy
+    return {
+      ...fields,
+      workspaceRoot: ctx.fs.processPath(target),
+      ...additional === undefined ? {} : { additionalWritableRoots: additional },
+      ...sessionId === undefined ? {} : { sessionId: brandString<NonNullable<SandboxExecutionPolicy['sessionId']>>(sessionId) },
+    }
   }
   const asTarget = (raw: unknown): FsTarget => targetSchema.parse(raw) as FsTarget
   const peer = new SshRpcPeer(transport.input, transport.output, MAX_FRAME_BYTES, 128, async (method, raw, requestSignal) => {
@@ -97,13 +131,14 @@ export async function runSshHelper(transport: HelperTransport): Promise<void> {
         protocol: z.literal(SSH_PROTOCOL_VERSION), workspace: remotePath, leaseMs: z.number().int().min(3000).max(600_000),
         bootstrapPath: remotePath.optional(),
       }).strict().parse(raw)
+      if (transport.kind === 'executable' && input.bootstrapPath !== undefined) throw new Error('Executable SSH helper uses its embedded PTC bootstrap')
       workspace = ctx.fs.processPath(await ctx.fs.resolve(input.workspace, { signal }))
       leaseMs = input.leaseMs
       initialized = true
       touchLease()
       return {
         protocol: SSH_PROTOCOL_VERSION, hash: createHash('sha256').update(readFileSync(transport.entryPath)).digest('hex'),
-        platform: process.platform, nodeVersion: process.version, node: process.execPath, root, workspace,
+        kind: transport.kind, platform: process.platform, nodeVersion: process.version, executable: process.execPath, root, workspace,
         ...(input.bootstrapPath === undefined ? {} : { bootstrapHash: createHash('sha256').update(readFileSync(input.bootstrapPath)).digest('hex') }),
       }
     }
@@ -135,7 +170,11 @@ export async function runSshHelper(transport: HelperTransport): Promise<void> {
       try {
         return await ctx.subprocess.resolveExecutable(input.command, env, signal)
       } catch (error) {
-        if (error instanceof SubprocessExecutableNotFoundError) throw new RemoteOperationError(error.message, 'SUBPROCESS_EXECUTABLE_NOT_FOUND')
+        if (typeof error === 'object' && error !== null
+          && 'name' in error && error.name === 'SubprocessExecutableNotFoundError'
+          && 'message' in error && typeof error.message === 'string') {
+          throw new RemoteOperationError(error.message, 'SUBPROCESS_EXECUTABLE_NOT_FOUND')
+        }
         throw error
       }
     }
@@ -143,7 +182,9 @@ export async function runSshHelper(transport: HelperTransport): Promise<void> {
       const input = z.object({ argv: z.array(z.string()).min(1), policy: policySchema }).strict().parse(raw)
       const resolved = await policy(input.policy, signal)
       if (resolved.mode === 'danger-full-access') throw new Error('Unconfined argv does not need a sandbox wrapper')
-      return ctx.sandbox.confine(input.argv, resolved as SandboxPolicy, signal)
+      const confined = await ctx.sandbox.confine(input.argv, resolved as SandboxPolicy, signal)
+      const backend = await ctx.sandbox.describe(signal).catch((_descriptionFailure: unknown) => undefined)
+      return { ...confined, backend: backend ?? null }
     }
     if (method === 'fs.resolve' || method === 'fs.lstat') {
       const input = z.object({ path: z.string(), cwd: remotePath.optional() }).strict().parse(raw)
@@ -218,23 +259,48 @@ export async function runSshHelper(transport: HelperTransport): Promise<void> {
         }, signal)
       return Buffer.from(bytes).toString('base64')
     }
-    if (method === 'fs.write' || method === 'fs.edit') {
+    if (method === 'fs.write') {
+      const input = parseWriteRequest(writeTextRequest, raw)
+      return ctx.fs.writeText(asTarget(input.target), input.content, input.options as FsWriteOptions,
+        signal, await policy(input.policy, signal))
+    }
+    if (method === 'fs.writeBytes') {
+      const input = parseWriteRequest(writeBytesRequest, raw)
+      const bytes = Buffer.from(input.data, 'base64')
+      if (bytes.byteLength > MAX_BYTE_WRITE_BYTES) {
+        throw new FsError('SSH byte write exceeds the 8 MiB limit', 'FS_TOO_LARGE')
+      }
+      return ctx.fs.writeBytes(asTarget(input.target), bytes, input.options as FsWriteOptions,
+        signal, await policy(input.policy, signal))
+    }
+    if (method === 'fs.edit') {
       const input = z.object({
-        target: targetSchema, content: z.string().optional(), edit: editSchema.optional(),
-        expected: z.union([intentSchema, z.object({ version: z.string() }).strict()]).optional(), policy: policySchema,
+        target: targetSchema, edit: editSchema, expected: versionGuardSchema.optional(), policy: policySchema,
       }).strict().parse(raw)
-      const target = asTarget(input.target)
-      const resolved = await policy(input.policy, signal)
-      if (method === 'fs.write') return ctx.fs.writeText(
-        target, z.string().parse(input.content),
-        input.expected === undefined ? undefined : intentSchema.parse(input.expected) as FsWriteIntent, signal, resolved,
-      )
-      return ctx.fs.editText(
-        target, editSchema.parse(input.edit),
-        input.expected === undefined
-          ? undefined : z.object({ version: z.string() }).strict().parse(input.expected) as { version: FsVersion },
-        signal, resolved,
-      )
+      return ctx.fs.editText(asTarget(input.target), input.edit, input.expected as { version: FsVersion } | undefined,
+        signal, await policy(input.policy, signal))
+    }
+    if (method === 'fs.patch' || method === 'fs.delete') {
+      const schema = z.object({ target: targetSchema, expected: versionGuardSchema.optional(), policy: policySchema }).strict()
+      if (method === 'fs.patch') {
+        const input = schema.extend({ hunks: z.array(hunkSchema) }).parse(raw)
+        return ctx.fs.patchText(asTarget(input.target), input.hunks,
+          input.expected as { version: FsVersion } | undefined, signal, await policy(input.policy, signal))
+      }
+      const input = schema.parse(raw)
+      return ctx.fs.deleteFile(asTarget(input.target), input.expected as { version: FsVersion } | undefined,
+        signal, await policy(input.policy, signal))
+    }
+    if (method === 'fs.move') {
+      const input = z.object({
+        source: targetSchema, destination: targetSchema, options: moveOptionsSchema, policy: policySchema,
+      }).strict().parse(raw)
+      const { hunks, expectedSource, expectedDestination } = input.options
+      return ctx.fs.moveFile(asTarget(input.source), asTarget(input.destination), {
+        ...(hunks === undefined ? {} : { hunks }),
+        ...(expectedSource === undefined ? {} : { expectedSource: { version: expectedSource.version as FsVersion } }),
+        ...(expectedDestination === undefined ? {} : { expectedDestination: expectedDestination as FsWriteIntent }),
+      }, signal, await policy(input.policy, signal))
     }
     throw new Error(`Unknown SSH helper operation: ${method}`)
   })

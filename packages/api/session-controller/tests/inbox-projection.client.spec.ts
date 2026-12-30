@@ -1,7 +1,7 @@
 /** Inbox projection delivery and queue-operation transport. */
 
 import { describe, expect, onTestFinished } from 'vitest'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm/src/message.ts'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { SessionControlFrame } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -34,9 +34,8 @@ function inboxFrame(value: InboxState): Extract<SessionControlFrame, { type: 'pr
   return {
     type: 'projection',
     sessionId: SID,
-    key: 'inbox',
+    changes: [{ key: 'inbox', val: value as never }],
     seq: nextSeq++,
-    value: value as never,
   }
 }
 
@@ -168,6 +167,19 @@ describe('queue operation transport', () => {
       itemId: pending.id,
       action: { kind: 'edit', content: text('after') },
     })
+    expect(session.projections.faceOf('inbox').getSnapshot()).toBe(initial)
+  })
+
+  it('forwards resumeQueue to the Host without mutating local projections', async ({ remote }) => {
+    remote.session.resumeQueue.mockResolvedValue(ok({ accepted: true }))
+    const manager = makeManager(remote)
+    const pending = message('pending', 'preserved')
+    const initial = { 'next-turn': [pending], 'next-step': [] }
+    manager.handleControlFrame(inboxFrame(initial))
+    const session = manager.get(SID)
+
+    await expect(session.resumeQueue()).resolves.toEqual({ ok: true, value: { accepted: true } })
+    expect(remote.session.resumeQueue).toHaveBeenCalledExactlyOnceWith({ sessionId: SID })
     expect(session.projections.faceOf('inbox').getSnapshot()).toBe(initial)
   })
 })

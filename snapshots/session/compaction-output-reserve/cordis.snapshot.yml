@@ -1,5 +1,11 @@
-# With 1,800 tokens of headroom, a 1,000-token output reservation lowers the
-# trigger from 6,582 to 5,582, between the history and its condensed replacement.
+# The trigger is 6,050 tokens: the 7,850-token window less 1,800 tokens of
+# headroom. The 1,000-token output reservation does not lower it to 5,050: the
+# history after the first tool step lies between the two and continues
+# uncompacted, and the second tool result takes it past the trigger.
+
+
+- id: agent-instructions
+  disabled: true
 
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
@@ -16,7 +22,7 @@
   config:
     thresholdRatio: 0.8
     headroomTokens: 1800
-    retainTokens: 20
+    quoteTokens: 20
     maxTokens: 32
 
 - insert:
@@ -28,5 +34,12 @@
             name: DeepSeek
             models:
               - id: deepseek-v4-flash
-                contextWindow: 8382
+                contextWindow: 7850
                 defaultMaxTokens: 1000
+    - id: compaction-working-directory
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/compaction-working-directory.ts'
+
+# Fixed-budget compaction scenario: keep the recorded tool set, whose token counts the thresholds were tuned to.
+- id: tool-fs
+  config:
+    applyPatch: false

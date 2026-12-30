@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { readFile, rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parse } from 'yaml'
-import { Context, FiberState, Service, resolveConfig, type Fiber } from '@deepseek-ai/cordis'
+import { Context, Service, resolveConfig, type Fiber } from '@deepseek-ai/cordis'
 import type z from '@deepseek-ai/schemastery'
 import { interpolate, type Entry } from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-config-editor'
@@ -232,7 +232,7 @@ export class SettingsForms extends Service {
     const ctx = ownerContext
     ctx.effect(() => () => { this.closed = true })
     ctx.on('app-boot/config-reload', () => { this.invalidate() })
-    void ctx.root.loader.await().then(() => this.importLegacyDocument()).catch((error: unknown) => { ctx.logger.error(error) })
+    void ctx[Context.root].loader.await().then(() => this.importLegacyDocument()).catch((error: unknown) => { ctx.logger.error(error) })
   }
 
   /** Move the sections of the removed `settings.yaml` into the active profile once the Loader has settled every entry.
@@ -264,7 +264,7 @@ export class SettingsForms extends Service {
    * @throws If this instance already has a registered policy.
    */
   configure(presentation: { auto?: boolean }, owner: Fiber = this.ctx.fiber): () => void {
-    const fiber = owner
+    const fiber = owner.ctx.fiber
     if (this.presentations.has(fiber)) throw new Error('Settings presentation is already configured for this plugin instance')
     const policy = { ...presentation }
     this.presentations.set(fiber, policy)
@@ -281,14 +281,16 @@ export class SettingsForms extends Service {
     this.scheduled = true
     queueMicrotask(() => {
       this.scheduled = false
-      if (this.closed || this.ownerContext.fiber.state !== FiberState.ACTIVE) return
+      if (this.closed || !this.ownerContext.fiber.isReady) return
       try { this.describe() } catch (error) { this.ownerContext.logger.error(error) }
     })
   }
 
   /** Whether the active profile accepts form edits. */
   get writable(): boolean { return true }
-  /** Current profile patch shown by the native configuration editor. */
+  /** Current profile patch shown by the native configuration editor.
+   * The config editor can save form edits to an existing home-patch override instead.
+   */
   get documentPath(): string { return this.ownerContext.configEditor.documentPath }
   /** Locate the profile patch for native editing.
    * @returns The existing profile patch path.
@@ -304,19 +306,20 @@ export class SettingsForms extends Service {
     const descriptors = this.ownerContext.configEditor.configuration().flatMap(({ entry, inherited, override }) => {
       const schema = this.schema(entry)
       if (schema === undefined || entry.fiber === undefined
-        || entry.fiber.runtime === null || entry.fiber.state !== FiberState.ACTIVE) return []
+        || entry.fiber.runtime === null || !entry.fiber.isReady) return []
       const form = volatileForm(schema)
       if (form === undefined) return []
       active.add(entry.id)
-      const raw = JSON.stringify([entry.fiber.uid, schema.toJSON(), entry.options.config ?? {}])
-      const autoGenerate = this.presentations.get(entry.fiber)?.auto ?? true
+      const raw = JSON.stringify([entry.fiber.id, schema.toJSON(), entry.options.config ?? {}])
+      const autoGenerate = this.presentations.get(entry.fiber.ctx.fiber)?.auto ?? true
       const previous = this.revisions.get(entry.id)
       const revision = previous === undefined ? 0 : previous.revision + Number(previous.raw !== raw)
       this.revisions.set(entry.id, { raw, revision, ns: entry.options.id as SettingsNamespace, autoGenerate })
       if (previous?.raw !== raw || previous.autoGenerate !== autoGenerate) {
         this.ownerContext.emit('settings/document-updated', entry.options.id as SettingsNamespace, revision)
       }
-      const value = projectForm(form, plainConfig(entry.fiber.config))
+      const value = projectForm(form, plainConfig(entry.fiber.effectiveConfig))
+      // Inherited layers omit profile fields, so only interpolate and validate them, without the running fiber's config hooks.
       const resolved: unknown = interpolate(entry.fiber.ctx, inherited)
       const base = projectForm(form, plainConfig(inheritedConfig(entry.fiber.runtime, resolved)))
       const user = projectForm(form, override)

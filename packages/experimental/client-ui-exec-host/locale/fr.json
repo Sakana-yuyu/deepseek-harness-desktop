@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Hôte",
+    "description": "Ajoute comme espace de travail un dossier d’un hôte enregistré, afin que ses sessions y exécutent leurs appels d’outils.",
+    "detail": "docs/DETAIL.md"
+  }
+}

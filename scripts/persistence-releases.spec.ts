@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { dump } from 'js-yaml'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parsePersistenceSnapshot } from './persistence-changes.ts'
-import { canonicalizeSchema, schemaDigest } from './persistence-schema-model.ts'
+import { canonicalizeSchema, encodePersistenceSnapshot, schemaDigest } from './persistence-schema-model.ts'
 import type { PersistenceRoot, PersistenceSchemaInventory, PersistenceType, SchemaNode } from './persistence-schema-model.ts'
 import { loadPersistenceReleases, runPersistenceReleases } from './persistence-releases.ts'
 import type { PersistenceReleaseManifest, PersistenceReleaseRecord } from './persistence-releases.ts'
@@ -108,14 +108,14 @@ function fixture(): Fixture {
   writeFileSync(join(directory, 'manifest.json'), JSON.stringify(manifest))
   for (const [index, record] of records.entries()) {
     saveRecord(directory, record)
-    writeFileSync(join(directory, record.tag + '.schema.json'), JSON.stringify(snapshots[index]))
+    writeFileSync(join(directory, record.tag + '.schema.json'), encodePersistenceSnapshot(snapshots[index]!))
     writeFileSync(join(directory, record.tag + '.i18n.yaml'), 'schemaVersion: 1\n')
   }
   return { root, directory, manifest, records, snapshots }
 }
 
 function replaceSnapshot(fixture: Fixture, index: number, snapshot: PersistenceSchemaInventory): void {
-  writeFileSync(join(fixture.directory, TAGS[index]! + '.schema.json'), JSON.stringify(snapshot))
+  writeFileSync(join(fixture.directory, TAGS[index]! + '.schema.json'), encodePersistenceSnapshot(snapshot))
 }
 
 describe('pinned persistence releases', () => {
@@ -136,7 +136,7 @@ describe('pinned persistence releases', () => {
     const snapshot = data.snapshots[0]!
     replaceSnapshot(data, 0, { ...snapshot, types: snapshot.types.map((type, index) => index === 0
       ? { ...type, sources: ['packages/core/session/src/types.ts:36'] } : type) })
-    expect(() => loadPersistenceReleases(data.root)).toThrow('historical schema sources must omit line numbers')
+    expect(() => loadPersistenceReleases(data.root)).toThrow('schema sources must omit line numbers')
   })
 
   it('reconstructs breaking version-zero changes and unchanged releases from a tree without Git or package sources', () => {
@@ -145,10 +145,10 @@ describe('pinned persistence releases', () => {
     expect(archive.entries).toHaveLength(3)
     expect(archive.entries[0]!.roots.get('event:example/value')!.digest).toBe(event('string').digest)
     expect(archive.entries[1]!.roots.get('event:example/value')!.digest).toBe(event('number').digest)
-    expect(archive.entries[1]!.differences).toEqual([expect.objectContaining({ root: 'event:example/value', kind: 'type-changed', requiresVersionBump: true })])
+    expect(archive.entries[1]!.differences).toEqual([expect.objectContaining({ root: 'event:example/value', kind: 'type-changed', requiresCompatibilityReview: true })])
     expect(archive.entries[2]!.roots).toEqual(archive.entries[1]!.roots)
     expect(archive.entries[2]!.differences).toEqual([])
-    expect(() => parsePersistenceSnapshot(data.snapshots[1])).toThrow('surface metadata')
+    expect(() => parsePersistenceSnapshot(encodePersistenceSnapshot(data.snapshots[1]!))).toThrow('surface metadata')
   })
 
   it.each(['.md', '.zh.md', '.i18n.yaml', '.schema.json'])('rejects a missing manifest release companion %s', (suffix) => {
@@ -249,7 +249,7 @@ describe('pinned persistence releases', () => {
     saveRecord(data.directory, { ...data.records[2]!, changes: [{ root: 'event:example/value', before: event('number').digest, after: null }] })
     const result = loadPersistenceReleases(data.root)
     expect(result.entries[2]!.roots.has('event:example/value')).toBe(false)
-    expect(result.entries[2]!.differences).toEqual([expect.objectContaining({ kind: 'root-removed', requiresVersionBump: true })])
+    expect(result.entries[2]!.differences).toEqual([expect.objectContaining({ kind: 'root-removed', requiresCompatibilityReview: true })])
   })
 
   it('rejects missing, duplicate, and unreferenced reachable types', () => {
@@ -305,7 +305,9 @@ describe('release facts', () => {
     expect(after['README.md']).toContain(`| [${TAGS[1]}](${TAGS[1]}.md) | 2026-09-01 | 0 | 4 / 7 | 1 |`)
     expect(after[TAGS[1] + '.md']).toContain('4 roots / 7 types')
     expect(after[TAGS[1] + '.md']).toContain('Detected 1 changed root and 1 structural difference.')
-    expect(after[TAGS[1] + '.md']).toContain('| `event:example/value.data` | `type-changed` | `version-bump` |')
+    expect(after[TAGS[1] + '.md']).toContain('| `event:example/value.data` | `type-changed` | `review-required` |')
+    expect(after[TAGS[1] + '.md']).toContain('| Path | Change | Review requirement |')
+    expect(after[TAGS[1] + '.zh.md']).toContain('| 路径 | 变化 | 审查要求 |')
     for (const [name, source] of Object.entries(before)) {
       if (name.endsWith('.json')) expect(after[name]).toBe(source)
       if (name.endsWith('.md')) {
@@ -342,7 +344,7 @@ describe('release facts', () => {
     ['difference count', '1 structural difference', '9 structural differences'],
     ['path', '`event:example/value.data`', '`event:example/value.wrong`'],
     ['kind', '`type-changed`', '`optional-property-added`'],
-    ['minimum', '`version-bump`', '`same-version`'],
+    ['review requirement', '`review-required`', '`not-required`'],
   ])('rejects stale record %s', (_label, original, replacement) => {
     const data = fixture()
     runPersistenceReleases(['--write'], data.root)
@@ -367,7 +369,7 @@ describe('release facts', () => {
     const data = fixture()
     const snapshotPath = join(data.directory, TAGS[2] + '.schema.json')
     const snapshot = readFileSync(snapshotPath, 'utf8')
-    writeFileSync(snapshotPath, snapshot.replace('"formatVersion":1', '"formatVersion":3'))
+    writeFileSync(snapshotPath, snapshot.replace('"formatVersion": 1', '"formatVersion": 3'))
     const corrupt = directoryBytes(data.directory)
     expect(() => runPersistenceReleases(['--write'], data.root)).toThrow('normalization version')
     expect(directoryBytes(data.directory)).toEqual(corrupt)

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { runtimeArchivePath } from '../../desktop-host/src/office-engine.ts'
+import { runtimeArchivePath } from '../../desktop-host/src/cli.ts'
 import { desktopNodeEnvironment } from '../src/node-environment.ts'
 import type { DesktopRuntimeDescriptor } from '../src/runtime-tree.ts'
 import { scrubWindowsSigningEnvironment } from './windows-sign.mjs'
@@ -17,7 +17,7 @@ import { verifyRuntimeArchive } from './verify-runtime-archive.ts'
  * @param node Target Electron executable.
  * @param resourcesRuntime External runtime directory beside the archive.
  * @param descriptor Runtime descriptor already verified against the selected target, which may differ from the build host.
- * @returns Resolves after archive integrity, payload checks, Host startup, Office conversion and teardown.
+ * @returns Resolves after archive verification and runtime checks. Windows cross-builds defer execution to the target host.
  */
 export async function smokePreparedRuntime(
   root: string, node: string, resourcesRuntime: string, descriptor: DesktopRuntimeDescriptor,
@@ -28,10 +28,23 @@ export async function smokePreparedRuntime(
   try {
     const archive = runtimeArchivePath(root)
     if (archive !== undefined) await verifyRuntimeArchive(archive, descriptor)
+    if (process.platform === 'win32' && descriptor.platform === 'win32' && descriptor.arch !== process.arch) {
+      console.log('desktop runtime: Windows execution deferred to the ' + descriptor.arch + ' host')
+      return
+    }
     const { stdout } = await promisify(execFile)(node, [
       '--expose-internals', resolve(import.meta.dirname, '../tests/fixtures/runtime-payload-smoke.mjs'), root, resourcesRuntime,
     ], { timeout: 120_000, windowsHide: true,
-      env: desktopNodeEnvironment(node, join(resourcesRuntime, 'bin'), environment) })
+      env: desktopNodeEnvironment(node, join(resourcesRuntime, 'bin'), environment) }).catch((error: unknown) => {
+      if (error instanceof Error) {
+        if ('stdout' in error && typeof error.stdout === 'string') process.stdout.write(error.stdout)
+        if ('stderr' in error && typeof error.stderr === 'string') process.stderr.write(error.stderr)
+        if ('killed' in error && 'signal' in error) {
+          process.stderr.write(`runtime payload: killed=${String(error.killed)}, signal=${String(error.signal)}\n`)
+        }
+      }
+      throw error
+    })
     process.stdout.write(stdout)
     await smokeDesktopRuntime(root, node, descriptor, environment, resourcesRuntime)
   } finally {

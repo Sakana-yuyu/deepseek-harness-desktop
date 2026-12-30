@@ -1,4 +1,7 @@
-/** Recorded read metadata and the file preview share syntax highlighting while CSV defaults to Spreadsheet. */
+/**
+ * Recorded reads highlight Python stubs, PowerShell, and CSV. The CodeMirror file preview highlights the first two and
+ * shows CSV, which defaults to Spreadsheet, as plain text.
+ */
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -55,7 +58,7 @@ it('replays highlighted Python stubs, PowerShell and CSV reads with their docume
     await expandTurnProcesses(page)
     await page.locator('[data-sidebar-right-expand]').click()
     await page.locator('[data-sidebar-right-guide-entry="files"]').click()
-    const filesTab = page.locator('[data-dockkit-tab]').filter({ has: page.getByText('Files', { exact: true }) })
+    const toggle = page.locator('[data-files-navigator-toggle]:visible')
     const preview = page.locator('[data-textpreview-url]')
     const snapshots: string[] = []
     for (const file of FILES) {
@@ -66,8 +69,10 @@ it('replays highlighted Python stubs, PowerShell and CSV reads with their docume
       await expect.poll(() => read.locator('[data-read] span[style*="color:"]').count()).toBeGreaterThan(0)
       expect(await read.getByText(file.lang, { exact: true }).count()).toBe(1)
       snapshots.push(`## Read ${file.name}\n\n${await captureStableAria(page, readSelector, scaffold.workspaceCwd)}`)
-      await filesTab.click()
-      await page.locator('[data-files-entry="file"]').getByRole('button', { name: file.name, exact: true }).click()
+      // The first file replaces the files page; later ones open from the pane's navigator.
+      // The files page always shows its tree and draws no toggle.
+      if (await toggle.count() > 0 && await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click()
+      await page.locator('[data-files-navigator]:visible [data-files-entry="file"]').getByRole('button', { name: file.name, exact: true }).click()
       const viewer = preview.locator('[data-document-viewer-menu]')
       if (file.name === 'table.csv') {
         await expect.poll(() => viewer.innerText()).toBe('Spreadsheet')
@@ -75,9 +80,14 @@ it('replays highlighted Python stubs, PowerShell and CSV reads with their docume
         await viewer.click()
         await page.getByRole('menuitem', { name: 'Code', exact: true }).click()
       }
-      await expect.poll(() => preview.locator('[data-code-preview] .shiki span[style*="color:"]').count()).toBeGreaterThan(0)
+      const code = preview.locator('[data-code-viewer]')
+      await expect.poll(() => code.locator('.cm-line').allTextContents()).toEqual(file.text.trimEnd().split('\n'))
+      // CodeMirror has no CSV grammar.
+      const tokens = code.locator('.cm-line span:not([data-diff-marker])')
+      if (file.name === 'table.csv') expect(await tokens.count()).toBe(0)
+      else await expect.poll(() => tokens.count()).toBeGreaterThan(0)
       expect(await preview.getByText(file.previewLang, { exact: true }).count()).toBe(1)
-      snapshots.push(`## Preview ${file.name}\n\n${await captureStableAria(page, '[data-code-preview]', scaffold.workspaceCwd)}`)
+      snapshots.push(`## Preview ${file.name}\n\n${await captureStableAria(page, '[data-code-viewer]', scaffold.workspaceCwd)}`)
       await read.locator('[data-disclosure-row]').click()
     }
     if (MODE !== 'record') await compareOrRefreshGolden(join(DIR, 'ui.expected.md'), snapshots.join('\n\n'), MODE)

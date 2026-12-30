@@ -4,10 +4,6 @@ import { dirname, join } from 'node:path'
 import { Rolldown, type UserConfig } from 'tsdown'
 import { clientBundle } from '../tsdown.client.ts'
 
-const bundle = clientBundle('@deepseek-ai/dsh-client-ui-sidebar-documentpreview', ['lib/types/index.js'], {
-  clientBanner: fileName => fileName.endsWith('client.pdf.js') ? pdfLicenseBanner()
-    : fileName.endsWith('client.excel.js') ? excelLicenseBanner() : undefined,
-})
 const require = createRequire(import.meta.url)
 const workerSpecifier = 'pdfjs-dist/build/pdf.worker.min.mjs?raw'
 const workerModule = '\0dsh-pdf-worker.mjs'
@@ -97,14 +93,23 @@ const excelWorker: NonNullable<UserConfig['plugins']> = [{
   },
 }]
 
-export default (options: Parameters<typeof bundle>[0]): UserConfig[] => bundle(options).map(config =>
-  config.name?.endsWith('/client') === true ? {
-    ...config,
-    inputOptions: {
-      ...config.inputOptions,
-      resolve: { ...config.inputOptions?.resolve, mainFields: ['browser', 'module', 'main'], aliasFields: [['browser']] },
+export default (options: Parameters<ReturnType<typeof clientBundle>>[0]): UserConfig[] => {
+  const bundle = clientBundle(import.meta.dirname, ['lib/types/index.js'], {
+    clientBanner: (fileName) => {
+      if (fileName.endsWith('client.pdf.js')) return pdfLicenseBanner()
+      if (fileName.endsWith('client.excel.js')) return excelLicenseBanner()
+      return undefined
     },
-    plugins: [config.plugins, pdfWorker, excelWorker],
-    define: { ...config.define, __DSH_PDFJS_ASSETS__: pdfAssets() },
-  } : config,
-)
+  })
+  return bundle(options).map(config =>
+    config.name?.endsWith('/client') === true ? {
+      ...config,
+      inputOptions: {
+        ...config.inputOptions,
+        resolve: { ...config.inputOptions?.resolve, mainFields: ['browser', 'module', 'main'], aliasFields: [['browser']] },
+      },
+      plugins: [config.plugins, pdfWorker, excelWorker],
+      define: { ...config.define, __DSH_PDFJS_ASSETS__: pdfAssets() },
+    } : config,
+  )
+}

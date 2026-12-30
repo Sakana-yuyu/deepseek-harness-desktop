@@ -1,7 +1,7 @@
 /** Test-owned workspaces face: the renderer standard-kit observable plus recorded actions. */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {
-  IWorkspaces, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
+  EnvironmentId, EnvironmentResource, EnvironmentView, IWorkspaces, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -32,6 +32,12 @@ export class TestWorkspaces implements IWorkspaces {
   /** The useWorkspaces standard feed. */
   readonly list: SnapshotStore<WorkspaceFixtureSnapshot>
 
+  /** The saved environments feed; empty until a test sets it. */
+  readonly environments: SnapshotStore<readonly EnvironmentView[]>
+
+  /** The unavailable directories feed; empty until a test sets it. */
+  readonly unavailableDirectories: SnapshotStore<ReadonlySet<string>>
+
   /** Calls observed on the action face, newest last. */
   readonly calls: { method: string; args: unknown[] }[] = []
 
@@ -43,6 +49,24 @@ export class TestWorkspaces implements IWorkspaces {
    */
   constructor(private readonly stabilize: Stabilizer) {
     this.list = createSnapshotStore<WorkspaceFixtureSnapshot>({ ...workspaceSnapshot() })
+    this.environments = createSnapshotStore<readonly EnvironmentView[]>([])
+    this.unavailableDirectories = createSnapshotStore<ReadonlySet<string>>(new Set())
+  }
+
+  /**
+   * Replace the directories the Host last reported unavailable, as the answer to a check does.
+   * @param paths - the complete set of unavailable directories.
+   */
+  async setUnavailableDirectories(paths: readonly string[]): Promise<void> {
+    await this.stabilize(() => { this.unavailableDirectories.set(new Set(paths)) })
+  }
+
+  /**
+   * Replace the saved environments.
+   * @param environments - the complete list.
+   */
+  async setEnvironments(environments: readonly EnvironmentView[]): Promise<void> {
+    await this.stabilize(() => { this.environments.set(environments) })
   }
 
   /**
@@ -78,6 +102,46 @@ export class TestWorkspaces implements IWorkspaces {
       path: input.path,
       sessionIds: [],
     } as unknown as WorkspaceView
+  }
+
+  /**
+   * Check resources against the fake Host (recorded). The default answers without changing the feed; a test
+   * delivers the Host's answer with {@link setUnavailableDirectories}.
+   * @param resources - resources to check.
+   * @returns true: the fake Host always answers.
+   */
+  async checkResources(resources: readonly EnvironmentResource[]): Promise<boolean> {
+    this.calls.push({ method: 'checkResources', args: [resources] })
+    const stub = this.stubs.get('checkResources')
+    return stub === undefined ? true : await (stub(resources) as Promise<boolean>)
+  }
+
+  /**
+   * Ask the fake Host whether a directory is inside its installation directory (recorded).
+   * @param path - directory to ask about.
+   * @returns false unless a test stub answers otherwise: the fake Host has no installation directory.
+   */
+  async insideInstallationDirectory(path: string): Promise<boolean> {
+    this.calls.push({ method: 'insideInstallationDirectory', args: [path] })
+    const stub = this.stubs.get('insideInstallationDirectory')
+    return stub === undefined ? false : await (stub(path) as Promise<boolean>)
+  }
+
+  /**
+   * Replace an environment's resources (recorded). The default replaces them in the environments feed.
+   * @param environmentId - environment to change.
+   * @param resources - the complete new list of resources, the main directory first.
+   * @returns the stored environment after the change.
+   */
+  async updateEnvironment(environmentId: EnvironmentId, resources: readonly EnvironmentResource[]): Promise<EnvironmentView> {
+    this.calls.push({ method: 'updateEnvironment', args: [environmentId, resources] })
+    const stub = this.stubs.get('updateEnvironment')
+    if (stub !== undefined) return await (stub(environmentId, resources) as Promise<EnvironmentView>)
+    const current = this.environments.getSnapshot().find(row => row.environmentId === environmentId)
+    if (current === undefined) throw new Error(`TestWorkspaces.updateEnvironment: unknown environment ${environmentId}`)
+    const next: EnvironmentView = { ...current, resources }
+    await this.setEnvironments(this.environments.getSnapshot().map(row => row.environmentId === environmentId ? next : row))
+    return next
   }
 
   /**
@@ -169,6 +233,28 @@ export class TestWorkspaces implements IWorkspaces {
     await this.update((draft) => {
       draft.archivedSessionIds = draft.archivedSessionIds.filter(id => id !== sessionId)
     })
+  }
+
+  /**
+   * Archive a Workspace's unarchived sessions (recorded). The default mirrors
+   * the production face's observable effect: those ids join the archive set
+   * and leave the pin set.
+   * @param workspaceId - workspace whose sessions are archived.
+   * @returns the newly archived session ids.
+   */
+  async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {
+    this.calls.push({ method: 'archiveAllSessions', args: [workspaceId] })
+    const stub = this.stubs.get('archiveAllSessions')
+    if (stub !== undefined) return await (stub(workspaceId) as Promise<readonly SessionId[]>)
+    const snapshot = this.list.getSnapshot()
+    const archived = new Set(snapshot.archivedSessionIds)
+    const added = (snapshot.items.find(item => item.workspaceId === workspaceId)?.sessionIds ?? [])
+      .filter(id => !archived.has(id))
+    await this.update((draft) => {
+      draft.archivedSessionIds = [...draft.archivedSessionIds, ...added]
+      draft.pinnedSessionIds = draft.pinnedSessionIds.filter(id => !added.includes(id))
+    })
+    return added
   }
 
   /**

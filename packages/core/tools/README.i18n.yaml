@@ -9,50 +9,56 @@
   en: bb2af1250bfefe4b
   zh: 893e3ab2e563a8a5
 /deepseek-ai-dsh-tools/summary:
-  en: 19679f9c1953baaf
-  zh: 65dec1ccab4e532b
+  en: 2c4896f9323d5bbc
+  zh: 72f10818fbc52c6d
 /deepseek-ai-dsh-tools/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-tools/use-this-package:
-  en: 6e722ebac4878621
-  zh: 0946eb94f78b7029
+  en: 042e90cfd6014572
+  zh: 5f430cf031629b7e
 /deepseek-ai-dsh-tools/use-this-package/register-a-tool:
-  en: 02fce53c21a33d74
-  zh: 01110c4714dfd602
-/deepseek-ai-dsh-tools/use-this-package/configure-the-presentation-mode:
-  en: f843dfaf6ab6e19e
-  zh: 8e3b8816a4e51e7b
+  en: f17aa73d5dbceab8
+  zh: ba46049a1776daa2
+/deepseek-ai-dsh-tools/use-this-package/compose-registries:
+  en: 85aaf905b0f27b95
+  zh: e0aaeb7bf14c668f
+/deepseek-ai-dsh-tools/use-this-package/offer-tools-to-individual-agents:
+  en: 01c0298c034009a5
+  zh: 106c1d20d4312177
 /deepseek-ai-dsh-tools/use-this-package/restrict-tools-per-agent:
-  en: c6f98b2283cc2e47
-  zh: c2cdce5d13473f15
+  en: 90fbb9e40d131f3f
+  zh: ea492758b97874b5
 /deepseek-ai-dsh-tools/use-this-package/enforce-policy-on-calls:
   en: cbfe8317565ac62d
   zh: 1e71c66941e50881
+/deepseek-ai-dsh-tools/use-this-package/run-tools-on-execution-hosts:
+  en: a5356c2eed2ce2c9
+  zh: e27c87a159616a38
 /deepseek-ai-dsh-tools/use-this-package/host-presentation-descriptors:
-  en: 258e16bb367229e5
-  zh: 7c1eb91062b4e4ad
+  en: 07869d7d5c998b29
+  zh: 037e59193b2c63c9
 /deepseek-ai-dsh-tools/understand-the-implementation:
   en: ce7e776e9d516bdb
   zh: 59d2751743db7795
 /deepseek-ai-dsh-tools/understand-the-implementation/design-concept:
-  en: 92e8af53e6067bad
-  zh: 33c7b99b42c5acac
+  en: 0ded145ec0ea6ecd
+  zh: 5645a1a384d460ab
 /deepseek-ai-dsh-tools/understand-the-implementation/source-map:
-  en: 7f61ed30a231b7ba
-  zh: c7587af984650f8b
+  en: c84248c82891c490
+  zh: c354880f522f9f3d
 /deepseek-ai-dsh-tools/understand-the-implementation/execution-and-cancellation:
-  en: dc44a88997777988
-  zh: 56454aeace1c8b77
+  en: 8933eb4cef11327c
+  zh: ce90fd731d32bbb6
 /deepseek-ai-dsh-tools/understand-the-implementation/ptc-mode:
-  en: 9e67cfffae432d15
-  zh: 3a061b8e805c07cd
+  en: 91db4ed08e6a08f9
+  zh: dc491eb5262a4fb8
 /deepseek-ai-dsh-tools/understand-the-implementation/extension-points:
-  en: c2a14d6f22bc9428
-  zh: 89c1414fca465931
+  en: 55b9c04939a49b6c
+  zh: 10541c35cd4d7e5d
 /deepseek-ai-dsh-tools/further-exploration:
-  en: d8e2dfcfef2a2284
-  zh: b33111cbc20dc498
+  en: a8d0c0a16112cbfe
+  zh: 2241f091661b48a9
 /deepseek-ai-dsh-tools/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -60,29 +66,14 @@
   en: 483b01d9bb2cb49a
   zh: 1d95095e76fb0996
 /deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/what-the-model-sees:
-  en: beda295a874b30a1
-  zh: 253c4cf007c4db3f
+  en: 2a65cc383bc35c77
+  zh: 85c4ce749a010474
 /deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/token-effect:
   en: d594b71ff5e4cc87
   zh: dcec1ea0dd2a0fa6
 /deepseek-ai-dsh-tools/model-experience/normal-tool-schemas/kv-cache-effect:
   en: 7c5e75964e020b2c
   zh: d50d0402d15232d9
-/deepseek-ai-dsh-tools/model-experience/ptc-mode-schema-and-system-prompt:
-  en: eaefd7303f22977d
-  zh: 9c425f9501128224
-/deepseek-ai-dsh-tools/model-experience/ptc-mode-schema-and-system-prompt/what-the-model-sees:
-  en: ded2d4fca7d15cab
-  zh: befc42f701394a00
-/deepseek-ai-dsh-tools/model-experience/ptc-mode-schema-and-system-prompt/what-the-model-sees/typescript-ptc-mode-sdk-instructions-with-bash:
-  en: 3a8df15e4ae32f9e
-  zh: fc4a800ba363e835
-/deepseek-ai-dsh-tools/model-experience/ptc-mode-schema-and-system-prompt/token-effect:
-  en: 12296fcafc14562c
-  zh: f8e9351bb8c6437d
-/deepseek-ai-dsh-tools/model-experience/ptc-mode-schema-and-system-prompt/kv-cache-effect:
-  en: 78906628d634441f
-  zh: 492f133aea50cfe3
 /deepseek-ai-dsh-tools/model-experience/tool-call-history-and-results:
   en: a8503137ad03720c
   zh: 611a2dadf7c0c706
@@ -96,8 +87,8 @@
   en: 2fbf2175168e8244
   zh: ad59a120b54a0996
 /deepseek-ai-dsh-tools/known-limitations-and-deferred-work:
-  en: 3b40386c7530471f
-  zh: c8c9a555d370a51a
+  en: b1d00a863a431a3a
+  zh: 6e14a9f53eaee476
 /deepseek-ai-dsh-tools/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

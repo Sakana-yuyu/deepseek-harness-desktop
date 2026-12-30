@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AccountClientMetadata } from '@deepseek-ai/dsh-deepseek-account/types'
 import { DesktopMandatoryUpdatePolicy, desktopPolicyPage, resolveDesktopPolicyConfig, type DesktopPolicyState } from '../src/mandatory-update-policy.ts'
 
-const identity = { platform: 'win32', arch: 'x64', bundledDshVersion: '0.1.5-rc.1' } as const
+const identity = { platform: 'win32', arch: 'x64', channel: 'nightly', bundledDshVersion: '0.1.5-rc.1' } as const
 const client: AccountClientMetadata = { version: '1.2.3', locale: 'zh-CN', timezoneOffsetSeconds: 28_800 }
 const force = { code: 40005, data: { show_content: { title: '<b>Update</b>', detail: 'Required upgrade' },
   desktop_app_link: 'https://downloads.example.com/desktop?os=win' } }
@@ -53,6 +53,18 @@ describe('mandatory update policy', () => {
     request.mockResolvedValueOnce(Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
     expect(await policy.check('launch')).toMatchObject({ error: 'unavailable' })
   })
+  it('identifies native Windows ARM64 clients and keeps Linux ARM64 unsupported', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json(clear))
+    const config = resolveDesktopPolicyConfig({ ...deployment, authentication: 'anonymous' })!
+    const arm = { ...identity, arch: 'arm64' as const }
+    const policy = new DesktopMandatoryUpdatePolicy(config, arm, () => {}, request, () => client)
+    instances.push(policy)
+    await policy.check('launch')
+    expect(request.mock.calls[0]?.[1]?.headers).toMatchObject({ 'x-client-platform': 'desktop-win', 'x-client-arch': 'arm64' })
+    expect(() => new DesktopMandatoryUpdatePolicy(config, { ...arm, platform: 'linux' }, () => {}, request, () => client))
+      .toThrow(/invalid installed client identity/u)
+  })
+
   it('sends an anonymous independent request with installed release headers and fixed Nightly', async () => {
     const { policy, request } = fixture()
     await expect(policy.check('launch')).resolves.toEqual({ blocking: false, checking: false })
@@ -75,6 +87,24 @@ describe('mandatory update policy', () => {
     const headers = request.mock.calls.map(call => (call[1]?.headers ?? {}) as Record<string, string>)
     expect(headers[0]).toMatchObject({ 'x-client-locale': 'en_US', 'x-client-timezone-offset': '-18000' })
     expect(headers[1]).toMatchObject({ 'x-client-locale': 'zh_CN', 'x-client-timezone-offset': '28800' })
+  })
+
+  it('checks the selected channel after an old-channel request finishes', async () => {
+    let channel: 'nightly' | 'stable' | 'develop' = 'nightly'
+    const old = Promise.withResolvers<Response>()
+    const request = vi.fn<typeof fetch>().mockReturnValueOnce(old.promise).mockResolvedValue(Response.json(clear))
+    const policy = new DesktopMandatoryUpdatePolicy(resolveDesktopPolicyConfig(deployment)!,
+      { ...identity, get channel() { return channel } }, () => {}, request, () => client)
+    instances.push(policy)
+    const first = policy.check('launch')
+    channel = 'stable'
+    const second = policy.check('channel-change', true)
+    old.resolve(Response.json(force))
+    await first
+    expect(await second).toMatchObject({ blocking: false })
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls.map(([, options]) => new Headers(options?.headers).get('x-client-update-channel')))
+      .toEqual(['nightly', 'stable'])
   })
 
   it('coalesces manual checks and honors the interval on foreground/resume', async () => {

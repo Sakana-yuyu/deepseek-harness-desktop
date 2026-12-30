@@ -68,8 +68,8 @@ async function listingServer(behavior: {
 /** A bare dormant mount: discovery is offered whether or not a route exists. */
 async function harness(): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(LlmPiAi, {})
+  await ctx.use(LlmRuntime)
+  await ctx.use(LlmPiAi, {})
   return ctx
 }
 
@@ -220,6 +220,52 @@ describe('draft-provider model discovery', () => {
     expect(server.headers.map(headers => headers['user-agent'])).toEqual([userAgent(), userAgent(), userAgent()])
   })
 
+  it('uses the Gemini model-listing path, header, and fields', async () => {
+    const server = await listingServer({
+      body: JSON.stringify({
+        models: [
+          {
+            name: 'models/gemini-pro',
+            displayName: 'Gemini Pro',
+            inputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
+            supportedGenerationMethods: ['generateContent', 'countTokens'],
+          },
+          { name: 'models/text-embedding', supportedGenerationMethods: ['embedContent'] },
+          { name: 'gateway-alias' },
+          { name: 'models/' },
+          { displayName: 'nameless' },
+        ],
+        nextPageToken: 'ignored',
+      }),
+    })
+    const ctx = await harness()
+
+    const models = await ctx.llm.discoverModels('llm-pi-ai', {
+      baseURL: `${server.url}/v1beta/`,
+      api: 'google-generative-ai',
+      apiKey: 'gemini-key',
+    })
+
+    expect(models).toEqual([
+      { id: 'gemini-pro', name: 'Gemini Pro', contextWindow: 1_048_576, maxTokens: 65_536 },
+      { id: 'gateway-alias', name: 'gateway-alias' },
+    ])
+    expect(server.paths).toEqual(['/v1beta/models?pageSize=1000'])
+    expect(server.headers[0]?.['x-goog-api-key']).toBe('gemini-key')
+    expect(server.headers[0]?.authorization).toBeUndefined()
+  })
+
+  it('leaves a Gemini probe with no key unauthenticated, and rejects a reply with no models array', async () => {
+    const server = await listingServer({ body: JSON.stringify({ data: [{ id: 'm' }] }) })
+    const ctx = await harness()
+
+    const failure = ctx.llm.discoverModels('llm-pi-ai', { baseURL: server.url, api: 'google-generative-ai' })
+    await expect(failure).rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
+    await expect(failure).rejects.toThrow(/no "models" array/)
+    expect(server.headers[0]?.['x-goog-api-key']).toBeUndefined()
+  })
+
   it('prefers the standard data array when both supported formats are present', async () => {
     const server = await listingServer({
       body: JSON.stringify({
@@ -258,10 +304,10 @@ describe('draft-provider model discovery', () => {
     // and read as a wrong key.
     const server = await listingServer({ body: JSON.stringify({ data: [{ id: 'm' }] }) })
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     process.env['ACME_GATEWAY_KEY'] = 'stored-key'
     touchedEnv.push('ACME_GATEWAY_KEY')
-    await ctx.plugin(LlmPiAi, {
+    await ctx.use(LlmPiAi, {
       providers: {
         'acme-gateway': {
           apiKeyEnv: 'ACME_GATEWAY_KEY',
@@ -302,9 +348,9 @@ describe('draft-provider model discovery', () => {
     // profile names a credential that is not set must still answer rather than
     // failing over a key the interrogation never needed.
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     Reflect.deleteProperty(process.env, 'ABSENT_FOR_DISCOVERY')
-    await ctx.plugin(LlmPiAi, { providers: { deepseek: { apiKeyEnv: 'ABSENT_FOR_DISCOVERY' } } })
+    await ctx.use(LlmPiAi, { providers: { deepseek: { apiKeyEnv: 'ABSENT_FOR_DISCOVERY' } } })
 
     await expect(ctx.llm.discoverModels('llm-pi-ai', { provider: 'deepseek' })).resolves.not.toHaveLength(0)
   })
@@ -379,7 +425,7 @@ describe('draft-provider model discovery', () => {
       .rejects.toMatchObject({ code: 'DISCOVERY_FAILED' })
   })
 
-  it.each(['azure-openai-responses', 'openai-codex-responses', 'google-generative-ai'])(
+  it.each(['azure-openai-responses', 'openai-codex-responses'])(
     'says it cannot interrogate %s rather than guessing a shape',
     async (api) => {
       // Azure authenticates with an `api-key` header and an `api-version`
@@ -439,8 +485,8 @@ describe('draft-provider model discovery', () => {
 
   it('withdraws the offer when the plugin unloads', async () => {
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    const fiber = await ctx.plugin(LlmPiAi, {})
+    await ctx.use(LlmRuntime)
+    const fiber = await ctx.use(LlmPiAi, {})
     await expect(ctx.llm.discoverModels('llm-pi-ai', { provider: 'openai' })).resolves.not.toHaveLength(0)
 
     await fiber.dispose()

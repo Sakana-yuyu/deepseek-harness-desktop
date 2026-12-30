@@ -1,0 +1,107 @@
+name: plugin-compat-publish
+
+# Publishes each plugin-compat run's community and plugin index reports as pull request comments and
+# deletes expired preview refs daily. Each job is one call of the deepseek-harness-check plugin-compat
+# action at master, which validates the analysis artifacts before any write
+# (packages/plugin-compat/README.md there). SECURITY: that repository's master runs with the publish
+# jobs' write token and with the internal job's secrets on persistent self-hosted runners.
+
+on:
+  workflow_run:
+    workflows: [plugin-compat]
+    types: [completed]
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions: {}
+
+env:
+  PRIMARY_NODE_VERSION: '^24.22.3'
+  DSH_TELEMETRY_DISABLED: '1'
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
+
+jobs:
+  publish:
+    name: plugin compatibility publisher
+    # A skipped, cancelled, or unapproved run analyzed nothing.
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'pull_request'
+      && !contains(fromJSON('["skipped", "cancelled", "action_required"]'), github.event.workflow_run.conclusion)
+    # contents: write stores the preview image as a commit and ref.
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    # One comment per pull request publishes serially; the run title names the pull request.
+    concurrency:
+      group: plugin-compat-publish-${{ github.event.workflow_run.display_title }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: deepseek-harness/deepseek-harness-check/plugin-compat@master
+        with:
+          command: publish
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+
+  internal:
+    name: internal plugin compatibility
+    # TODO(plugin-compat-internal): Disabled while the GitLab service account cannot read the
+    # plugin repositories; publish-internal skips with it. Remove the leading `false &&` to re-enable.
+    if: >-
+      false
+      && github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'pull_request'
+      && !contains(fromJSON('["skipped", "cancelled", "action_required"]'), github.event.workflow_run.conclusion)
+    # Admits only the default branch and holds the plugin index secrets.
+    environment: plugin-compat-internal
+    permissions:
+      contents: read
+      actions: read
+    # Only the in-house pool reaches the plugin index and its GitLab.
+    runs-on: [self-hosted, linux, x64, vm-backup]
+    timeout-minutes: 30
+    steps:
+      - uses: deepseek-harness/deepseek-harness-check/plugin-compat@master
+        with:
+          command: internal
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          plugin-index-url: ${{ secrets.PLUGIN_COMPAT_INDEX_URL }}
+          gitlab-host: ${{ secrets.PLUGIN_COMPAT_GITLAB_HOST }}
+          gitlab-token: ${{ secrets.PLUGIN_COMPAT_GITLAB_TOKEN }}
+
+  publish-internal:
+    name: internal plugin compatibility publisher
+    needs: internal
+    # After a failed internal job too, so the comment reports the failure.
+    if: ${{ !cancelled() && needs.internal.result != 'skipped' }}
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    concurrency:
+      group: plugin-compat-publish-internal-${{ github.event.workflow_run.display_title }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: deepseek-harness/deepseek-harness-check/plugin-compat@master
+        with:
+          command: publish-internal
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          internal-result: ${{ needs.internal.result }}
+
+  prune-previews:
+    name: plugin compatibility preview cleanup
+    if: github.event_name == 'schedule'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: deepseek-harness/deepseek-harness-check/plugin-compat@master
+        with:
+          command: prune
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}

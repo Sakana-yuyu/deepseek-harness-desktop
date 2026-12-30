@@ -13,7 +13,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import z from '@deepseek-ai/schemastery'
-import { SpillLocator, SpillStore } from '@deepseek-ai/dsh-spill'
+import { type SpillLocator, SpillStore } from '@deepseek-ai/dsh-spill'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type { SaveTextSpill, SpillRef } from '@deepseek-ai/dsh-spill'
 import { gatherSweepRoots, sweepSpillRoots } from './cleanup.ts'
 import type { SweepRoot, WarnFn } from './cleanup.ts'
@@ -117,16 +118,8 @@ export class LocalSpillStore extends SpillStore {
   }
 
   /**
-   * The roots the startup sweep covers: each discovered prior-default
-   * `dsh-spill-*` temp root (see {@link discoverDefaultRoots}), pruned when
-   * emptied, plus the active/configured root, which is never itself pruned while
-   * the live process may write into it. Empty session directories are pruned in
-   * every root. Filesystem identity de-duplicates aliases before the active root
-   * overrides a discovered match as non-prunable. A test overrides this to
-   * inject an isolated root set — and, being the sweep's one async gather point,
-   * to hold the sweep open across a disposal for the quiescence check; it is a
-   * test seam, not a deployment knob.
-   *
+   * Deduplicate sweep roots by filesystem identity. An alias of the active root must never be pruned
+   * even when discovered as an old default. Empty Session directories can be removed everywhere.
    * @param warn - sink for a contained discovery failure.
    * @returns The roots to sweep, each flagged for prune-when-empty.
    */
@@ -154,7 +147,7 @@ export class LocalSpillStore extends SpillStore {
       content: input.content,
     })
     return {
-      locator: SpillLocator(saved.path),
+      locator: brandString<SpillLocator>(saved.path),
       bytes: saved.bytes,
       retrievalHint: 'Use read with offset/limit, or grep this path to search within it.',
     }

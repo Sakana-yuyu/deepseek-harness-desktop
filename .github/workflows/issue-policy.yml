@@ -11,6 +11,10 @@ permissions:
   issues: read
   pull-requests: read
 
+env:
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
+
 jobs:
   policy:
     name: Issue policy

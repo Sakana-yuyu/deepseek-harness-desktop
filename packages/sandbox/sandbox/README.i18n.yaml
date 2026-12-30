@@ -24,32 +24,41 @@
   en: c5540889017b6a7f
   zh: 679bfbd5254bf92d
 /deepseek-ai-dsh-sandbox/use-this-package/modes-and-enforcement:
-  en: ab093e9042b86b99
-  zh: d173df7cb3649446
+  en: d3c906ddb4c47cbc
+  zh: d264b9103e3566d6
+/deepseek-ai-dsh-sandbox/use-this-package/describing-the-selected-backend:
+  en: 19732b5d80000274
+  zh: 5c51131ff1961b5e
 /deepseek-ai-dsh-sandbox/use-this-package/denied-calls-and-escalation:
-  en: 92cf42bad65d112c
-  zh: 60fa2cb7e9c4c556
+  en: 30e6305faec2537b
+  zh: c2297c8d49d31fc4
 /deepseek-ai-dsh-sandbox/use-this-package/fail-closed-behavior:
-  en: 6bf240632a7a6bf5
-  zh: ebf414f5cf435875
+  en: b3d36b28566cadd4
+  zh: 22cf905bf574865a
 /deepseek-ai-dsh-sandbox/understand-the-implementation:
   en: 7e13d669ecc96d59
   zh: b5fe7ae65812d926
 /deepseek-ai-dsh-sandbox/understand-the-implementation/design-philosophy:
-  en: 0fc96495c192b513
-  zh: 38b51b9b3c208012
+  en: 59658f180341b2e0
+  zh: 178bd531d9ccb1d7
 /deepseek-ai-dsh-sandbox/understand-the-implementation/source-map:
-  en: 54cab3e684afb031
-  zh: b49b476d2f965985
+  en: 1a9a2fdd3aef0084
+  zh: 477bbc683f2e7ddd
 /deepseek-ai-dsh-sandbox/understand-the-implementation/escalation-choreography:
-  en: 1b418d41f571ab3d
-  zh: 62b289cdd6f4d272
+  en: 1bc14e500b1af5ec
+  zh: e3d589dd9cd37eb9
 /deepseek-ai-dsh-sandbox/understand-the-implementation/writable-roots:
-  en: 956d3195cf7a35f8
-  zh: f83d8342e22bb7cd
+  en: f2916083560f9d17
+  zh: 42414ea1127b4c51
+/deepseek-ai-dsh-sandbox/understand-the-implementation/loadable-from-one-copied-file:
+  en: 4d1540a39de12e38
+  zh: 370c41d7e7050542
+/deepseek-ai-dsh-sandbox/understand-the-implementation/the-run-policy-of-another-machine:
+  en: aafad432d2344821
+  zh: e288cd403b53936b
 /deepseek-ai-dsh-sandbox/further-exploration:
-  en: 9f0d57097c678a25
-  zh: 58e765bf1b223215
+  en: 33d09277fb15d59f
+  zh: 920ffe66671b56f3
 /deepseek-ai-dsh-sandbox/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -87,5 +96,5 @@
   en: cc273320f6a1beaf
   zh: 5c57a312ddc50651
 /deepseek-ai-dsh-sandbox/known-limitations-and-deferred-work/dev-note/future-consumers-and-environments:
-  en: a7bc10cf027a51b8
-  zh: 2562dd32d3859205
+  en: f5fb77e6f7fd03ed
+  zh: fc4e28f6c04198ea

@@ -6,12 +6,17 @@ import { Context } from '@deepseek-ai/cordis'
 import { createMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { Session, SessionEvent, SessionId, SessionSeq as SessionSeqType } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { ContextBreakdownProjection } from '@deepseek-ai/dsh-token-meter/client'
-import { CompactionId } from '@deepseek-ai/dsh-compaction'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
+import { checkpointRowsOf, createLiveSession, MemorySessionDataService, restoreCheckpoint } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { CheckpointRows, DecodedSessionLog } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { contextBreakdownProjectionDefinition } from '../src/breakdown-projection.ts'
 import {
   estimateContent,
@@ -20,7 +25,7 @@ import {
   estimateToolsTokens,
 } from '../src/estimate.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'test': { kind: 'test' } & ContextFormed
   }
@@ -44,14 +49,25 @@ const SYSTEM_SOURCE = { kind: 'system-prompt' } as const
 async function harness(): Promise<{ ctx: Context; session: Session }> {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(TokenMeter)
-  return { ctx, session: ctx.sessions.create() }
+  await ctx.use(SessionStore)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(TokenMeter)
+  return { ctx, session: await createLiveSession(ctx, { id: brandString<SessionId>('token-breakdown-harness') }) }
+}
+
+/** The Session's complete log, as a checkpoint replay resumes it. */
+function logOf(session: Session): DecodedSessionLog {
+  return {
+    header: session.header,
+    events: session.snapshotEvents(),
+    inheritedEventCount: session.inheritedEventCount,
+    eventState: 'shared-frozen',
+  }
 }
 
 const projected = (ctx: Context, session: Session): ContextBreakdownProjection => {
-  const value = ctx.sessionProjections.snapshot(session).values.contextBreakdown
+  const value = ctx.sessionProjections.getProjections(session).values.contextBreakdown
   if (value === undefined) throw new Error('contextBreakdown projection is not registered')
   return value
 }
@@ -92,7 +108,7 @@ function appendSummaryMeter(ctx: Context, session: Session, start: SessionSeqTyp
   const endIdx = nodes.findIndex(node => node.seq === end)
   const shadowed = nodes.slice(startIdx, endIdx + 1)
   session.append('compaction/summary', {
-    compactionId: CompactionId('context-breakdown-summary'),
+    compactionId: brandString<CompactionId>('context-breakdown-summary'),
     summary: [{ type: 'text', text: 'summary' }],
     shadowedRange: { start, end },
     shadowedSeqs: shadowed.map(node => node.seq),
@@ -160,7 +176,7 @@ describe('contextBreakdown session projection', () => {
     expect(systemTokens + messageTokens).toBe(ctx.tokenMeter.measure(session).surfaceTokens)
   })
 
-  it('moves a superseded in-history prompt into the message figure and subtracts it with a compaction', async () => {
+  it('counts all system additions separately from user messages across compaction', async () => {
     const { ctx, session } = await harness()
     const agree = (): ContextBreakdownProjection => {
       const projection = projected(ctx, session)
@@ -174,12 +190,12 @@ describe('contextBreakdown session projection', () => {
     // An in-history route appends the changed prompt; node 0 stays model-visible history.
     const verbose = 'You are verbose and thorough.'
     const superseded = appendSystem(session, verbose)
-    expect(agree()).toMatchObject({ systemTokens: Math.ceil(verbose.length / 4) + 4, messageTokens: 9 + 8 })
+    expect(agree()).toMatchObject({ systemTokens: 8 + Math.ceil(verbose.length / 4) + 4, messageTokens: 9 })
     const followUp = appendUser(session, 'efgh')
     appendSystem(session, 'You are terse once more.')
     expect(agree()).toMatchObject({
-      systemTokens: Math.ceil('You are terse once more.'.length / 4) + 4,
-      messageTokens: 9 + 8 + 9 + Math.ceil(verbose.length / 4) + 4,
+      systemTokens: 8 + Math.ceil(verbose.length / 4) + 4 + Math.ceil('You are terse once more.'.length / 4) + 4,
+      messageTokens: 18,
     })
 
     // Compacting the span that holds the superseded mid-history prompt shrinks the message figure by it.
@@ -192,7 +208,7 @@ describe('contextBreakdown session projection', () => {
       surfaceOp: { op: 'replace', startSeq: question, endSeq: followUp },
       sourceEventSeqs: [question, superseded, followUp],
     })
-    expect(agree().messageTokens).toBe(8 + estimateMessage(summary))
+    expect(agree().messageTokens).toBe(estimateMessage(summary))
   })
 
   it('restores the surviving head when compaction removes the newest large prompt', async () => {
@@ -294,53 +310,71 @@ describe('contextBreakdown session projection', () => {
     expect(agree()).toBeLessThan(grown)
   })
 
-  it('prices unmetered replacements and rejects absent ranges without mutating prior state', async () => {
-    const { session } = await harness()
+  it('folds an unmetered non-system replacement at zero delta and rejects contradicting claims without mutating prior state', async () => {
+    const { ctx, session } = await harness()
     const first = appendUser(session, 'first message')
     const last = appendUser(session, 'last message')
     const definition = contextBreakdownProjectionDefinition
     const state = session.snapshotEvents().reduce(definition.apply, definition.init())
     const before = JSON.stringify(state)
-    const replacement = session.append('user/message', createUserMessage({
-      content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' },
-    }), { surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: [first, last] })
-    expect(definition.wire.view(definition.apply(state, replacement)).messageTokens).toBe(10)
+    const summary = createUserMessage({ content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' } })
+    const replacement = session.append('user/message', summary, {
+      surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: [first, last],
+    })
+    // Bounded state cannot price a range without an adjacent shadow price.
+    expect(definition.wire.view(definition.apply(state, replacement))).toEqual(definition.wire.view(state))
     expect(JSON.stringify(state)).toBe(before)
-    const invalid = { ...replacement, surfaceOp: { op: 'replace', startSeq: SessionSeq(999), endSeq: last } } as SessionEvent
-    expect(() => definition.apply(state, invalid)).toThrow('invalid current range')
-    expect(JSON.stringify(state)).toBe(before)
+
+    appendSummaryMeter(ctx, session, replacement.seq, replacement.seq)
+    const claimed = session.snapshotEvents().reduce(definition.apply, definition.init())
+    const armed = JSON.stringify(claimed)
+    const elsewhere = { ...replacement, seq: SessionSeq(session.seq), surfaceOp: { op: 'replace', startSeq: first, endSeq: first } } as SessionEvent
+    expect(() => definition.apply(claimed, elsewhere)).toThrow('has no adjacent shadow price')
+    const asSystem = {
+      type: 'system/message',
+      seq: SessionSeq(session.seq),
+      time: 0,
+      data: { turn: 1, step: 1, message: createSystemMessage('prompt') },
+      surfaceOp: { op: 'replace', startSeq: replacement.seq, endSeq: replacement.seq },
+    } as SessionEvent
+    expect(() => definition.apply(claimed, asSystem)).toThrow('puts a system message in place of a metered range')
+    expect(JSON.stringify(claimed)).toBe(armed)
   })
 
-  it('classifies the last nonempty system by position despite rewrites and extra source citations', async () => {
+  it('counts surviving system additions despite rewrites and extra source citations', async () => {
     const { ctx, session } = await harness()
     let head = appendSystem(session, 'head')
     let question = appendUser(session, 'question')
     const middle = appendSystem(session, 'middle prompt')
     const tail = appendSystem(session, 'last prompt in surface order')
     head = replaceSystem(session, head, 'head rewritten at a newer event seq')
-    const agree = (text: string): void => {
+    const agree = (...texts: string[]): void => {
       const view = projected(ctx, session)
-      expect(view.systemTokens).toBe(estimateSystemMessage(createSystemMessage(text)))
+      expect(view.systemTokens).toBe(texts.reduce((sum, text) => sum + estimateSystemMessage(createSystemMessage(text)), 0))
       expect(view.messageTokens).toBeGreaterThanOrEqual(0)
       expect(view.systemTokens + view.messageTokens)
         .toBe(ctx.tokenMeter.measure(session).nodes.reduce((total, node) => total + node.heuristicTokens, 0))
     }
-    agree('last prompt in surface order')
+    agree('head rewritten at a newer event seq', 'middle prompt', 'last prompt in surface order')
+    appendSummaryMeter(ctx, session, question, question)
     question = session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'rewritten question' }], source: { kind: 'user' },
     }), { surfaceOp: { op: 'replace', startSeq: question, endSeq: question }, sourceEventSeqs: [question] }).seq
     expect(question).toBeGreaterThan(middle)
-    // Source-event references can cite a surviving prompt outside the replaced span.
+    // Source-event references can cite a surviving prompt outside the replaced
+    // span; the shadow price's own node list decides which prompts leave.
+    appendSummaryMeter(ctx, session, question, middle)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'middle summary' }], source: { kind: 'user' },
     }), { surfaceOp: { op: 'replace', startSeq: question, endSeq: middle }, sourceEventSeqs: [question, middle, tail] })
-    agree('last prompt in surface order')
+    agree('head rewritten at a newer event seq', 'last prompt in surface order')
+    // An unmetered replacement of a retained system prompt is priced from that prompt's own entry.
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'tail summary' }], source: { kind: 'user' },
     }), { surfaceOp: { op: 'replace', startSeq: tail, endSeq: tail }, sourceEventSeqs: [tail, head] })
     agree('head rewritten at a newer event seq')
     const repeated = appendSystem(session, 'head rewritten at a newer event seq')
-    agree('head rewritten at a newer event seq')
+    agree('head rewritten at a newer event seq', 'head rewritten at a newer event seq')
     replaceSystem(session, repeated, '')
     agree('head rewritten at a newer event seq')
     replaceSystem(session, head, '')
@@ -354,9 +388,9 @@ describe('contextBreakdown session projection', () => {
     const middle = appendSystem(session, 'middle')
     const tail = appendSystem(session, 'tail')
     appendSystem(session, '')
-    expect(projected(ctx, session).systemTokens).toBe(5)
+    expect(projected(ctx, session).systemTokens).toBe(16)
     replaceSystem(session, tail, '')
-    expect(projected(ctx, session).systemTokens).toBe(6)
+    expect(projected(ctx, session).systemTokens).toBe(11)
     replaceSystem(session, middle, '')
     expect(projected(ctx, session)).toMatchObject({ systemTokens: 5, messageTokens: 10 })
     head = replaceSystem(session, head, 'fallback head')
@@ -365,24 +399,29 @@ describe('contextBreakdown session projection', () => {
     expect(projected(ctx, session)).toMatchObject({ systemTokens: 0, messageTokens: 10 })
   })
 
-  it('retains only compact current surface entries as history grows and compacts', async () => {
+  it('retains only system prompts and one surface total as history grows and compacts', async () => {
     const { ctx, session } = await harness()
+    appendSystem(session, 'head')
     const first = appendUser(session, 'the first of many messages')
     for (let index = 0; index < 24; index += 1) appendUser(session, `message number ${index} with some text`)
     const last = appendUser(session, 'the last message before compaction')
+    const projection = await ctx.sessionProjections.register(contextBreakdownProjectionDefinition)
     const state = () => {
-      const current = ctx.sessionProjections.stateOf(session, 'contextBreakdown')
+      const current = projection.stateOf(session)
       if (current === undefined) throw new Error('registered context breakdown has no state')
       return current
     }
-    expect(state().nodes).toHaveLength(26)
-    expect(Object.keys(state().nodes[0]!).sort()).toEqual(['heuristicTokens', 'seq', 'system'])
-    const shadowed = [...session.surface.nodes]
+    expect(Object.keys(state()).sort()).toEqual(['breakdown', 'surfaceTokens', 'systems'])
+    expect(state().systems).toHaveLength(1)
+    appendSummaryMeter(ctx, session, first, last)
+    expect(state().claim).toMatchObject({ start: first, end: last, systemSeqs: [] })
+    const shadowed = session.surface.nodes.filter(seq => seq >= first)
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'summary' }], source: { kind: 'test' },
     }), { surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: shadowed })
-    expect(state().nodes).toHaveLength(1)
-    expect(projected(ctx, session).messageTokens).toBe(10)
+    expect(state()).not.toHaveProperty('claim')
+    expect(state().systems).toHaveLength(1)
+    expect(projected(ctx, session)).toMatchObject({ systemTokens: 5, messageTokens: 10 })
   })
 
   it('retains wire identity when a same-price rewrite changes only checkpoint positions', async () => {
@@ -394,54 +433,49 @@ describe('contextBreakdown session projection', () => {
     const next = definition.apply(state, session.snapshotEvents().at(-1)!)
     expect(next).not.toBe(state)
     expect(definition.wire.view(next)).toBe(definition.wire.view(state))
-    expect(state.nodes[0]?.seq).toBe(head)
+    expect(state.systems[0]?.seq).toBe(head)
   })
 
   it('replays late registration, resumes a compact checkpoint, and discards scalar version 2', async () => {
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    const session = ctx.sessions.create()
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('token-breakdown-late-registration') })
     appendSystem(session, 'head')
     const first = appendUser(session, 'question')
     const last = appendSystem(session, 'x'.repeat(4000))
-    await ctx.plugin(TokenMeter)
-    expect(projected(ctx, session)).toMatchObject({ systemTokens: 1004, messageTokens: 15 })
-    const checkpoint = JSON.parse(JSON.stringify(
-      ctx.sessionProjections.checkpoint(session),
-    )) as ReturnType<typeof ctx.sessionProjections.checkpoint>
+    await ctx.use(TokenMeter)
+    expect(projected(ctx, session)).toMatchObject({ systemTokens: 1009, messageTokens: 10 })
+    const checkpoint = JSON.parse(JSON.stringify(checkpointRowsOf(ctx, session))) as CheckpointRows
     const row = checkpoint['contextBreakdown']!
-    expect(row.ver).toBe(5)
-    expect(ctx.sessionProjections.viewCheckpoint(checkpoint).contextBreakdown).toEqual(projected(ctx, session))
-    const replacement = session.append('user/message', createUserMessage({
+    expect(row.ver).toBe(7)
+    // Rows at the log end are viewed as they are: nothing folds past them.
+    expect(restoreCheckpoint(ctx, checkpoint, logOf(session)).snapshot.values.contextBreakdown).toEqual(projected(ctx, session))
+    appendSummaryMeter(ctx, session, first, last)
+    session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' },
     }), { surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: [first, last] })
-    const restored = ctx.sessionProjections.restore(
-      checkpoint, [replacement], SessionLogOffset(replacement.seq), session.header, session.inheritedEventCount,
-    )
+    // The compact row resumes the fold: only the meter and the replacement fold on top of it.
+    const restored = restoreCheckpoint(ctx, checkpoint, logOf(session))
     expect(restored.snapshot.values.contextBreakdown).toEqual({ systemTokens: 5, toolsTokens: 0, messageTokens: 10 })
+    // A scalar version-2 row is unusable: the key refolds from init over the whole log.
     const stale = { ...checkpoint, contextBreakdown: { ...row, ver: 2, val: { systemTokens: 1004, toolsTokens: 0, messageTokens: -989 } } }
-    expect(ctx.sessionProjections.viewCheckpoint(stale).contextBreakdown).toBeUndefined()
-    expect(ctx.sessionProjections.restoreFloor(stale)).toBe(0)
-    expect(() => ctx.sessionProjections.restore(
-      stale, [replacement], SessionLogOffset(replacement.seq), session.header, session.inheritedEventCount,
-    )).toThrow('re-read from seq 0')
-    const replayed = ctx.sessionProjections.restore(
-      stale, session.snapshotEvents(), SessionLogOffset(0), session.header, session.inheritedEventCount,
-    )
+    const replayed = restoreCheckpoint(ctx, stale, logOf(session))
     expect(replayed.snapshot.values.contextBreakdown).toEqual(projected(ctx, session))
-    expect(replayed.checkpoint['contextBreakdown']?.ver).toBe(5)
+    expect(replayed.checkpoint['contextBreakdown']?.ver).toBe(7)
+    // A current-version row whose state fails the schema is discarded: the key refolds from init, not from the row.
     const invalid = {
       ...checkpoint,
       contextBreakdown: {
         ...row,
-        val: { nodes: [{ seq: 0, heuristicTokens: -1, system: true }], breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 0 } },
+        val: { systems: [{ seq: 0, tokens: -1 }], surfaceTokens: 0, breakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 0 } },
       },
     }
-    expect(() => ctx.sessionProjections.restore(
-      invalid, session.snapshotEvents(), SessionLogOffset(0), session.header, session.inheritedEventCount,
-    )).toThrow()
+    const refolded = restoreCheckpoint(ctx, invalid, logOf(session))
+    expect(refolded.snapshot.error).toBeUndefined()
+    expect(refolded.snapshot.values.contextBreakdown).toEqual(projected(ctx, session))
   })
 
   it('discards lower-layer version-3 scalar caches and refolds the full surface', async () => {
@@ -450,22 +484,19 @@ describe('contextBreakdown session projection', () => {
       appendSystem(session, 'You are terse.')
       session.append('request/header', { header: { config: CONFIG, tools: TOOLS }, reason: 'initial' })
       appendUser(session, 'abcd')
-      const current = ctx.sessionProjections.checkpoint(session)
+      const current = checkpointRowsOf(ctx, session)
       const staleValue = { systemTokens: 0, toolsTokens: estimateToolsTokens({ config: CONFIG, tools: TOOLS }), messageTokens: 17 }
       const checkpoint = {
         ...current,
         contextBreakdown: { ver: 3, seq: SessionSeq(session.seq - 1), val: staleValue },
       }
-      expect.soft(ctx.sessionProjections.viewCheckpoint(checkpoint)).not.toHaveProperty('contextBreakdown')
-      expect.soft(ctx.sessionProjections.restoreFloor(checkpoint)).toBe(0)
-      const restored = ctx.sessionProjections.restore(
-        checkpoint, session.snapshotEvents(), SessionLogOffset(0), session.header, session.inheritedEventCount,
-      )
+      // The version-3 row is discarded: the key refolds from init over the whole log.
+      const restored = restoreCheckpoint(ctx, checkpoint, logOf(session))
       expect(restored.snapshot.values.contextBreakdown).toEqual({
         systemTokens: 8, toolsTokens: staleValue.toolsTokens, messageTokens: 9,
       })
       expect(restored.checkpoint).toEqual(current)
-      expect(restored.checkpoint['contextBreakdown']?.ver).toBe(5)
+      expect(restored.checkpoint['contextBreakdown']?.ver).toBe(7)
     } finally {
       await ctx.fiber.dispose()
     }
@@ -474,25 +505,47 @@ describe('contextBreakdown session projection', () => {
   it('restores from a JSON checkpoint and unregisters with the token-meter fiber', async () => {
     const ctx = new Context()
     contexts.push(ctx)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
-    const meterFiber = await ctx.plugin(TokenMeter)
-    const session = ctx.sessions.create()
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    const meterFiber = await ctx.use(TokenMeter)
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('token-breakdown-checkpoint-restore') })
     appendSystem(session, 'You are terse.')
     appendUser(session, 'abcd')
-    const checkpoint = JSON.parse(JSON.stringify(
-      ctx.sessionProjections.checkpoint(session),
-    )) as ReturnType<typeof ctx.sessionProjections.checkpoint>
+    const checkpoint = JSON.parse(JSON.stringify(checkpointRowsOf(ctx, session))) as CheckpointRows
 
     await meterFiber.dispose()
-    expect(ctx.sessionProjections.snapshot(session).values).not.toHaveProperty('contextBreakdown')
+    expect(ctx.sessionProjections.getProjections(session).values).not.toHaveProperty('contextBreakdown')
 
-    await ctx.plugin(TokenMeter)
-    expect(ctx.sessionProjections.viewCheckpoint(checkpoint).contextBreakdown).toEqual({
+    await ctx.use(TokenMeter)
+    expect(ctx.sessionProjections.getProjections(session).values).toHaveProperty('contextBreakdown')
+    // A checkpoint replay runs through a Memory provider owned by this test, with the token meter registered alone.
+    const replayCtx = new Context()
+    contexts.push(replayCtx)
+    await replayCtx.use(MemorySessionDataService)
+    await replayCtx.use(SessionProjectionRegistry)
+    await replayCtx.use(TokenMeter)
+    // The rows sit at the log end, so the replay views them without folding.
+    expect(restoreCheckpoint(replayCtx, checkpoint, logOf(session)).snapshot.values.contextBreakdown).toEqual({
       systemTokens: 8,
       toolsTokens: 0,
       messageTokens: 9,
     })
+  })
+
+  it('expires an armed shadow price at the next event so a later replacement folds at zero delta', async () => {
+    const { ctx, session } = await harness()
+    const breakdown = await ctx.sessionProjections.register(contextBreakdownProjectionDefinition)
+    const first = appendUser(session, 'first message')
+    const last = appendUser(session, 'last message')
+    appendSummaryMeter(ctx, session, first, last)
+    session.append('step/start', { turn: 1, step: 1 })
+    expect(breakdown.stateOf(session)).not.toHaveProperty('claim')
+    const before = projected(ctx, session)
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'summary' }], source: { kind: 'user' },
+    }), { surfaceOp: { op: 'replace', startSeq: first, endSeq: last }, sourceEventSeqs: [first, last] })
+    expect(projected(ctx, session)).toEqual(before)
   })
 })
 
@@ -508,7 +561,14 @@ describe('shared estimator', () => {
 
   it('prices the system node without block overhead and an empty prompt to zero', () => {
     expect(estimateSystemMessage(createSystemMessage(''))).toBe(0)
+    expect(estimateSystemMessage(createSystemMessage(' \n '))).toBe(0)
     expect(estimateSystemMessage(createSystemMessage('abcdefgh'))).toBe(6)
+    expect(estimateSystemMessage(createMessage({ role: 'system', content: [
+      { type: 'text', text: ' abcd ' }, { type: 'text', text: 'efgh' },
+    ], source: { kind: 'system-prompt', sections: [
+      { name: 'first', order: 0, state: 'active', contentIndex: 0 },
+      { name: 'second', order: 1, state: 'active', contentIndex: 1 },
+    ] } }))).toBe(estimateSystemMessage(createSystemMessage('abcd\n\nefgh')))
     // estimateMessage routes the system role to the same figure.
     expect(estimateMessage(createSystemMessage('abcdefgh'))).toBe(6)
     // A non-text block in a system message keeps a conservative JSON price.
@@ -517,7 +577,7 @@ describe('shared estimator', () => {
       role: 'system',
       content: [{ type: 'text', text: 'abcd' }, image],
       source: SYSTEM_SOURCE,
-    }))).toBe(Math.ceil((4 + JSON.stringify(image).length) / 4) + 4)
+    }))).toBe(Math.ceil((6 + JSON.stringify(image).length) / 4) + 4)
   })
 
   it('prices the envelope tool schemas and absent tools to zero', () => {

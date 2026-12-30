@@ -5,13 +5,38 @@
   height: 100%;
   min-width: 0;
   background: var(--dsw-alias-bg-base);
+
+  /* Works around a Chromium defect: an inherited custom property added to an
+     element can leave the old value of another one behind in Blink's copy of
+     the set, which then compares as changed below every reset. In some page
+     loads a changed content width restyled the whole transcript although the
+     message column resets it. These are all the inherited names .body sets,
+     so .body only overwrites them; a name added there belongs here too.
+     Remove once the supported Chromium versions clear that value. */
+  --dsh-chat-content-width: initial;
+  --dsh-composer-card-max-width: initial;
+  --dsh-composer-side-clearance: initial;
+  --dsh-composer-dock-inset: initial;
+  --dsh-chat-bubble-max-width: initial;
+  --dsh-chat-end-inset: initial;
+  --dsh-composer-height: initial;
+  --dsh-conversation-viewport-height: initial;
+  --dsh-frame-leading-clearance: inherit;
+}
+
+/* `conversation.hero.frame` contract on the home: layer decorations at negative z-index paint above this
+   background and below all Conversation content. Other phases keep the root out of the stacking order, so
+   unportaled Conversation popovers still rise above AppFrame chrome that floats over the column. */
+.root[data-phase='hero'] {
+  isolation: isolate;
 }
 
 /* 76px with its rule: the height of the Sidebar's tab strip and header row
    (ui-dockkit `.tabStrip` 38px + the pane header's 38px), so the two rules
    meet at the column edge. The rows add up to it — 10px top inset, the 30px
-   title row, the tab strip's 10px margin, a 16px tab line, and its 9px bottom
-   inset — so no row below may grow past its figure. */
+   title row, the tab strip's 10px margin, and a 25px view row. When the views
+   and the More launcher do not fit on one row, the row wraps and the header
+   grows past 76px. */
 .header {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -27,7 +52,9 @@
   padding-bottom: 10px;
 }
 
-/* Blank Sessions retain navigation controls without conversation title or tabs. */
+/* Blank Sessions retain navigation controls without conversation title or tabs.
+   The same 40px row (10px inset + 30px title row) applies before a Session
+   exists, so the Hero centers below one header height in both states. */
 .headerBlank {
   min-height: 0;
   padding-bottom: 0;
@@ -36,15 +63,6 @@
 
 .headerBlank .headerCorner {
   margin-left: auto;
-}
-
-/* Only the macOS titlebar needs reserved drag space before a Session exists. */
-:global(html:not([data-platform='darwin'])) .headerSessionless {
-  padding-top: 0;
-}
-
-:global(html:not([data-platform='darwin'])) .headerSessionless .titleRow {
-  min-height: 0;
 }
 
 /* macOS hiddenInset titlebar: the header block owns the window drag over its
@@ -80,12 +98,39 @@
   padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance, 0px) - 20px));
 }
 
+/* Only the title row uses the frame inset. Its controls and the tab strip
+   follow their containing boxes, not the width of the window controls. */
+.headerLeading,
+.titleCluster,
+.headerUtilities,
+.headerCorner,
+.tabs {
+  --dsh-frame-leading-clearance: initial;
+}
+
+/* Header actions do not shrink, so on a narrow row they overflow the cluster.
+   The cluster clips them, hit testing included, so the next control keeps
+   every click. The trailing padding spans the gap before that control and
+   holds the fade: content that fits ends before it, and only overflowing
+   content reaches it. The 4px block and start padding, offset by negative
+   margins, keeps focus rings inside the clip. `clip` rather than `hidden`
+   keeps the cluster from becoming a scroll container that focus could scroll. */
 .titleCluster {
   display: flex;
   flex: 1;
   align-items: center;
   gap: 10px;
   min-width: 0;
+  --title-cluster-fade: 20px;
+  margin: -4px calc(-1 * var(--title-cluster-fade)) -4px -4px;
+  padding: 4px var(--title-cluster-fade) 4px 4px;
+  overflow: clip;
+  mask-image: linear-gradient(to left, transparent calc(0.3 * var(--title-cluster-fade)), #000 var(--title-cluster-fade));
+}
+
+/* Without utilities the corner's 8px margin is the gap the fade spans. */
+.titleCluster:has(+ .headerUtilities:empty) {
+  --title-cluster-fade: 8px;
 }
 
 /* The auto grid column collapses with an empty or CSS-hidden occupant.
@@ -138,13 +183,10 @@
   cursor: pointer;
 }
 
-.crumbSubagent {
-  font-size: 12px;
-  line-height: 18px;
-}
-
-button.crumb:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  button.crumb:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .crumbCurrent {
@@ -157,7 +199,13 @@ button.crumb:hover {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+}
+
+@container (max-width: 460px) {
+  .headerActions {
+    gap: 8px;
+  }
 }
 
 .headerUtilities {
@@ -188,24 +236,50 @@ button.crumb:hover {
   display: none;
 }
 
-/* figma Tab_Group 34:11441: 35px strip, gap 36, pad-left 8, tabs bottom-aligned.
-   Positioned above the header's own paint, so the active bar covers the rule. */
+/* The tab row sits above the header paint so the active bar covers its rule. */
 .tabs {
   grid-column: 1 / -1;
   position: relative;
   z-index: 1;
   display: flex;
-  gap: 36px;
+  gap: 16px 20px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  align-items: flex-start;
+  flex-wrap: wrap;
   margin-top: 10px;
   padding-left: 8px;
 }
 
-/* figma .Tab 34:11442: 13/16 text (figma wt510, rendered 500). The 2px bar
-   reaches 1px past the tab's box to end flush with the header's bottom edge,
-   sitting over the rule. */
+@media (max-width: 767px) {
+  :global(html:not([data-platform])) .tabs {
+    padding-left: 0;
+  }
+}
+
+.viewTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+  min-width: 0;
+  min-height: 25px;
+}
+
+/* The 16px text line retains 9px below it. The press target extends 10px
+   above the text into the strip's top margin and 10px to each side, matching
+   the inline padding of the Sidebar tab chips (ui-dockkit `.tab`); negative
+   margins keep the layout box at its 25px row and text width. The active bar
+   spans the text and reaches 1px past the tab box to sit over the header
+   rule. */
 .tab {
+  --dsh-tab-hit-inline: 10px;
+
   position: relative;
-  padding: 0 0 9px;
+  box-sizing: border-box;
+  min-height: 35px;
+  margin: -10px calc(-1 * var(--dsh-tab-hit-inline)) 0;
+  padding: 10px var(--dsh-tab-hit-inline) 9px;
   border: none;
   background: transparent;
   font-size: 13px;
@@ -218,11 +292,12 @@ button.crumb:hover {
 .tab::after {
   content: '';
   position: absolute;
-  right: 0;
+  right: var(--dsh-tab-hit-inline);
   bottom: -1px;
-  left: 0;
+  left: var(--dsh-tab-hit-inline);
   height: 2px;
-  border-radius: 2px;
+  border-radius: 999px;
+  corner-shape: round;
   background: transparent;
 }
 
@@ -235,6 +310,32 @@ button.crumb:hover {
 
 .tabActive::after {
   background: var(--dsw-alias-state-business-primary);
+}
+
+/* The More launcher centers its 22px box on the tab's 16px text line. */
+.viewsMoreAnchor {
+  flex: none;
+}
+
+.viewsMore {
+  width: 22px;
+  height: 22px;
+  margin-top: -3px;
+  padding: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.viewsMoreActive { color: var(--dsw-alias-state-business-primary); }
+
+.tabLabel { display: block; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.viewsMore[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.viewsMoreMenu {
+  width: 288px;
+  max-width: calc(100vw - 24px);
 }
 
 .viewArea {
@@ -260,22 +361,25 @@ button.crumb:hover {
   position: absolute;
   top: 0;
   bottom: 0;
-  /* Concrete overflow content establishes z-index 1, while the sticky
-     composer remains above both layers. */
+  /* Fixed in every state: concrete overflow content (z-index 1) and the
+     composer seat (z-index 9) stay above the strip, so the footer band is
+     never a resize target. Pointer capture keeps a drag active under it. */
   z-index: 0;
-  width: min(
-    10px,
-    calc((100% - var(--dsh-chat-content-width)) / 2 - 24px - 24px)
-  );
   cursor: col-resize;
 }
 
+/* The strips follow the column when the end reserve moves it off the body's
+   center by half the end inset. Each strip takes its width from the gutter
+   on its own side: the start gutter loses that half and the end gutter
+   gains it. */
 .widthHandle[data-side='left'] {
-  right: calc(50% + var(--dsh-chat-content-width) / 2 + 24px);
+  right: calc(50% + var(--dsh-chat-end-inset) / 2 + var(--dsh-chat-content-width) / 2 + 24px);
+  width: min(10px, calc((100% - var(--dsh-chat-end-inset) - var(--dsh-chat-content-width)) / 2 - 24px - 24px));
 }
 
 .widthHandle[data-side='right'] {
-  left: calc(50% + var(--dsh-chat-content-width) / 2 + 24px);
+  left: calc(50% - var(--dsh-chat-end-inset) / 2 + var(--dsh-chat-content-width) / 2 + 24px);
+  width: min(10px, calc((100% + var(--dsh-chat-end-inset) - var(--dsh-chat-content-width)) / 2 - 24px - 24px));
 }
 
 /* The glow: a short 2px bar following the captured pointer's Y, centered in the strip
@@ -312,22 +416,14 @@ button.crumb:hover {
   left: 4px;
 }
 
-.widthHandle:hover::after,
 .widthHandle[data-dragging]::after {
   opacity: 1;
 }
 
-/* A drag starts above the composer band. Pointer capture keeps it active when
-   crossing the footer; lift only the active handle so its indicator remains
-   visible without making the resting footer gutter draggable. */
-.widthHandle[data-dragging] {
-  z-index: 8;
-}
-
-/* Views that elect a composer overlay (trajectory etc.) own their full-bleed
-   scrollers; the strips would sit over their content and steal clicks. */
-.root:has([data-conversation-composer-overlay]) .widthHandle {
-  display: none;
+@media (hover: hover) {
+  .widthHandle:hover::after {
+    opacity: 1;
+  }
 }
 
 /* Composer context stack (Figma 9:937): standalone dock cards share one
@@ -355,6 +451,13 @@ button.crumb:hover {
      elected overlay are siblings — and custom properties inherit down to
      whichever entry is mounted. */
   --dsh-composer-text-max-height: 336px;
+  /* Nothing in the composer reads the scrollport's published heights or the
+     end inset, so the seat stops their inheritance here: a seat that grows or
+     shrinks restyles the floating chrome that measures itself against it, and
+     a docking request restyles the elements that move, not the composer. */
+  --dsh-composer-height: initial;
+  --dsh-conversation-viewport-height: initial;
+  --dsh-chat-end-inset: initial;
 }
 
 /* Active phase: header is ordinary column chrome above the scrollport (not
@@ -368,10 +471,105 @@ button.crumb:hover {
   flex: none;
 }
 
+/* The width axis. Its inputs and the lengths derived from them are
+   registered without inheritance, so they exist only on the body: a resize
+   that changes them every frame restyles the body alone. The body passes its
+   descendants two results: the public content-width aliases, which inherit
+   text that changes only when a resolved width does, and the end inset below,
+   which changes only when a surface asks for room or the room it gets
+   changes. */
+@property --dsh-conversation-column-width {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --dsh-conversation-viewport-width {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Without an initial value an unset preference stays invalid, so the body
+   falls back to the adaptive width. */
+@property --dsh-chat-user-width {
+  syntax: '*';
+  inherits: false;
+}
+
+@property --dsh-chat-content-width-resolved {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* The smallest content width the current mode allows; the body derives the
+   bubble cap from it. */
+@property --dsh-chat-content-width-min {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --dsh-chat-end-reserve-max {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* The request ui-session-panel sets on the body; only the body reads it. */
+@property --dsh-chat-end-reserve {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --dsh-chat-end-inset-resolved {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* The one width-axis length that inherits. The scrollport, both width
+   handles, and the Chat aside layer read it; the subtrees that read none of
+   it reset it at their roots: the Chat transcript, the turn rail, the
+   composer seat, and the Session panel's sections. The body publishes it as
+   an alias of the resolved length: when Chromium 149 computed the inset
+   expression on this inheriting property itself, every docking request
+   restyled the whole body subtree, those resets included. */
+@property --dsh-chat-end-inset {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+
+/* The two live measurements the composer seat's observer publishes on the
+   scrollport for the View chrome that floats over it: the seat's height and
+   the scrollport's own height. Both inherit; the subtrees that read neither
+   reset them at their roots: the Chat transcript, the composer seat, the turn
+   rail's marks, and the Session panel's sections. Every reader keeps its
+   `152px` / `100dvh` fallback for the first paint, for reset subtrees, and
+   for engines that drop a registration. The scrollport height takes the
+   universal syntax and no initial value: a viewport-relative initial value
+   would become the inherited value of every element in the document, which
+   each window resize would then restyle. */
+@property --dsh-composer-height {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 152px;
+}
+
+@property --dsh-conversation-viewport-height {
+  syntax: '*';
+  inherits: true;
+}
+
 /* Band below the header: the scrollport plus the width handles. Anchoring the
    handles here keeps their full-height strips and glow under the header's
    bottom edge at every header height. */
 .body {
+  /* The window controls are above this band, never over the transcript. */
+  --dsh-frame-leading-clearance: initial;
   position: relative;
   display: flex;
   flex: 1;
@@ -381,21 +579,72 @@ button.crumb:hover {
   /* Shared width axis for the transcript, dock cards, composer, and takeover
      cards. Main width controls publish the live body width and optional user
      preference; embedded occurrences override this adaptive axis below. */
-  --dsh-chat-content-width: var(
+  --dsh-chat-content-width-resolved: var(
     --dsh-chat-user-width,
-    clamp(680px, calc(var(--dsh-conversation-column-width, 0px) * 0.64), 920px)
+    clamp(680px, calc(var(--dsh-conversation-column-width) * 0.64), 880px)
   );
+  --dsh-chat-content-width: var(--dsh-chat-content-width-resolved);
   --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 32px);
   --dsh-composer-side-clearance: 16px;
   --dsh-composer-dock-inset: 8px;
+
+  /* A user bubble is at most 70.2% of the content width. The message column
+     stops the content width from inheriting further, so the bubbles take that
+     share of the column. The column is narrower than the content width only
+     while that has its minimum, which the second term covers: 680px, or 640px
+     once the reader has set a width. */
+  --dsh-chat-content-width-min: clamp(640px, calc(680px - var(--dsh-chat-user-width, 0px)), 680px);
+  --dsh-chat-bubble-max-width: max(70.2%, calc(var(--dsh-chat-content-width-min) * 0.702));
+
+  /* End reserve: room the body keeps free at its inline end for a surface
+     that stays beside the transcript. A stylesheet asks for it by setting
+     --dsh-chat-end-reserve on this element. The scrollport then pads its end
+     by --dsh-chat-end-inset, twice the missing gutter, which moves the
+     centered transcript column and the composer toward the start edge at
+     their own widths until the space after the column equals the reserve.
+     --dsh-chat-end-reserve-max is the largest reserve the start gutter can
+     give while the column keeps its width and its side inset; a larger one
+     gets no inset at all. The maximum is not inherited: ui-session-panel's
+     dock probe mirrors this expression locally, because a step published
+     from this element restyles the transcript whenever it flips. Every
+     length derives from the scrollport's measured width, so the same values
+     hold where a percentage would resolve against another box. An inset
+     applies at once; a surface that wants its change animated declares the
+     transition on the element that moves. */
+  --dsh-chat-end-reserve-max: calc(
+    var(--dsh-conversation-viewport-width) - var(--dsh-chat-content-width-resolved) - var(--dsh-composer-side-clearance) - 16px
+  );
+  /* The first term is 0 for a reserve above the maximum and at least 1000px, above any inset, otherwise: a
+     step at the maximum, within a ten-thousandth of a pixel. */
+  --dsh-chat-end-inset-resolved: min(
+    max(0px, calc((var(--dsh-chat-end-reserve-max) - var(--dsh-chat-end-reserve, 0px)) * 10000000 + 1000px)),
+    calc(2 * max(
+      0px,
+      var(--dsh-chat-end-reserve, 0px) - (var(--dsh-conversation-viewport-width) - var(--dsh-chat-content-width-resolved)) / 2
+    ))
+  );
+  --dsh-chat-end-inset: var(--dsh-chat-end-inset-resolved);
+
+  /* Works around a Chromium defect: adding a custom property can leave another
+     one's old value behind in Blink's copy of the set, which then compares as
+     changed below every reset. The scrollport adds both of these from script,
+     so in some page loads a change of the composer's height restyled the whole
+     transcript. With the names declared here, the scrollport only overwrites
+     them. Remove once the supported Chromium versions clear that value. */
+  --dsh-composer-height: initial;
+  --dsh-conversation-viewport-height: initial;
 }
 
+/* An embedded occurrence makes no room: its column already follows its frame's width. */
 .embeddedBody {
   overflow: hidden;
-  --dsh-chat-content-width: min(calc(100% - 32px), 920px);
-  --dsh-composer-card-max-width: min(calc(100% - 16px), 952px);
+  --dsh-chat-content-width: min(calc(100% - 32px), 880px);
+  --dsh-chat-bubble-max-width: calc(min(calc(100% - 32px), 880px) * 0.702);
+  --dsh-composer-card-max-width: min(calc(100% - 16px), 912px);
   --dsh-composer-side-clearance: 8px;
   --dsh-composer-dock-inset: 8px;
+  --dsh-chat-end-reserve-max: 0px;
+  --dsh-chat-end-inset: 0px;
 }
 
 .scrollBody {
@@ -407,12 +656,33 @@ button.crumb:hover {
      `.list`, ui-sidebar-files FilesBody `.body`): the bar sits 2px clear of
      the column's edge instead of flush against it. */
   margin-right: 2px;
+  /* The end reserve: 0 unless a surface beside the transcript asks for room. */
+  padding-inline-end: var(--dsh-chat-end-inset);
   overflow-y: auto;
-  /* Reserved unconditionally: the composer seat rides this box's content box in
-     Chat and its padding box under a view's composer overlay, so an `auto`
-     gutter moves the input card sideways by the bar's width whenever the two
-     differ ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
+  /* Reserved unconditionally: the composer seat rides this box's content box,
+     so an `auto` gutter moves the input card sideways by the bar's width
+     whenever the bar comes or goes ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
   scrollbar-gutter: stable;
+}
+
+/* While the Session panel plays its entrance or exit, it marks this
+   scrollport, the one element whose padding moves, and the scrollport pads
+   its end over the same time and curve as the panel. The mark publishes no
+   duration or curve on the Conversation body: the reserve request that the
+   same press sets or clears once, as the motion starts, is what changes the
+   padding this rule then animates. */
+.scrollBody[data-session-panel-moving] {
+  transition: padding-inline-end 160ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* A View turns off the scrollport's overscroll or its scroll anchoring by
+   marking this element while it needs that. */
+.scrollBody[data-conversation-overscroll='none'] {
+  overscroll-behavior-y: none;
+}
+
+.scrollBody[data-conversation-scroll-anchor='none'] {
+  overflow-anchor: none;
 }
 
 /* The bar also stops 2px short of the scroller's ends, matching its 2px edge
@@ -421,24 +691,44 @@ button.crumb:hover {
   margin: 2px;
 }
 
-.root[data-phase='active'] .viewArea,
-.embeddedBody[data-content-phase='active'] .viewArea {
+/* Phase rules key on `.root` or `.embeddedBody`, outside the scroll body.
+   Another package's `conversation.hero.frame` layer and a caller's `views`
+   component sit between them, and their outlets start this package's style
+   scope again, so an isolated stylesheet would not see the ancestor. Naming
+   `:scope` lets the ancestor match outside the scope, and `:where()` keeps
+   the specificity; without isolation the compound matches the elements in
+   between. */
+.root[data-phase='active'] :where(:scope, *) .viewArea,
+.embeddedBody[data-content-phase='active'] :where(:scope, *) .viewArea {
   flex: 1 0 auto;
   min-height: auto;
 }
 
-.root[data-phase='active'] .composerSeat,
-.embeddedBody[data-content-phase='active'] .composerSeat {
+.root[data-phase='active'] :where(:scope, *) .composerSeat,
+.embeddedBody[data-content-phase='active'] :where(:scope, *) .composerSeat {
   position: sticky;
   bottom: 0;
-  /* Above markdown CodeBlock sticky banners (z-index 6) so the footer never
-     paints under a sticking code header while scrolling. The pinned compaction
-     header (MessageItem.module.css, ui-chat) and the turn-navigation rail slot
-     (TurnNavigator.module.css, ui-chat) also take 7 to clear the same banners.
-     Among elements of equal rank the later one in DOM order wins, so the
-     composer stays above the pinned header on the extreme small-viewport
-     overlap and the pinned header stays above the rail. */
-  z-index: 7;
+  /* Takes the scroll body's free space whenever the transcript is shorter than
+     the scrollport, so the seat rests at the floor even when no View fills the
+     column. A sticky `bottom` only lifts a seat that would sit below the floor. */
+  margin-top: auto;
+  /* One fixed rank that no state changes: above markdown CodeBlock banners (6),
+     the pinned compaction header (7, MessageItem.module.css) and turn rail (7,
+     TurnNavigator.module.css) in ui-chat, and the back-to-bottom control (8,
+     ChatView.module.css), so menus the composer opens upward cover that
+     control. At rest the control sits 16px above the input card. */
+  z-index: 9;
+  /* A direct compositing reason: without it the seat is composited only while
+     it overlaps other composited content, so its layer could come and go with
+     the transcript beneath it. A transform hint keeps descendant backdrop blur
+     sampling the transcript, but makes the seat the containing block for
+     fixed-position descendants, so every fixed overlay inside the composer
+     (tooltips, menus, panels) must portal to the document body. The permanent
+     layer has a translucent top, so Chromium renders the seat's text with
+     grayscale antialiasing where it would otherwise use LCD text. */
+  will-change: transform;
+  /* Scroll anchoring never selects composer content as its anchor. */
+  overflow-anchor: none;
   /* Input mask (figma 1205:27463): transcript fades out under a FIXED 36px
      band at the seat's top (the figma 24% of the resting ~150px composer),
      solid below — px stops, not %, so a growing draft only widens the solid
@@ -450,54 +740,6 @@ button.crumb:hover {
     color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent) 0px,
     var(--dsw-alias-bg-base) 36px
   );
-}
-
-/* An open @/slash menu (data-trigger-menu, ui-input-trigger) renders inside
-   the input card, so the seat's stacking context caps its z-index; lift the
-   seat above the back-to-bottom control (z-index 8, ui-chat ChatView) while
-   the menu is open. The steady state stays 7 so the control keeps painting
-   over the card. */
-.root[data-phase='active'] .composerSeat:has([data-trigger-menu]) {
-  z-index: 9;
-}
-
-/* Views may opt into a composer overlay while ConversationRoot retains
-   ownership of the seat geometry and its active-phase precedence. */
-.scrollBody:has([data-conversation-composer-overlay]) {
-  position: relative;
-  /* A clipping box nothing scrolls out of, stated as a scroll container on both
-     axes rather than `overflow: hidden`: a single-axis scroller computes the
-     other axis to `auto`, and the seat's absolute positioning below needs the
-     box to stay a containing block in every engine. */
-  overflow-x: hidden;
-  overflow-y: auto;
-  /* The view owns its own scrollers (the trajectory ledger scrolls inside the
-     view), so this box never scrolls here; reserving a gutter would only
-     narrow the view's content by the bar's width. Chat keeps the reservation
-     on the same element, so the seat below compensates with the bar's width
-     ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-04-composer-tab-gutter-reservation.md)). */
-  scrollbar-gutter: auto;
-}
-
-.scrollBody:has([data-conversation-composer-overlay]) > :global([data-slot='conversation.session']) > .viewArea {
-  flex: 1 1 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.scrollBody:has([data-conversation-composer-overlay]) > .composerSeat {
-  position: absolute;
-  /* Chat's seat rides this box's content box, which its own scrolling shortens
-     by the bar's width; the overlay seat is against the padding box, so it
-     must give back the same width to keep the input card in place across
-     tabs. Reads ui-theme's --dsh-scrollbar-width, which mirrors the WebKit
-     bar's layout width. Chat reserves the engine-resolved width, so on an
-     engine where the resolved width differs from this fixed 8px the card
-     drifts by half the difference — accepted residual risk, recorded in
-     ([decision](../../../../../../.agents/notes/archived/bug-fix/2026-08-12-composer-overlay-seat-width-compensation.md)). */
-  right: var(--dsh-scrollbar-width);
-  bottom: 0;
-  left: 0;
 }
 
 /* Hero phase: the composer stack (hero chrome + workspace row + card) is
@@ -529,17 +771,31 @@ button.crumb:hover {
   padding: 0 16px 0 20px;
 }
 
+/* Plugin options share the row, pushed to its right edge. */
+.heroOptions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.heroOptions:empty {
+  display: none;
+}
+
 /* Hero: the composer sits inside the session scroll body; center there so
    the tree seat matches active (sticky footer) without a Root remount. */
-.root[data-phase='hero'] .scrollBody,
-.embeddedBody[data-content-phase='hero'] .scrollBody {
+.root[data-phase='hero'] :where(:scope, *) .scrollBody,
+.embeddedBody[data-content-phase='hero'] :where(:scope, *) .scrollBody {
   justify-content: center;
   overflow-y: auto;
 }
 
 /* Settling (session replaying, hero/docked unknown): keep the composer seat
    mounted but invisible so no wrong layout flashes before the phase lands. */
-.root[data-phase='settling'] .composerSeat,
-.embeddedBody[data-content-phase='settling'] .composerSeat {
+.root[data-phase='settling'] :where(:scope, *) .composerSeat,
+.embeddedBody[data-content-phase='settling'] :where(:scope, *) .composerSeat {
   visibility: hidden;
 }

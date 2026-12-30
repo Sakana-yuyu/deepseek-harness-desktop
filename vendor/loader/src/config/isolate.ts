@@ -1,4 +1,4 @@
-import { Context } from '@deepseek-ai/cordis'
+import { Context, normalizeServiceName } from '@deepseek-ai/cordis'
 import type { Dict } from '@deepseek-ai/cosmokit'
 import { Entry } from './entry.ts'
 
@@ -11,6 +11,15 @@ declare module './entry.ts' {
   interface Entry {
     realm: LocalRealm
   }
+}
+
+function normalizeRecord<T>(source?: Dict<T> | null): Dict<T> | undefined {
+  if (!source) return undefined
+  const result: Dict<T> = Object.create(null)
+  for (const [key, value] of Object.entries(source)) {
+    result[normalizeServiceName(key)] = value
+  }
+  return result
 }
 
 function swap<T extends {}>(target: T, source?: T | null) {
@@ -76,7 +85,7 @@ export default function isolate(ctx: Context) {
   function access(entry: Entry, name: string, create?: boolean): symbol | undefined
   function access(entry: Entry, name: string, create = false) {
     let realm: Realm | undefined
-    const label = entry.options.isolate?.[name]
+    const label = normalizeRecord(entry.options.isolate)?.[name]
     if (!label) return
     if (label === true) {
       realm = entry.realm ??= new LocalRealm(entry)
@@ -93,10 +102,10 @@ export default function isolate(ctx: Context) {
     entry.ctx[Context.isolate] = Object.create(entry.ctx[Context.isolate])
   })
 
-  ctx.on('loader/patch-context', (entry, next) => {
+  ctx.on('loader/patch-context', async (entry, next) => {
     // step 1: generate new isolate map
     const newMap: Dict<symbol> = Object.create(entry.parent.ctx[Context.isolate])
-    for (const name of Object.keys(entry.options.isolate ?? {})) {
+    for (const name of Object.keys(normalizeRecord(entry.options.isolate) ?? {})) {
       newMap[name] = access(entry, name, true)
     }
 
@@ -110,12 +119,13 @@ export default function isolate(ctx: Context) {
       for (const symbol of [oldMap[name], newMap[name]]) {
         const impl = symbol && entry.ctx.reflect.store[symbol]
         if (!impl) continue
-        if (!impl.fiber) {
+        const fiber = impl.ctx.fiber
+        if (!fiber) {
           entry.ctx.logger.warn(new Error(`expected service ${name} to be implemented`))
           continue
         }
-        diff[name] = [oldMap[name], newMap[name], entry.ctx[delim], impl.fiber.ctx[delim]]
-        if (entry.ctx[delim] !== impl.fiber.ctx[delim]) break
+        diff[name] = [oldMap[name], newMap[name], entry.ctx[delim], fiber.ctx[delim]]
+        if (entry.ctx[delim] !== fiber.ctx[delim]) break
       }
     }
 
@@ -123,16 +133,18 @@ export default function isolate(ctx: Context) {
     Object.setPrototypeOf(entry.ctx[Context.isolate], entry.parent.ctx[Context.isolate])
     Object.setPrototypeOf(entry.ctx[Context.intercept], entry.parent.ctx[Context.intercept])
     swap(entry.ctx[Context.isolate], newMap)
-    swap(entry.ctx[Context.intercept], entry.options.intercept)
+    swap(entry.ctx[Context.intercept], normalizeRecord(entry.options.intercept))
 
     // step 4: reload fiber
-    next()
+    await next()
 
     // step 5: replace service impl
     for (const [symbol1, symbol2, flag1, flag2] of Object.values(diff)) {
-      if (flag1 === flag2 && entry.ctx.reflect.store[symbol1] && !entry.ctx.reflect.store[symbol2]) {
-        entry.ctx.reflect.store[symbol2] = entry.ctx.reflect.store[symbol1]
+      const impl = entry.ctx.reflect.store[symbol1]
+      if (flag1 === flag2 && impl && !entry.ctx.reflect.store[symbol2]) {
+        entry.ctx.reflect.store[symbol2] = impl
         delete entry.ctx.reflect.store[symbol1]
+        impl.isolate = symbol2
       }
     }
 
@@ -153,16 +165,17 @@ export default function isolate(ctx: Context) {
   })
 
   ctx.on('loader/partial-dispose', (entry, legacy, active) => {
-    for (const [name, label] of Object.entries(legacy.isolate ?? {})) {
+    const activeIsolate = normalizeRecord(entry.options.isolate)
+    for (const [name, label] of Object.entries(normalizeRecord(legacy.isolate) ?? {})) {
       if (label === true) continue
-      if (active && entry.options.isolate?.[name] === label) continue
+      if (active && activeIsolate?.[name] === label) continue
       const realm = realms[label]
       if (!realm) continue
 
       // realm garbage collection
       for (const entry of ctx.loader.entries()) {
         // has reference to this realm
-        if (entry.options.isolate?.[name] === realm.label) return
+        if (normalizeRecord(entry.options.isolate)?.[name] === realm.label) return
       }
       realm.delete(name)
       if (!realm.size) {

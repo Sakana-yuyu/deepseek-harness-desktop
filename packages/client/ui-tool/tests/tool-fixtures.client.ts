@@ -34,6 +34,7 @@ export function toolChatSnapshot(
     nodes: {
       get: key => byKey.get(key),
       source: key => ({ getSnapshot: () => byKey.get(key), subscribe: () => () => {} }),
+      bottomSource: () => ({ getSnapshot: () => false, subscribe: () => () => {} }),
       turnDataSource: () => { throw new Error('unused') },
       processSource: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }),
       values: () => nodes,
@@ -44,13 +45,6 @@ export function toolChatSnapshot(
     },
     navigation: { items: () => [] },
     timeline: { turnOrder: [], turns: new Map() },
-    legacy: {
-      nodes: settled,
-      runningCalls: running,
-      partial: null,
-      turnTimings: new Map(),
-      turnEnds: new Map(),
-    },
   }
 }
 

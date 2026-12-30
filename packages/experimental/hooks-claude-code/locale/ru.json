@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Хуки Claude Code",
+    "description": "Запускает в точках перехвата Harness хуки Claude Code из файла hooks.json или настроек."
+  }
+}

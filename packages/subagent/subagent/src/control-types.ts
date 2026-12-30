@@ -5,10 +5,12 @@
  * @module @deepseek-ai/dsh-subagent/control-types
  */
 
+import type { ModelSelection } from '@deepseek-ai/dsh-agent/types'
 import type { PromptContentPart } from '@deepseek-ai/dsh-attachment/types'
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { KnownSubagentCatalogFields } from './projection-types.ts'
 // Type-only: the Workspace registry's archive-admission family map this runtime merges `subagent` into.
 import type {} from '@deepseek-ai/dsh-workspace/types'
 
@@ -31,20 +33,8 @@ export type SubagentCatalogRow =
      * does not encode a durable outcome or guarantee continuation delivery.
      */
     readonly activity: 'running' | 'inactive'
-  } & (
-    | {
-      /** A terminal one-shot child. */
-      readonly mode: 'one-shot'
-      /** Optional durable creation label from the parent catalog. */
-      readonly label?: string
-    }
-    | {
-      /** A resumable conversation. */
-      readonly mode: 'continuable'
-      /** Durable creation label from the parent catalog. */
-      readonly label: string
-    }
-  )
+  }
+  & KnownSubagentCatalogFields
 
 /**
  * One recursive catalog row. Traversal may also return diagnostics for
@@ -81,16 +71,16 @@ export type SubagentAddress =
     | { readonly mode: 'unknown' }
   )
 
-/** One human message addressed to a continuable direct child. */
+/** One Agent inbox destination for a continuation message. */
+export type SubagentDelivery = 'queue' | 'steer'
+
+/** One human message addressed to a continuable subagent. */
 export interface SubagentPromptRequest {
   /** Identity persisted on the accepted message, minted before the call. */
   readonly requestId: SubagentPromptRequestId
-  readonly parentSessionId: SessionId
   readonly childSessionId: SessionId
-  /** Required discriminator retained from the browser control address. */
-  readonly mode: 'continuable'
   /** Whether this message queues a later turn or targets the nearest step. */
-  readonly delivery: 'queue' | 'steer'
+  readonly delivery: SubagentDelivery
   /**
    * Browser prompt parts delivered as the child's user message. The Host
    * admits and persists image parts before delivery, so the wire never
@@ -111,9 +101,22 @@ export interface SubagentInterruptReceipt {
   readonly accepted: true
 }
 
+/** Complete human-selected model choice for a continuable child. */
+export interface SubagentSelectModelRequest {
+  readonly childSessionId: SessionId
+  readonly provider: string
+  readonly model: string
+  /** Omission clears an explicit effort and uses the selected model's default. */
+  readonly reasoningEffort?: string
+}
+
+/** Choice returned after the child's persistence barrier confirms it. */
+export interface SubagentSelectModelReceipt {
+  readonly selected: ModelSelection
+}
+
 /**
- * Failure details the control surface answers with. Prompts and interrupts
- * share these failures with the Client Remote result.
+ * Subagent activity reported to Workspace archive admission.
  */
 declare module '@deepseek-ai/dsh-workspace/types' {
   interface SessionActivityKindMap {
@@ -126,15 +129,19 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     /** A browser-supplied zone is neither UTC nor a canonical IANA name. */
     'subagent/invalid-time-zone': { readonly value: string }
-    /** No live Agent carries the addressed parent session. */
-    'subagent/parent-unavailable': { readonly parentSessionId: SessionId }
     /** The addressed child cannot take a continuation. */
     'subagent/not-resumable': { readonly childSessionId: SessionId }
-    /** The claimed parent does not own the addressed child. */
+    /** The supplied address or live subagent-tree identity could not be verified. */
     'subagent/unauthorized': { readonly childSessionId: SessionId }
     /** Image admission or model image-capability refusal. */
     'subagent/attachment-invalid': { readonly reason: string }
     /** The child exists but its inbox cannot admit the message now. */
     'subagent/delivery-unavailable': { readonly childSessionId: SessionId }
+    /** The requested route or effort is unavailable; the previous choice is unchanged. */
+    'subagent/model-unavailable': { readonly childSessionId: SessionId }
+    /** The child cannot accept a model selection now. */
+    'subagent/model-selection-unavailable': { readonly childSessionId: SessionId }
+    /** Selection may have changed; reload child state before deciding whether to retry. */
+    'subagent/model-selection-unconfirmed': { readonly childSessionId: SessionId }
   }
 }

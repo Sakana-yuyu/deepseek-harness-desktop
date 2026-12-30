@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Бэкенд субагентов DSH SDK",
+    "description": "Запускает Harness в подпроцессе с помощью TypeScript SDK и JSON-RPC через стандартный ввод и вывод."
+  }
+}

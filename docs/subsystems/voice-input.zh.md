@@ -8,6 +8,8 @@
 
 `SpeechProviderId` 为注册标识添加类型品牌。`SpeechProviderInfo` 携带显示名称、支持的 `languages` 语言提示及 `host-local` 或 `cloud` 处理位置。`SpeechRequest` 包含 WAV 字节和可选的 Provider、语言选择；`resolve()` 生成捕获一个 Provider 实例的 `SpeechSpec`。缺失的 Provider 或不支持的语言会报错；替换或撤销会使已解析的任务失效。音频不会回退到其他 Provider。
 
+`defaultProvider: auto` 在录音前选择 `autoOrder` 中第一个无需准备即可录音的已注册 Provider；没有时选择第一个既不是 `unavailable` 也不是 `failed` 的。Bundle 把 [DeepSeek 云端 Provider](../../packages/experimental/speech-to-text-deepseek/README.zh.md) 排在 SenseVoice 之前，因此已登录 DeepSeek 账号或配置了 DeepSeek API Key 时使用云端识别。云端 Provider 用 `ctx.deepseekAuth` 发放的凭据把录音发送到 `/v1/tools/asr`，账号登录优先于 API Key；两者都没有时处于带 `sign-in-required` 的 `unavailable`。服务自行判断语言，因此云端 Provider 只声明 `auto`；未列出已保存语言的 Provider 收到 `auto`。可预期的失败通过 Remote 携带 `SpeechFailureCode`，供界面本地化恢复提示。
+
 `SpeechProvider.transcribe()` 接收完整的 `SpeechInput` 与 `AbortSignal`。`Transcript` 返回纯文本 `text`、`audioSeconds` 和 `inferenceSeconds`。Provider 响应取消，并在注销完成前结束其任务。本地 Provider 串行执行调用、限制队列，并独立于 Session 管理工作进程生命周期。
 
 ## 浏览器与 Host 所有权
@@ -25,10 +27,6 @@ Host Provider 在页面和 Session 变化期间拥有同一个准备任务。Cli
 准备失败时可包含 `SpeechDownloadFailure`，提供文件、下载源、原因分类以及可选错误码或 HTTP 状态。Client 将恢复建议本地化；原始下载错误留在 Host。
 
 麦克风占用模型选择器与发送按钮之间的 `conversation.input.activity`。点击开始录音并展开工具栏；停止后转写并插入草稿。活动栏保留编辑器与提交按钮，拥有局部反馈，并在卸载时释放展开状态。取消、Escape 或隐藏页面会丢弃录音。波形历史展示实测麦克风音量。Bundle 详情包含识别偏好、准备状态和进度。显式启用时通过 `plugins.bundle.activation` 引导缺少模型的用户前往安装；列表只显示 Bundle 描述和开关。
-
-## 设计依据
-
-[语音输入决策](../../.agents/notes/implemented/architecture/2026-09-16-experimental-voice-input.zh.md)解释临时音频、显式 Provider 选择和延迟准备本地运行时。
 
 <!-- BEGIN GENERATED cordis-surface (gen-cordis-catalog.ts) — do not edit between markers -->
 
@@ -124,8 +122,9 @@ async *follow(caller: AbortSignal): AsyncIterable<SpeechSnapshot>
 snapshot(): SpeechSnapshot
 
 /**
- * Persist changed selection fields into this plugin's profile entry; the resulting language must be accepted by the selected provider.
- * @param patch - explicit provider or language changes.
+ * Persist changed selection fields into this plugin's profile entry. The language must be listed by at least one
+ * registered provider; a provider that does not list it receives `auto` when it transcribes.
+ * @param patch - explicit provider, `auto`, or language changes.
  * @returns after the profile write and the live update it applies.
  */
 async configure(patch: SpeechSelectionPatch): Promise<void>
@@ -145,7 +144,9 @@ prepare(id: SpeechProviderId, options?: SpeechPreparationOptions): void
 async cancelPreparation(id: SpeechProviderId): Promise<void>
 
 /**
- * Apply composition defaults and capture the selected provider. Missing providers and unsupported languages fail explicitly.
+ * Apply the saved selection and capture the provider. Missing providers and requested hints no registered provider
+ * lists fail explicitly; a saved hint no registered provider lists becomes `auto`. The captured provider receives the
+ * hint when it lists it and `auto` otherwise.
  * @param request - complete recording and optional selection.
  * @returns provider-pinned input for transcribe().
  */

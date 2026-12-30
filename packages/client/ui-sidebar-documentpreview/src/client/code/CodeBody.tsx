@@ -1,35 +1,47 @@
-/** Incrementally highlighted source; the document owner supplies the accumulated text and wrap preference. */
+/** Read-only code and ordinary text share the code viewer. */
+import { useCallback, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
-import { CodeBlock, languageForPath } from '@deepseek-ai/dsh-client-ui-primitives'
+import type {} from '@deepseek-ai/dsh-client-ui-code-viewer/client'
+import type { PropsRenderFactories } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import type { DocumentPreviewProps } from '../document/contract.ts'
-import type {} from './locales.ts'
-import css from './CodeBody.module.css'
+import type { CodeBodyLocale } from './locales.ts'
+import css from '../TextPreview.module.css'
 
-/** Document owner props and this renderer's localized controls. */
-export type CodeBodyProps = DocumentPreviewProps & PropsLocale<'sidebarCodePreview'>
+/** Document owner props and Factory renderer used to delegate code presentation. */
+export type CodeBodyProps = DocumentPreviewProps & PropsRenderFactories & CodeBodyLocale
 
-/** @param props - accumulated document contents and framework props. @returns one stable CodeBlock, or no body for byte contents. */
-export function CodeBody({ resourceAddress, content, wrap, scrollportRef, t }: CodeBodyProps): ReactNode {
-  if (content.kind !== 'text') return null
-  const file = parseFileAddress(resourceAddress)
-  if (file === undefined) throw new Error(`ui-sidebar-documentpreview: not a file address "${resourceAddress}"`)
-  const language = languageForPath(file.path)
-  return (
-    <div className={css.renderer} data-code-preview data-wrap={wrap}>
-      <CodeBlock
-        className={css.code}
-        contentRef={scrollportRef}
-        code={content.text}
-        lang={language}
-        streaming={!content.eof}
-        wrap={wrap}
-        lineNumbers
-        copyLabel={t('copy')}
-        copiedLabel={t('copied')}
-        toolbarLabels={{ codeLabel: t('codeBlock.title'), wrapLabel: t('codeBlock.wrap'), unwrapLabel: t('codeBlock.unwrap') }}
-      />
-    </div>
-  )
+/** A load failure belongs to the mounted file address. */
+function CodeFile(props: CodeBodyProps & {
+  content: Extract<CodeBodyProps['content'], { kind: 'text' }>
+  path: string
+}): ReactNode {
+  const { content, wrap, scrollportRef, path, renderFactorySlot } = props
+  const [failed, setFailed] = useState(false)
+  const onLoadFailure = useCallback(() => { setFailed(true) }, [])
+  const fallback = <p role="alert" className={css.statusLine}>{props.t('failed')}</p>
+  if (failed) return fallback
+  return renderFactorySlot('code.viewer', {
+    code: content.text,
+    path,
+    wrap,
+    partial: !content.eof,
+    scrollportRef,
+    onLoadFailure,
+  }, { fallback })
+}
+
+/**
+ * Render accumulated text pages through the `code.viewer` Factory, reporting an unavailable or failed viewer in place.
+ * @param props - accumulated file contents and framework props.
+ * @returns code viewer occurrence, failure notice, or nothing for non-text contents.
+ */
+export function CodeBody(props: CodeBodyProps): ReactNode {
+  if (props.content.kind !== 'text') return null
+  const file = parseFileAddress(props.resourceAddress)
+  if (file === undefined) {
+    throw /* plain-error: the document type only routes file addresses here. */ new Error(
+      `ui-sidebar-documentpreview: not a file address "${props.resourceAddress}"`)
+  }
+  return <CodeFile key={props.resourceAddress} {...props} content={props.content} path={file.path} />
 }

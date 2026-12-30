@@ -58,7 +58,7 @@
       "path": "../../llm/llm"
     },
     {
-      "path": "../ui-tool"
+      "path": "../ui-tool/tsconfig.client.json"
     },
     {
       "path": "../../deliverables/tool-present"
@@ -68,6 +68,12 @@
     },
     {
       "path": "../../util/workspace-path"
+    },
+    {
+      "path": "../../session/working-directory"
+    },
+    {
+      "path": "../ui-context-menu"
     }
   ]
 }

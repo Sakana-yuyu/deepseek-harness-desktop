@@ -1,48 +1,34 @@
 /** Pure image-card derivation from raw result content and metadata. @module */
-import type { AttachmentId, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
-import { abbreviateHomePath, relativizeToCwd } from '@deepseek-ai/dsh-util-workspace-path'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment/types'
 import type { ToolCallBlock } from './tool-call-model.ts'
 import { parsedToolCall } from './raw-tool-call.ts'
 
 /**
- * The image-card material one settled call contributes: the display label plus
- * the durable references the attachment slot renders as a gallery.
+ * The image-card material one settled call contributes: the read path plus the
+ * durable references the attachment slot renders as a gallery.
  *
  * The bytes are not here. `attachmentId` is opaque and provider-owned, so a UI
- * resolves it to a session-authorized URL at render time; this model never parses
+ * resolves it to a Gateway-authorized URL at render time; this model never parses
  * it nor derives a path from it.
  */
 export interface ImageCardModel {
-  /** Card label: the read path, shortened the way every other card's is. */
-  label: string
+  /** The resolved path as recorded, unshortened; the row summary already shows the short form. */
+  path: string
   /** The durable images this result returned, in result order. */
   images: readonly { readonly attachment: ImageAttachmentRef }[]
   /**
-   * The model-facing envelope text, for the line under the gallery.
-   *
-   * Taken from the result's own text block rather than the row's flattened
-   * result text: an image read's content is `[text envelope, image block]`, and
-   * flattening JSON.stringifies the image block, which would print the raw
-   * attachment object under the picture — the symptom this card exists to remove.
+   * Text blocks other than the model-facing envelope (for example, text a
+   * post-execute hook appended), joined in order; null when there are none.
+   * The envelope itself is not repeated: its path and image facts are already
+   * `path` and `images`.
    */
-  text: string
+  extraText: string | null
 }
 
 /**
- * The persisted `presentationMeta` this card reads: the resolved display path only
- * (the value `read_image` persisted from its target's display path, not the
- * author-typed `file_path` argument).
- *
- * Root calls persist it; a nested call (a read_image dispatched from inside
- * run_code) settles without `meta`, so the card falls back to the call's own
- * `file_path` argument for the label.
- *
- * The attachment reference deliberately does NOT come from here. The settled
- * `content` already carries the image block with its complete reference, so
- * reading the reference from `meta` too would keep two copies of one fact — and a
- * `tools/post-execute` hook that legitimately replaces the result content would
- * leave the stale `meta` copy behind, showing an image the result no longer
- * returns. `path` is the one fact `content` does not carry.
+ * Only the resolved display path belongs in metadata. Nested calls can fall back to file_path. Read
+ * the image from settled content because post-execute hooks may have replaced it.
  */
 interface ImageMeta {
   path: string
@@ -75,15 +61,8 @@ function isImageMediaType(value: string): value is ImageMediaType {
 }
 
 /**
- * Narrow the persisted metadata, defensively. Every field arrives unvalidated on
- * replay (an obsolete or hand-edited log reaches here), so any mismatch declines
- * to the generic card rather than throwing. An absent `meta` (a nested call
- * persists none) leaves the path to the call's own `file_path` argument.
- *
- * The attachment id is checked for existence only: it is opaque and
- * provider-owned, and consumers must not parse that representation, so
- * pattern-matching the local content-address form would reject a legitimate id
- * minted by an alternative store.
+ * Reject malformed replay metadata without throwing. Nested calls can lack metadata and use the
+ * original file_path. Treat attachment IDs as opaque across providers.
  * @param meta - persisted presentation metadata of unknown shape.
  * @returns the narrowed path, or null when it does not match.
  */
@@ -95,18 +74,8 @@ function imageMeta(meta: unknown): ImageMeta | null {
 }
 
 /**
- * Narrow every attachment reference carried by the result's image blocks, in
- * order.
- *
- * The content is the single source of truth for the references: it is what the
- * tool actually returned and what a post-execute hook would replace together
- * with the rest of the content. Every field arrives unvalidated over the wire,
- * so any malformed image block declines to the generic card rather than
- * rendering a partial gallery.
- *
- * The attachment id is checked for existence only — it is opaque and
- * provider-owned, so pattern-matching the local content-address form would reject
- * a legitimate id minted by an alternative store.
+ * Read references from settled image blocks in order. A malformed block requires the generic fallback
+ * for the entire card. IDs are opaque across providers.
  * @param content - the settled result's content blocks.
  * @returns the narrowed references, or null when no valid image block is present.
  */
@@ -150,24 +119,17 @@ function imageReferences(content: readonly unknown[]): ImageAttachmentRef[] | nu
 }
 
 /**
- * Read the text of every text block of a settled image result, joined in order.
- *
- * The envelope is one of them; a post-execute hook that appends further text
- * blocks keeps them visible under the gallery instead of being dropped. The
- * envelope shape is still the recognition gate: a result without it is not a
- * well-formed image read and declines.
- * @param content - the settled result's content blocks.
- * @returns the joined text, or null when no envelope-shaped block is present.
+ * Join the text blocks other than the image envelope, in order. A post-execute
+ * hook that appends further text blocks keeps them visible under the gallery
+ * instead of being dropped.
+ * @param content - the settled result's text blocks.
+ * @returns the joined text, or null when there is none.
  */
-function imageTexts(content: readonly { type: string; text?: string }[]): string | null {
-  const parts: string[] = []
-  let sawEnvelope = false
-  for (const part of content) {
-    if (part.type !== 'text' || typeof part.text !== 'string') continue
-    if (IMAGE_ENVELOPE.test(part.text)) sawEnvelope = true
-    parts.push(part.text)
-  }
-  return sawEnvelope && parts.length > 0 ? parts.join('\n') : null
+function extraTexts(content: readonly { type: string; text?: string }[]): string | null {
+  const parts = content.flatMap(part => part.type === 'text' && typeof part.text === 'string' && !IMAGE_ENVELOPE.test(part.text)
+    ? [part.text]
+    : [])
+  return parts.length > 0 ? parts.join('\n') : null
 }
 
 /**
@@ -195,20 +157,13 @@ function fullyRendered(content: readonly unknown[]): boolean {
  *
  * The card is result-side only: a call carries no content until `execute`
  * returns, so a running `read_image` has none and this returns null for it.
- * Both root and nested calls settle as ToolResultNode; the nested one (a
- * read_image dispatched from inside run_code) persists no presentationMeta, so
- * its label falls back to the call's own `file_path` argument.
+ * Both root and nested calls settle as ToolResultNode. Historical nested
+ * records without presentation metadata fall back to the call's own
+ * `file_path` argument for the path.
  * @param block - running or settled Tool block.
- * @param sessionCwd - the session workspace root; a workspace-rooted absolute
- *   path label displays relative to it. Absent leaves the path as authored.
- * @param home - host account home; a leftover POSIX home path displays as `~`.
  * @returns the image-card props, or null for the generic path.
  */
-export function imageCardModel(
-  block: ToolCallBlock,
-  sessionCwd?: string,
-  home?: string,
-): ImageCardModel | null {
+export function imageCardModel(block: ToolCallBlock): ImageCardModel | null {
   // Result-side only: a running call is not a ToolResultNode and carries no
   // content, so it has no card here.
   if (!('kind' in block) || block.isError) return null
@@ -216,9 +171,8 @@ export function imageCardModel(
   if (call?.name !== 'read_image') return null
   const { file_path: filePath } = call.args
   if (typeof filePath !== 'string' || filePath.trim() === '') return null
-  // The label path: root calls persist it in presentationMeta; a nested call
-  // (dispatched from inside run_code) persists none, so its own file_path
-  // argument fills the label. A root call with missing or malformed meta
+  // Historical nested records without metadata use the authored file_path
+  // for the path. A root call with missing or malformed meta
   // declines — malformed tool data falls back to the generic card, which shows
   // the flattened content rather than an author-typed path.
   const metaPath = imageMeta(block.meta)?.path
@@ -231,11 +185,11 @@ export function imageCardModel(
   // truth; `meta` contributes only the path, which the content does not carry.
   const refs = imageReferences(block.content)
   if (refs === null) return null
-  const text = imageTexts(block.content)
-  if (text === null) return null
+  // A result without the envelope is not a well-formed image read.
+  if (!block.content.some(part => part.type === 'text' && typeof part.text === 'string' && IMAGE_ENVELOPE.test(part.text))) return null
   return {
-    label: abbreviateHomePath(relativizeToCwd(path, sessionCwd), home),
+    path,
     images: refs.map(ref => ({ attachment: ref })),
-    text,
+    extraText: extraTexts(block.content),
   }
 }

@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { once } from 'node:events'
 import { execa } from 'execa'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { Message } from 'publint'
+import { isBrowserBundleFormatFalsePositive } from './publint-browser-format.ts'
 
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url))
 const runner = fileURLToPath(new URL('./publint-all.ts', import.meta.url))
@@ -35,7 +37,7 @@ function fixture(options: {
     version: '0.0.1',
     type: 'module',
     license: 'MIT',
-    engines: { node: '>=22.19' },
+    engines: { node: '^24.22.3 || >=26.13.1' },
     sideEffects: false,
     files: ['lib'],
     exports: { '.': { default: options.exportPath ?? './lib/index.js' } },
@@ -90,6 +92,20 @@ async function run(root: string, signal: AbortSignal) {
   expectCompleted(completed)
   return completed
 }
+
+describe('publint browser format filtering', () => {
+  it('exempts browser factories but not the sibling Node ESM artifact', () => {
+    const format = (file: string): Message => ({
+      code: 'FILE_INVALID_FORMAT',
+      args: { actualFilePath: `package/lib/${file}` },
+      path: ['./client'],
+    }) as Message
+    expect(isBrowserBundleFormatFalsePositive(format('client.browser.js'))).toBe(true)
+    expect(isBrowserBundleFormatFalsePositive(format('client.js'))).toBe(true)
+    expect(isBrowserBundleFormatFalsePositive(format('client.node.js'))).toBe(false)
+    expect(isBrowserBundleFormatFalsePositive(format('client.node.helper.js'))).toBe(false)
+  })
+})
 
 describe('publint package runner', () => {
   it('reports deadline cancellation after every owned child closes', async ({ signal }) => {
@@ -164,4 +180,72 @@ describe('publint package runner', () => {
     expect(result.stderr).toContain('imports "./missing.js"')
     expect(result.stderr).toContain('imports "./missing.css"')
   })
+
+  it('accepts a chunk request that the package entry file registers', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.shared.js`,', 'return {shared:true}'),
+        clientRegistration('deps:[`./client.shared.js`],', 'return require("./client.shared.js")'),
+      ].join('\n'),
+      'lib/client.lazy.js': clientRegistration('chunk:\'client.lazy.js\',deps:["./client.shared.js"],', 'return require("./client.shared.js")'),
+    } }), signal)
+    expect(result.exitCode, result.stderr).toBe(0)
+  })
+
+  it('rejects a chunk request that neither a published file nor an entry registration satisfies', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': clientRegistration('', 'return [require("./client.missing.js"), require("./client.lazy-only.js")]'),
+      // A chunk script's own registrations are not the entry file's, so they satisfy nothing.
+      'lib/client.lazy.js': [
+        clientRegistration('chunk:`client.lazy.js`,', 'return {}'),
+        clientRegistration('chunk:`client.lazy-only.js`,', 'return {}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('imports "./client.missing.js"')
+    expect(result.stderr).toContain('imports "./client.lazy-only.js"')
+  })
+
+  it('checks an entry-carried chunk outside a registered factory like any relative request', async ({ signal }) => {
+    const result = await run(fixture({
+      // Node resolves an ESM import itself, so the entry file's registration does not satisfy it.
+      indexSource: "import './client.shared.js'\nexport const probe = true\n",
+      files: { 'lib/client.js': [
+        clientRegistration('chunk:`client.shared.js`,', 'return {shared:true}'),
+        clientRegistration('', 'return require("./client.shared.js")'),
+        'require("./client.shared.js")',
+      ].join('\n') },
+    }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('lib/index.js:1 imports "./client.shared.js"')
+    expect(result.stderr).toContain('lib/client.js:3 imports "./client.shared.js"')
+    expect(result.stderr).not.toContain('lib/client.js:2')
+  })
+
+  it('accepts a chunk request of a provides function when the package entry file registers the chunk', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.lib.js`,', 'return {lib:true}'),
+        clientRegistration('deps:[`./client.lib.js`],', 'return {}', 'provides:{"lib":require=>require("./client.lib.js")}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode, result.stderr).toBe(0)
+  })
+
+  it('rejects a chunk request of a provides function that the package entry file does not register', async ({ signal }) => {
+    const result = await run(fixture({ files: {
+      'lib/client.js': [
+        clientRegistration('chunk:`client.lib.js`,', 'return {lib:true}'),
+        clientRegistration('', 'return {}', 'provides:{"lib":require=>require("./client.lib.js"),"other":require=>require("./client.other.js")}'),
+      ].join('\n'),
+    } }), signal)
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr).toContain('lib/client.js:2 imports "./client.other.js"')
+    expect(result.stderr).not.toContain('imports "./client.lib.js"')
+  })
 })
+
+/** One Client module registration in the minified form the dynamic build emits; `trailing` follows the factory. */
+function clientRegistration(fields: string, body: string, trailing?: string): string {
+  return `window.__ModuleLoader__.load({id:\`@deepseek-ai/dsh-probe\`,${fields}factory:require=>{${body}}${trailing === undefined ? '' : `,${trailing}`}});`
+}

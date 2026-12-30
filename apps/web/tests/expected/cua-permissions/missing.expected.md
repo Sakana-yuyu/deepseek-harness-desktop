@@ -1,0 +1,30 @@
+- paragraph:
+  - text: Automate actions in apps you choose, often in the background without bringing them to the foreground.
+  - strong: Make sure the app allows automation, and use caution.
+- paragraph: We recommend Agent Mode for tasks that use both apps you authorize and other tools. You can set it as the default in Settings → Session modes.
+- region "System permissions":
+  - heading "System permissions" [level=3]
+  - paragraph: "Computer use requires the following system permissions to run:"
+  - group "Accessibility":
+    - strong: Accessibility
+    - paragraph: Allow DSH Computer Use.app to read interface content, click, and type.
+    - button "Request permission"
+  - group "Screen Recording":
+    - strong: Screen Recording
+    - paragraph: Allow DSH Computer Use.app to capture the selected application window.
+    - button "Request permission"
+- region "Preferences":
+  - heading "Preferences" [level=3]
+  - strong: Show operation animations
+  - paragraph: Animate the virtual cursor during actions. Adds a brief delay to pointer actions and uses extra resources; turn off for better performance.
+  - switch "Show operation animations" [checked]
+  - strong: Allow requests to use the system mouse and keyboard
+  - paragraph: Let the agent request control of your mouse and keyboard during a session. Your manual approval is still required once per session.
+  - switch "Allow requests to use the system mouse and keyboard" [checked]
+- region "Saved application permissions":
+  - heading "Saved application permissions" [level=3]
+  - heading "Always allow" [level=4]
+  - list:
+    - listitem:
+      - strong: Fixture
+      - button "Ask again"

@@ -4,8 +4,7 @@
  * manifest in `vendor/README.md`, the Python `pyproject.toml` files, the shared
  * Python distribution lock, and the pnpm patch list. npm metadata comes from the installed
  * store, so the tree must be installed. `--check` verifies the committed
- * artifact. Tier policy and ownership live in
- * `.agents/notes/implemented/process/2026-07-30-generated-third-party-notices.md`.
+ * artifact. The `DEV_ONLY_AREAS` list and `tierExternalDeps` classify workspace dependencies.
  */
 
 import { existsSync, globSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -15,6 +14,7 @@ import { parse as parseToml, type TomlTableWithoutBigInt, type TomlValueWithoutB
 import parseSpdx from 'spdx-expression-parse'
 import primaryRuntimeLock from './primary-runtime/lock.json' with { type: 'json' }
 import { browserBundledExternals } from './browser-bundled-externals.ts'
+import { DEVTOOLS_NPM_VERSION, DEVTOOLS_SOURCE_REVISION } from '../packages/experimental/inspector/scripts/devtools/source.ts'
 
 const root = resolve(import.meta.dirname, '..')
 const OUT = 'THIRD_PARTY_NOTICES.md'
@@ -37,8 +37,17 @@ const DEV_ONLY_AREAS = [
   'packages/test-support/',
   'packages/test-support/client-runtime/',
   'website/',
+  'scripts/review-workbench/',
   'native/',
 ] as const
+
+/** Third-party implementations embedded by named Host packages' shipping build configurations. */
+const HOST_BUNDLED_DEPENDENCIES: Readonly<Record<string, readonly string[]>> = {
+  // subagent-oar/tsdown.config.ts embeds the patched adapter instead of installing a second copy.
+  '@deepseek-ai/dsh-experimental-subagent-oar': ['@botiverse/oar'],
+  // read-aloud/tsdown.config.ts embeds the Markdown parser so that no module resolver picks its DOM build.
+  '@deepseek-ai/dsh-read-aloud': ['mdast-util-from-markdown', 'mdast-util-gfm', 'micromark-extension-gfm'],
+}
 
 /** First-party public native packages: reachable at runtime but not third-party. */
 const FIRST_PARTY = new Set([
@@ -61,6 +70,8 @@ const LIBREOFFICE_PACKAGES = new Set([
   '@deepseek-ai/libreoffice-kit-darwin-x64',
   '@deepseek-ai/libreoffice-kit-win32-arm64',
   '@deepseek-ai/libreoffice-kit-win32-x64',
+  '@deepseek-ai/libreoffice-kit-linux-arm64-glibc',
+  '@deepseek-ai/libreoffice-kit-linux-x64-glibc',
 ])
 
 /**
@@ -104,6 +115,7 @@ const PYTHON_METADATA: Record<string, { license: string; repo: string; role?: st
   openpyxl: { license: 'MIT', repo: 'https://foss.heptapod.net/openpyxl/openpyxl' },
   pandas: { license: 'BSD-3-Clause', repo: 'https://github.com/pandas-dev/pandas' },
   pillow: { license: 'MIT-CMU', repo: 'https://github.com/python-pillow/Pillow' },
+  pypdf: { license: 'BSD-3-Clause', repo: 'https://github.com/py-pdf/pypdf' },
   'python-dateutil': { license: 'Apache-2.0 OR BSD-3-Clause', repo: 'https://github.com/dateutil/dateutil' },
   'python-docx': { license: 'MIT', repo: 'https://github.com/python-openxml/python-docx' },
   'python-pptx': { license: 'MIT', repo: 'https://github.com/scanny/python-pptx' },
@@ -128,12 +140,19 @@ export interface Manifest {
   peerDependencies?: Record<string, string>
 }
 
+/**
+ * Dependency specifiers that name source in this repository instead of a registry package: a workspace member,
+ * or a directory that pnpm links in place. Third-party source kept in the repository is disclosed from the
+ * vendored manifest tables.
+ */
+const REPOSITORY_SOURCE_SPECIFIER = /^(?:workspace|link):/
+
 /** One disclosed external npm dependency. */
 interface ExternalDep {
   name: string
   license: string
   repo: string
-  /** True when some shipped workspace consumer reaches it through runtime dependency edges. */
+  /** True when a shipped workspace consumer installs it at runtime or embeds its implementation. */
   runtime: boolean
 }
 
@@ -387,6 +406,7 @@ function normalizeRepo(raw: string | undefined): string | undefined {
   let url = raw
     .replace(/^git\+ssh:\/\/git@/, 'https://')
     .replace(/^git\+/, '')
+    .replace(/^git@([^:]+):/, 'https://$1/')
     .replace(/^git:\/\//, 'https://')
     .replace(/^github:/, 'https://github.com/')
     .replace(/\.git$/, '')
@@ -396,7 +416,7 @@ function normalizeRepo(raw: string | undefined): string | undefined {
 
 /**
  * Direct npm dependencies distributed through installed runtime libraries or
- * browser builds. Tooling declarations alone do not imply distribution.
+ * embedded in Host and browser bundles. Tooling declarations alone do not imply distribution.
  */
 function collectNpmDeps(manifests: Map<string, Manifest>, names: Set<string>, browser: ReadonlySet<string>): ExternalDep[] {
   return [...tierExternalDeps(manifests, names, browser)]
@@ -406,7 +426,9 @@ function collectNpmDeps(manifests: Map<string, Manifest>, names: Set<string>, br
 }
 
 /**
- * Tier every external dependency the workspace declares.
+ * Tier every external dependency the workspace declares, including named Host embeddings. A dependency that
+ * names a workspace member, or that a `workspace:` or `link:` specifier resolves inside this repository, is
+ * not external.
  * @param manifests - workspace manifests keyed by repository-relative path.
  * @param names - every workspace package name, which never counts as external.
  * @param browser - Direct third-party packages resolved by the browser builds.
@@ -420,10 +442,17 @@ export function tierExternalDeps(
   tiers.set('tsx', true)
   for (const [path, manifest] of manifests) {
     const devOnly = DEV_ONLY_AREAS.some(area => (area.endsWith('/') ? path.startsWith(area) : path === area))
+    const hostBundled = manifest.name === undefined ? [] : HOST_BUNDLED_DEPENDENCIES[manifest.name] ?? []
+    for (const dependency of hostBundled) {
+      if (!ALL_KINDS.some(kind => Object.hasOwn(manifest[kind] ?? {}, dependency))) {
+        throw new Error(`gen-third-party-notices: ${manifest.name} embeds ${dependency} but does not declare it`)
+      }
+    }
     for (const kind of ALL_KINDS) {
       for (const [dep, range] of Object.entries(manifest[kind] ?? {})) {
-        if (names.has(dep) || range.startsWith('workspace:')) continue
-        const runtime = browser.has(dep) || !devOnly && (RUNTIME_KINDS as readonly string[]).includes(kind)
+        if (names.has(dep) || REPOSITORY_SOURCE_SPECIFIER.test(range)) continue
+        const runtime = browser.has(dep) || hostBundled.includes(dep)
+          || !devOnly && (RUNTIME_KINDS as readonly string[]).includes(kind)
         tiers.set(dep, (tiers.get(dep) ?? false) || runtime)
       }
     }
@@ -434,60 +463,91 @@ export function tierExternalDeps(
   return tiers
 }
 
-/** A vendored package row parsed out of the `vendor/README.md` manifest table. */
+/** A vendored package row parsed out of a vendored-tree manifest table (`vendor/README.md`, `vendor/im/README.md`). */
 export interface VendoredRow {
   npmName: string
-  /** The name this package carries upstream; MIT attribution names the fork's origin, not our scope. */
-  upstreamName: string
-  upstream: string
+  /**
+   * The name this package carries upstream; MIT attribution names the fork's origin, not our scope. Absent for a
+   * package authored in this repository.
+   */
+  upstreamName?: string
+  /** The upstream project of a forked package; absent when the package was written here. */
+  upstream?: string
 }
 
+/** A forked package: `| `dir/` | `npm` | `upstream` | version | https://… | `commit` |`. */
+const FORKED_ROW = new RegExp(String.raw`^\| \x60\S+\/\x60 \| \x60([^\x60]+)\x60 \| \x60([^\x60]+)\x60 \| \S+ \| `
+  + String.raw`(https:\/\/\S+?)(?: \([^)]*\))? \| \x60[0-9a-f]+\x60 \|$`)
+
+/** A package authored in this repository: `| `dir/` | `npm` | — | version | none: … | — |`. */
+const AUTHORED_ROW = /^\| `\S+\/` \| `([^`]+)` \| — \| \S+ \| none:[^|]*\| — \|$/u
+
 /**
- * Parse the vendored-package manifest table out of `vendor/README.md`.
- * @param text - the complete `vendor/README.md` contents.
+ * Parse the vendored-package manifest table out of a vendored-tree README.
+ *
+ * Two row shapes count: a fork names its upstream project and the commit it came from, while a package written
+ * in this repository names neither (`—`) and states that in its source column.
+ *
+ * @param text - the complete README contents.
  * @returns one row per manifest-table entry, in table order.
  */
 export function parseVendoredRows(text: string): VendoredRow[] {
   const rows: VendoredRow[] = []
   for (const line of text.split('\n')) {
-    const match = new RegExp(String.raw`^\| \x60\S+\/\x60 \| \x60([^\x60]+)\x60 \| \x60([^\x60]+)\x60 \| \S+ \| `
-      + String.raw`(https:\/\/\S+?)(?: \([^)]*\))? \| \x60[0-9a-f]+\x60 \|$`).exec(line)
-    if (match === null) continue
-    const [, npmName, upstreamName, upstream] = match
-    if (npmName === undefined || upstreamName === undefined || upstream === undefined) continue
-    rows.push({ npmName, upstreamName, upstream })
+    const forked = FORKED_ROW.exec(line)
+    if (forked !== null) {
+      const [, npmName, upstreamName, upstream] = forked
+      if (npmName === undefined || upstreamName === undefined || upstream === undefined) continue
+      rows.push({ npmName, upstreamName, upstream })
+      continue
+    }
+    const authored = AUTHORED_ROW.exec(line)?.[1]
+    if (authored !== undefined) rows.push({ npmName: authored })
   }
   return rows
 }
 
 /**
- * Parse the vendored manifest table and confirm it accounts for every vendored
- * directory. The `vendor/` tree — not the table — is the set that must be
- * disclosed, so a row that stops matching the table format is a hard error
- * rather than a package that quietly vanishes from the notices.
+ * The vendored package trees: each subdirectory holding a `package.json` is one
+ * package, listed in the manifest table of the tree's README. `vendor/im` has
+ * no manifest of its own, so it is a tree, not a package of `vendor/`.
+ */
+export const VENDORED_TREES = [
+  { directory: 'vendor', readme: 'vendor/README.md' },
+  { directory: 'vendor/im', readme: 'vendor/im/README.md' },
+] as const
+
+/**
+ * Parse the vendored manifest tables and confirm they account for every
+ * vendored directory. The vendored trees — not the tables — are the set that
+ * must be disclosed, so a row that stops matching the table format is a hard
+ * error rather than a package that quietly vanishes from the notices.
  */
 function collectVendored(): (VendoredRow & { sourceDirectory: string })[] {
-  const rows = parseVendoredRows(readFileSync(resolve(root, 'vendor/README.md'), 'utf8'))
-  const onDisk = new Map<string, string>()
-  for (const entry of readdirSync(resolve(root, 'vendor'), { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const manifest = readManifest(`vendor/${entry.name}/package.json`)
-    if (manifest.name !== undefined) onDisk.set(manifest.name, entry.name)
-  }
-
-  const parsed = new Set(rows.map(row => row.npmName))
-  const missing = [...onDisk.keys()].filter(name => !parsed.has(name))
-  if (missing.length > 0) {
-    throw new Error(`gen-third-party-notices: vendor/README.md has no manifest-table row for ${missing.join(', ')}; its table format changed or the sync is incomplete.`)
-  }
-  return rows.map((row) => {
-    const dir = onDisk.get(row.npmName)
-    if (dir === undefined) throw new Error(`gen-third-party-notices: vendored package ${row.npmName} from vendor/README.md has no vendor/ directory.`)
-    const license = readManifest(`vendor/${dir}/package.json`).license
-    if (license !== 'MIT') {
-      throw new Error(`gen-third-party-notices: vendored ${row.npmName} declares license ${JSON.stringify(license)}; the vendored section assumes MIT throughout.`)
+  return VENDORED_TREES.flatMap(({ directory, readme }) => {
+    const rows = parseVendoredRows(readFileSync(resolve(root, readme), 'utf8'))
+    const onDisk = new Map<string, string>()
+    for (const entry of readdirSync(resolve(root, directory), { withFileTypes: true })) {
+      // A tree directory or an ignored leftover such as `lib/` of a moved package has no manifest.
+      if (!entry.isDirectory() || !existsSync(resolve(root, directory, entry.name, 'package.json'))) continue
+      const manifest = readManifest(`${directory}/${entry.name}/package.json`)
+      if (manifest.name !== undefined) onDisk.set(manifest.name, entry.name)
     }
-    return { ...row, sourceDirectory: `vendor/${dir}` }
+
+    const parsed = new Set(rows.map(row => row.npmName))
+    const missing = [...onDisk.keys()].filter(name => !parsed.has(name))
+    if (missing.length > 0) {
+      throw new Error(`gen-third-party-notices: ${readme} has no manifest-table row for ${missing.join(', ')}; its table format changed or the sync is incomplete.`)
+    }
+    return rows.map((row) => {
+      const dir = onDisk.get(row.npmName)
+      if (dir === undefined) throw new Error(`gen-third-party-notices: vendored package ${row.npmName} from ${readme} has no ${directory}/ directory.`)
+      const license = readManifest(`${directory}/${dir}/package.json`).license
+      if (license !== 'MIT') {
+        throw new Error(`gen-third-party-notices: vendored ${row.npmName} declares license ${JSON.stringify(license)}; the vendored section assumes MIT throughout.`)
+      }
+      return { ...row, sourceDirectory: `${directory}/${dir}` }
+    })
   })
 }
 
@@ -743,6 +803,8 @@ ${rows.join('\n')}
  */
 export async function render(): Promise<string> {
   const browser = await browserBundledExternals(root)
+  // The Inspector's Host build hook compiles this standalone frontend outside the Client bundle graph.
+  browser.add('chrome-devtools-frontend')
   // The linked-manifest cache is keyed by name only, so it must not outlive
   // the manifests map it was resolved from; render() owns that single load.
   workspaceLinkedManifestCache.clear()
@@ -772,39 +834,44 @@ export async function render(): Promise<string> {
 
 DeepSeek Harness is licensed under [MIT](LICENSE). It depends on the third-party software listed below. Each project remains under its own license; nothing in this file changes those terms.
 
-This file lists **direct** dependencies declared by the workspace, the explicitly disclosed official Claude Code platform payload closure, and the Bundled Python distributions. It is generated by \`scripts/gen-third-party-notices.ts\`: a pre-commit hook regenerates it whenever a staged file changes one of its inputs, and \`scripts/gen-third-party-notices.spec.ts\` asserts in the test lane that the committed bytes match. Deleting a manifest runs no hook, so that case is caught by the assertion instead. Run \`pnpm run verify-third-party-notices\` for the standalone check.
+This file lists **direct** dependencies declared by the workspace, the explicitly disclosed official Claude Code platform payload closure, and the Bundled Python distributions. It is generated by \`scripts/gen-third-party-notices.ts\`, and \`scripts/gen-third-party-notices.spec.ts\` asserts in the test lane that the committed bytes match. Run \`pnpm run gen-third-party-notices\` after changing one of its inputs, or \`pnpm run verify-third-party-notices\` for the standalone check.
 
 The complete npm transitive closure, including the Landlock launcher workspace, is recorded with exact pinned versions in [\`pnpm-lock.yaml\`](pnpm-lock.yaml) — inspect it with \`pnpm licenses list\`. The Python SDK closure is recorded separately in [\`python/sdk/uv.lock\`](python/sdk/uv.lock).
 
-## Vendored source (\`vendor/\`)
+## Vendored source (\`vendor/\`, \`vendor/im/\`)
 
-The Cordis framework and its foundation libraries are source-vendored into this repository rather than consumed from npm, and republished under the \`@deepseek-ai\` scope. All are MIT-licensed; each directory preserves its upstream \`LICENSE\` file. Exact upstream commits and local modifications are recorded in [\`vendor/README.md\`](vendor/README.md).
+The Cordis framework and its foundation libraries are source-vendored into this repository rather than consumed from npm, and republished under the \`@deepseek-ai\` scope. All are MIT-licensed; each directory preserves its upstream \`LICENSE\` file. Exact upstream commits and local modifications are recorded in [\`vendor/README.md\`](vendor/README.md) and, for the IM packages derived from Satori, [\`vendor/im/README.md\`](vendor/im/README.md).
 
 | Package | Upstream name | Source | License |
 | --- | --- | --- | --- |
-${vendored.map(row => `| \`${row.npmName}\` | \`${row.upstreamName}\` | [${row.sourceDirectory}](${row.sourceDirectory}/) | MIT |`).join('\n')}
+${vendored.map(row => `| \`${row.npmName}\` | ${row.upstreamName === undefined ? '—' : `\`${row.upstreamName}\``} | [${row.sourceDirectory}](${row.sourceDirectory}/) | MIT |`).join('\n')}
 
 ## Runtime npm dependencies
 
-External packages installed for runtime use or distributed inside the prebuilt browser artifacts. Browser inputs are resolved through the shipping tsdown and Vite configurations, independently of npm dependency sections. The tier covers every plugin a user can mount from \`cordis.yml\` — not only what the \`dsh\` CLI, Web UI, and Python SDK runtime load by default.
+External packages installed for runtime use or embedded in distributed Host or browser artifacts. Browser inputs are resolved through the shipping tsdown and Vite configurations, independently of npm dependency sections. Host embedding declarations identify the distributing package and its embedded dependencies. The tier covers every plugin a user can mount from \`cordis.yml\` — not only what the \`dsh\` CLI, Web UI, and Python SDK runtime load by default.
 
 ${renderNpmTable(runtimeDeps)}
 
 pnpm applies local patches to the following packages at install time, so shipped artifacts carry modified copies; each patch file is the complete record of the modification:
 
 ${patchedLines.join('\n')}
+
+## Chrome DevTools frontend
+
+The optional experimental Inspector distributes a locally compiled copy of [chrome-devtools-frontend ${DEVTOOLS_NPM_VERSION}](https://www.npmjs.com/package/chrome-devtools-frontend/v/${DEVTOOLS_NPM_VERSION}), from upstream revision [${DEVTOOLS_SOURCE_REVISION}](https://chromium.googlesource.com/devtools/devtools-frontend/+/${DEVTOOLS_SOURCE_REVISION}). The build includes the Chromium [BSD-3-Clause license](packages/experimental/inspector/assets/devtools/LICENSE) and the third-party license and notice files supplied by the npm source. The Chromium root license does not replace those dependencies' licenses.
+
 ${renderClaudeDistribution(claudeDistribution)}
 ${kitRuntime ? `
 ## LibreOffice conversion kit
 
-${[...LIBREOFFICE_PACKAGES].map(name => `\`${name}\``).join(', ')} declare MPL-2.0, which remains outside the permissive-license allowlist; the notices check accepts only these package identities at those terms. The [distribution decision](.agents/notes/implemented/architecture/2026-09-14-independent-libreoffice-kit.md) records the source obligations.
+${[...LIBREOFFICE_PACKAGES].map(name => `\`${name}\``).join(', ')} declare MPL-2.0, which remains outside the permissive-license allowlist; the notices check accepts only these package identities at those terms. The [archived distribution decision](.agents/notes/archived/architecture/2026-09-14-independent-libreoffice-kit.md) records the source obligations.
 
-The [kit repository](https://github.com/deepseek-harness/libreoffice-kit) supplies the corresponding LibreOffice source pin, modifications, build instructions, Node API, and artifact validation. Its engine packages retain their license and third-party notices; the Node API retains its MPL-2.0 declaration and NOTICE. Recipients must have access to those corresponding sources and notices.
+The [kit repository](https://github.com/deepseek-ai/dsh-libreoffice-kit) supplies the corresponding LibreOffice source pin, modifications, build instructions, Node API, and artifact validation. Its engine packages retain their license and third-party notices; the Node API retains its MPL-2.0 declaration and NOTICE. Recipients must have access to those corresponding sources and notices.
 ` : ''}
 
 ## Development-only npm dependencies
 
-External packages **directly declared** for development, tests, types, or tooling, without a runtime installation or browser-build relationship. A package here may still be pulled in transitively by a runtime dependency — \`pnpm-lock.yaml\` is the authority on that full closure.
+External packages **directly declared** for development, tests, types, or tooling, without a runtime installation or distribution inside a Host or browser bundle. A package here may still be pulled in transitively by a runtime dependency — \`pnpm-lock.yaml\` is the authority on that full closure.
 
 ${renderNpmTable(devDeps)}
 ${renderNonPermissiveNote(nonPermissiveDev)}

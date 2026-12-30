@@ -22,7 +22,7 @@ async function mounted(ctx: Context, config: object) {
 }
 
 it('shares Host preparation across observers and does not cancel work when observation ends', async () => {
-  const ctx = new Context(), base = ctx.plugin(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
+  const ctx = new Context(), base = ctx.use(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
   await base
   try {
     const service = ctx.get('speechToText')!, id = 'local' as SpeechProviderId
@@ -64,30 +64,30 @@ it('persists explicit provider and language changes through the profile and publ
     await speech.configure({ providerId: 'cloud' as SpeechProviderId })
     expect((await next).value).toMatchObject({ selection: { providerId: 'cloud', language: 'auto' } })
     await speech.configure({ language: 'en' })
-    expect(speech.snapshot().selection).toEqual({ providerId: 'cloud', language: 'en' })
+    expect(speech.snapshot().selection).toEqual({ mode: 'explicit', providerId: 'cloud', language: 'en' })
     expect(speech.resolve({ audio })).toMatchObject({ provider: { info: { id: 'cloud' } }, language: 'en' })
     expect(writes).toEqual([{ defaultProvider: 'cloud' }, { language: 'en' }])
     await expect(speech.configure({ providerId: 'missing' as SpeechProviderId })).rejects.toThrow('unavailable')
     await expect(speech.configure({ language: '' })).rejects.toThrow()
-    expect(speech.snapshot().selection).toEqual({ providerId: 'cloud', language: 'en' })
+    expect(speech.snapshot().selection).toEqual({ mode: 'explicit', providerId: 'cloud', language: 'en' })
   } finally { await ctx.fiber.dispose() }
 })
 
 it('refuses to configure without the settings service or a profile entry', async () => {
   const ctx = new Context()
   try {
-    await ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'auto' })
+    await ctx.use(SpeechToText, { defaultProvider: 'local', language: 'auto' })
     const speech = ctx.get('speechToText')!
     speech.register(provider('local'))
     await expect(speech.configure({ language: 'zh' })).rejects.toThrow('settings service')
     ctx.provide('settings', { update: vi.fn() } as never)
     await expect(speech.configure({ language: 'zh' })).rejects.toThrow('profile entry')
-    expect(speech.snapshot().selection).toEqual({ providerId: 'local', language: 'auto' })
+    expect(speech.snapshot().selection).toEqual({ mode: 'explicit', providerId: 'local', language: 'auto' })
   } finally { await ctx.fiber.dispose() }
 })
 
 it('ends waiting observers and rejects registration after service disposal', async () => {
-  const ctx = new Context(), base = ctx.plugin(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
+  const ctx = new Context(), base = ctx.use(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
   await base
   const service = ctx.get('speechToText')!, stream = service.follow(new AbortController().signal)[Symbol.asyncIterator]()
   await stream.next()
@@ -100,7 +100,7 @@ it('ends waiting observers and rejects registration after service disposal', asy
 describe('speech providers', () => {
   it('resolves composition defaults and explicit provider choices without fallback', async () => {
     const ctx = new Context()
-    const base = ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'zh' })
+    const base = ctx.use(SpeechToText, { defaultProvider: 'local', language: 'zh' })
     await base
     const service = ctx.get('speechToText')!
     const a = provider('local'), b = provider('cloud')
@@ -119,7 +119,7 @@ describe('speech providers', () => {
 
   it('withdraws a provider before joining accepted work and keeps a replacement registration', async () => {
     const ctx = new Context()
-    const base = ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'auto' })
+    const base = ctx.use(SpeechToText, { defaultProvider: 'local', language: 'auto' })
     await base
     const service = ctx.get('speechToText')!
     let enter!: () => void
@@ -144,7 +144,7 @@ describe('speech providers', () => {
 
   it('rejects pre-aborted and withdrawn queued work before the recognizer starts', async () => {
     const ctx = new Context()
-    const base = ctx.plugin(SpeechToText, { defaultProvider: 'local', language: 'auto' })
+    const base = ctx.use(SpeechToText, { defaultProvider: 'local', language: 'auto' })
     await base
     const service = ctx.get('speechToText')!
     let calls = 0
@@ -160,7 +160,7 @@ describe('speech providers', () => {
 
   it('removes a registration with its contributing fiber', async () => {
     const ctx = new Context()
-    const base = ctx.plugin(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
+    const base = ctx.use(SpeechToText, { defaultProvider: 'sensevoice-local', language: 'auto' })
     await base
     const fiber = ctx.inject(['speechToText'], (owner) => {
       owner.effect(() => owner.speechToText.register(provider('sensevoice-local')))
@@ -173,21 +173,23 @@ describe('speech providers', () => {
   })
 })
 
-it('rejects unsupported language selections before persistence or transcription', async () => {
+it('rejects language selections no provider lists before persistence or transcription', async () => {
   const ctx = new Context()
   try {
     const { speech, writes } = await mounted(ctx, { defaultProvider: 'local', language: 'auto' })
     const transcribe = vi.fn(async () => result)
     speech.register(provider('local', transcribe))
     const cloud = provider('cloud', transcribe)
-    speech.register({ ...cloud, info: { ...cloud.info, languages: ['fr'] } })
-    await expect(speech.configure({ language: 'fr' })).rejects.toThrow('does not support language')
-    await expect(speech.configure({ providerId: cloud.info.id })).rejects.toThrow('does not support language')
+    speech.register({ ...cloud, info: { ...cloud.info, languages: ['auto', 'fr'] } })
+    await expect(speech.configure({ language: 'it' })).rejects.toThrow('No registered speech provider supports language: it')
     expect(writes).toEqual([])
-    expect(() => speech.resolve({ audio, language: 'fr' })).toThrow('does not support language')
+    expect(() => speech.resolve({ audio, language: 'it' })).toThrow('No registered speech provider supports language: it')
     expect(transcribe).not.toHaveBeenCalled()
-    await speech.configure({ providerId: cloud.info.id, language: 'fr' })
-    expect(speech.resolve({ audio })).toMatchObject({ provider: { info: { id: 'cloud', languages: ['fr'] } }, language: 'fr' })
+    await speech.configure({ language: 'fr' })
+    expect(speech.resolve({ audio })).toMatchObject({ provider: { info: { id: 'local' } }, language: 'auto' })
+    await speech.configure({ providerId: cloud.info.id })
+    expect(speech.resolve({ audio })).toMatchObject({ provider: { info: { id: 'cloud' } }, language: 'fr' })
+    expect(writes).toEqual([{ language: 'fr' }, { defaultProvider: 'cloud' }])
   } finally { await ctx.fiber.dispose() }
 })
 

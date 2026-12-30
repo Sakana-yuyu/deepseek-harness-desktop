@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { runInNewContext } from 'node:vm'
 import * as yaml from 'js-yaml'
 import { describe, expect, it } from 'vitest'
+import { BUILD_BACKED_NODE_COMPAT_VERSION } from './run-gates.ts'
 
 interface Step {
   name?: string
@@ -19,12 +20,20 @@ interface CompatibilityJob {
   'runs-on': string
   if: string
   env: Record<string, string>
-  strategy: { 'fail-fast': boolean; matrix: { include: Array<{ node: string | number; name: string; runner: string; gate_concurrency: string }> } }
+  strategy: {
+    'fail-fast': boolean
+    'max-parallel': number
+    matrix: { include: Array<{ node: string | number; name: string; runner: string; gate_concurrency: string; build: string }> }
+  }
   steps: Step[]
 }
 
 const workflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/workflows/ci.yml'), 'utf8')) as {
-  jobs: { 'node-compat': CompatibilityJob; 'python-sdk': { 'runs-on': string } }
+  jobs: { 'node-compat': CompatibilityJob }
+}
+// Python keeps its own required verdict in ci-python.yml.
+const pythonWorkflow = yaml.load(readFileSync(resolve(import.meta.dirname, '../.github/workflows/ci-python.yml'), 'utf8')) as {
+  jobs: { 'python-sdk': { 'runs-on': string } }
 }
 const job = workflow.jobs['node-compat']
 const labels = ['self-hosted', 'linux', 'x64', 'vm-backup']
@@ -42,6 +51,7 @@ function route(options: { mode?: string; author?: string; repository?: string; f
   return evaluate(job['runs-on'], {
     vars: { DSH_CI_FAILOVER_LINUX: options.mode ?? 'selfhosted' },
     github: {
+      event_name: 'pull_request',
       repository: 'deepseek-harness/deepseek-harness',
       actor: options.actor ?? 'maintainer',
       event: { pull_request: {
@@ -54,6 +64,16 @@ function route(options: { mode?: string; author?: string; repository?: string; f
 }
 
 describe('Node compatibility self-hosted routing', () => {
+  it('runs the build-backed compatibility floor release and declares it for installed CLI users', () => {
+    expect(job.strategy.matrix.include.filter(entry => String(entry.node) === BUILD_BACKED_NODE_COMPAT_VERSION)).toHaveLength(1)
+    expect(job.strategy.matrix.include.filter(entry => entry.build === '1').map(entry => String(entry.node))).toEqual([BUILD_BACKED_NODE_COMPAT_VERSION])
+    expect(job.env.DSH_NODE_COMPAT_BUILD).toBe('${{ matrix.build }}')
+    for (const manifest of ['package.json', 'apps/cli/package.json']) {
+      const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', manifest), 'utf8')) as { engines: { node: string } }
+      expect(pkg.engines.node).toBe(`^${BUILD_BACKED_NODE_COMPAT_VERSION} || >=26.13.1`)
+    }
+  })
+
   it('uses the Linux pool only for opted-in repository-owned PRs', () => {
     expect(route()).toEqual(labels)
     for (const mode of ['', 'hosted', 'unexpected']) expect(route({ mode })).toBe('ubuntu-latest')
@@ -67,22 +87,35 @@ describe('Node compatibility self-hosted routing', () => {
     expect(route({ repository: '' })).toBe('ubuntu-latest')
   })
 
-  it('preserves all three required version jobs and their concurrency', () => {
-    expect(job.if).toBe("github.event_name == 'pull_request'")
+  it('admits a master push to the persistent pool only during Linux failover', () => {
+    for (const [ref, mode, expected] of [
+      ['refs/heads/master', 'selfhosted', labels],
+      ['refs/heads/master', '', 'ubuntu-latest'],
+      ['refs/heads/topic', 'selfhosted', 'ubuntu-latest'],
+    ] as const) {
+      expect(evaluate(job['runs-on'], {
+        github: { event_name: 'push', ref, event: {} },
+        vars: { DSH_CI_FAILOVER_LINUX: mode },
+        matrix: { runner: 'ubuntu-latest' },
+      })).toEqual(expected)
+    }
+  })
+
+  it('preserves the supported version jobs and their concurrency', () => {
     expect(job.strategy['fail-fast']).toBe(false)
+    expect(job.strategy['max-parallel']).toBe(2)
     expect(job.strategy.matrix.include).toEqual([
-      { node: '22.19', name: 'node 22.19', runner: 'ubuntu-latest', gate_concurrency: '1' },
-      { node: '24.9', name: 'node 24.9', runner: 'ubuntu-latest', gate_concurrency: '1' },
-      { node: 26, name: 'node 26', runner: 'ubuntu-latest', gate_concurrency: '1' },
+      { node: '24.22.3', name: 'node 24.22.3', runner: 'ubuntu-latest', gate_concurrency: '1', build: '1' },
+      { node: 26, name: 'node 26', runner: 'ubuntu-latest', gate_concurrency: '1', build: '' },
     ])
     expect(job.env.DSH_GATE_CONCURRENCY).toBe('${{ matrix.gate_concurrency }}')
     expect(job.steps.map(step => step.run)).toContain('pnpm run check:node-compat')
     expect(job.steps.map(step => step.run)).toContain('pnpm exec vitest run packages/boot/app-boot/tests/loader-shape.compat.spec.ts')
-    expect(workflow.jobs['python-sdk']['runs-on']).toBe('ubuntu-latest')
+    expect(pythonWorkflow.jobs['python-sdk']['runs-on']).toBe('ubuntu-latest')
   })
 
   it('isolates version installs and enables hosted package caching only on hosted runners', () => {
-    const setup = job.steps.find(step => step.uses === 'actions/setup-node@v6')!
+    const setup = job.steps.find(step => step.uses === 'actions/setup-node@v7.0.0')!
     expect(setup.env).toEqual({
       NODE_OPTIONS: "${{ runner.environment == 'self-hosted' && '--import=./scripts/ci-compatible-toolcache.mjs' || '' }}",
     })
@@ -96,11 +129,15 @@ describe('Node compatibility self-hosted routing', () => {
       )
     }
     expect(job.steps[0]?.with).toEqual({ 'persist-credentials': false })
-    expect(job.steps.some(step => step.uses?.startsWith('actions/cache/'))).toBe(false)
+    // The verified bubblewrap archive is the one remote cache this job restores
+    // and saves; it must stay excluded from the persistent self-hosted pool.
+    const remoteCaches = job.steps.filter(step => step.uses?.startsWith('actions/cache/'))
+    expect(remoteCaches.length).toBeGreaterThan(0)
+    for (const step of remoteCaches) expect(step.if).toContain("vars.DSH_CI_FAILOVER_LINUX != 'selfhosted'")
   })
 
   it('overrides runner exports inside setup-node without affecting later Node processes', () => {
-    const setup = job.steps.find(step => step.uses === 'actions/setup-node@v6')!
+    const setup = job.steps.find(step => step.uses === 'actions/setup-node@v7.0.0')!
     const nodeOptions = evaluate(setup.env!.NODE_OPTIONS!, { runner: { environment: 'self-hosted' } }) as string
     const root = mkdtempSync(join(tmpdir(), 'ci-compatible preload-'))
     try {
@@ -133,8 +170,8 @@ describe('Node compatibility self-hosted routing', () => {
     const step = job.steps.find(candidate => candidate.name === 'Verify isolated Node installation')!
     expect(step.if).toBe("runner.environment == 'self-hosted'")
     for (const [executable, status] of [
-      ['/runner temp/node-compat-toolcache/node/24.9.0/x64/bin/node', 0],
-      ['/shared/toolcache/node/24.9.0/x64/bin/node', 1],
+      ['/runner temp/node-compat-toolcache/node/24.22.3/x64/bin/node', 0],
+      ['/shared/toolcache/node/24.22.3/x64/bin/node', 1],
       ['/runner temp/node-compat-toolcache-other/node', 1],
     ] as const) {
       const child = spawnSync('bash', ['-e', '-u', '-o', 'pipefail', '-c', 'node() { printf "%s" "$TEST_EXECUTABLE"; }; ' + step.run!], {
@@ -150,7 +187,7 @@ describe('Node compatibility self-hosted routing', () => {
     const index = job.steps.findIndex(step => step.name === 'Isolate compatibility caches')
     const step = job.steps[index]!
     expect(index).toBeGreaterThan(0)
-    expect(index).toBeLessThan(job.steps.findIndex(candidate => candidate.uses === 'pnpm/action-setup@v4'))
+    expect(index).toBeLessThan(job.steps.findIndex(candidate => candidate.uses === 'pnpm/action-setup@v5.0.0'))
     expect(step.if).toBe("runner.environment == 'self-hosted'")
     const root = mkdtempSync(join(tmpdir(), 'ci-compatible-selfhosted-'))
     try {

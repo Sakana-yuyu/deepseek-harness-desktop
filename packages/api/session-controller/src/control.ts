@@ -5,11 +5,11 @@ import { Deque } from '@deepseek-ai/dsh-deque'
 import type {
   Session, SessionId,
 } from '@deepseek-ai/dsh-session'
-import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
   SessionProjectionBaseline,
+  SessionProjectionUpdate,
   SessionProjectionValues,
 } from './types.ts'
 
@@ -19,13 +19,13 @@ export class SessionControlController {
 
   /** @param ctx - Host context carrying live Agent and projection services. */
   constructor(private readonly ctx: Context) {
-    ctx.sessionProjections.onChanged((session, key, value, seq) => {
+    ctx.sessionProjections.onEventChanged((session, changes, seq) => {
       this.broadcast({
         type: 'projection',
         sessionId: session.id,
-        key,
-        value: value as JsonValue,
         seq,
+        // Every projection definition validates its value before change publication.
+        changes: changes as SessionProjectionUpdate['changes'],
       })
     })
     ctx.effect(() => () => {
@@ -64,7 +64,9 @@ export class SessionControlController {
   ): Readonly<Record<SessionId, SessionProjectionBaseline>> {
     const blocks = Object.create(null) as Record<SessionId, SessionProjectionBaseline>
     for (const session of sessions) {
-      const snapshot = this.ctx.sessionProjections.snapshot(session)
+      const snapshot = this.ctx.sessionProjections.getProjections(session)
+      // A unit stopped by a failed transition fails the baseline as its own fold did.
+      if ('error' in snapshot) throw snapshot.error
       blocks[session.id] = {
         asOfSeq: snapshot.asOfSeq,
         // Every projection definition validates its value before snapshot publication.

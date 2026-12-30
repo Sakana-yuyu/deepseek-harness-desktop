@@ -2,24 +2,45 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/desktop/tests/README.md
-/desktop-local-update-verification:
-  en: 194f1f0f1ca90743
-  zh: 773ca28e04c8911f
-/desktop-local-update-verification/summary:
-  en: 94559f431b0b2151
-  zh: 1a22166a2bc59686
-/desktop-local-update-verification/table-of-contents:
-  en: a5edee063916cd27
-  zh: 7a5286350ff09e58
-/desktop-local-update-verification/native-overlay-visibility:
-  en: cff2c259a195bb57
-  zh: fa03ff3fdc32a346
-/desktop-local-update-verification/manual-walkthrough:
-  en: c4b4ee8763d8464a
-  zh: ee2159bc08966592
-/desktop-local-update-verification/evidence:
-  en: 331a6709d0f7d03f
-  zh: 98499192ef9d3a81
-/desktop-local-update-verification/open-verification:
-  en: 20e9ea47acb1ff50
-  zh: acce24b56d57e12c
+/desktop-local-verification:
+  en: 5056a9b4d24c1880
+  zh: 4d0c9d8e5f69d153
+/desktop-local-verification/summary:
+  en: 326e06f0021f4736
+  zh: ef796378d5bba6d4
+/desktop-local-verification/table-of-contents:
+  en: c3e2912b8e4bba4c
+  zh: e4165cc2870db381
+/desktop-local-verification/fault-report-verification:
+  en: a418eb04ce93b1ee
+  zh: 1ec04872a66ce1b7
+/desktop-local-verification/update-dialog-themes:
+  en: d086c3b38ce623f1
+  zh: 8327c31092f5f174
+/desktop-local-verification/native-overlay-visibility:
+  en: 6f4de4503748f3e2
+  zh: 648370375f16e463
+/desktop-local-verification/manual-walkthrough:
+  en: 149360345ba98ae9
+  zh: af8d878aa17e9014
+/desktop-local-verification/manual-installed-upgrade-testing:
+  en: a44d7f5760689065
+  zh: 5b569ab806b880f0
+/desktop-local-verification/manual-installed-upgrade-testing/prepare-the-run:
+  en: 72c20aa4d2061fb8
+  zh: f01b5739e006ad58
+/desktop-local-verification/manual-installed-upgrade-testing/point-the-application-at-a-local-feed:
+  en: f6c521faa3893a1b
+  zh: 4d98dd8eef00e2b2
+/desktop-local-verification/manual-installed-upgrade-testing/exercise-the-affected-behavior:
+  en: 9c930895a6f4e384
+  zh: 4178b3af0d3628ba
+/desktop-local-verification/manual-installed-upgrade-testing/record-results-and-restore-the-environment:
+  en: 95ae2b077c7b62fb
+  zh: 354a0b9d6c0cea88
+/desktop-local-verification/evidence:
+  en: 046f584f4a035af7
+  zh: 91016915ad75ddc9
+/desktop-local-verification/open-verification:
+  en: b6561846d41c9c4e
+  zh: 60571ed0ceb82b90

@@ -1,18 +1,14 @@
 /**
- * Headless popupSelect shell state: one controller per client
- * session, owned by CommandUiRuntime's per-session map and torn down by the
- * session scope disposer. The shell is a transient layer (never in the input
- * state machine): it loads options once, filters them locally against the
- * shell's own search text, and settles a selection through the context
- * captured at open time. Draft consumption and composer focus are injected
- * callbacks — the session wiring dispatches the consume-token event (the
- * Input side owns the span/bare-token CAS guard) and focuses the composer;
- * the controller never touches the input machine.
+ * Holds a transient picker per Session. Settle against the context captured on open and let the composer
+ * validate the draft before consuming the command token.
+ * @see [Kinds and decorations](../../README.md#kinds-and-decorations)
  */
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { TokenSpan } from '@deepseek-ai/dsh-client-ui-input-trigger/client'
-import type { SelectOption } from './contract.ts'
+import type { TokenSpan } from '@deepseek-ai/dsh-client-input-trigger/client'
+import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
+import type { PopupSearchLabels, PopupSelectSpec, SelectOption } from '@deepseek-ai/dsh-client-commands/client'
+import { groupOptions } from './option-groups.ts'
 
 /**
  * The command token segment snapshotted at shell-open time, replayed to the
@@ -31,9 +27,11 @@ export type TokenSegment =
  * session wiring passes its session projection; the controller only carries
  * it from open() to the callbacks).
  */
-export interface PopupSpec<TCtx> {
+export interface PopupSpec<TCtx> extends Pick<PopupSelectSpec, 'searchLabels'> {
   /** Load the option rows once per open (retry after failure reuses the same signal). */
   options(context: TCtx, signal: AbortSignal): Promise<readonly SelectOption[]>
+  /** Optional external confirmation gate run before `onSelect`. */
+  confirm?(option: SelectOption, context: TCtx, signal: AbortSignal): boolean | Promise<boolean>
   /** Settle the picked option against the open-time context. */
   onSelect(option: SelectOption, context: TCtx): void | Promise<void>
 }
@@ -63,6 +61,8 @@ export interface PopupState {
   readonly options: readonly SelectOption[]
   /** Local filter text over the loaded options. */
   readonly search: string
+  /** Command-owned copy for this opening; null uses generic shell labels. */
+  readonly searchLabels: PopupSearchLabels | null
   /**
    * Highlight index into the filtered row list: 0 until options land; afterwards
    * the row the loaded list marks as the current value
@@ -81,21 +81,20 @@ export interface PopupState {
 }
 
 const CLOSED: PopupState = {
-  open: false, command: null, status: 'pending', options: [], search: '', active: 0,
+  open: false, command: null, status: 'pending', options: [], search: '', searchLabels: null, active: 0,
   submitting: false, confirming: null, acknowledged: false, error: null,
 }
 
 /**
- * Filter option rows against the shell's local search text (case-insensitive
- * substring over label and detail; blank search keeps every row).
+ * Filter and rank rows within each group: labels match fuzzily, details as substrings.
+ * Blank search keeps every row; groups keep their order.
  * @param options - the loaded rows.
  * @param search - the shell's search text.
- * @returns the rows the shell shows and highlights over.
+ * @returns the original option objects in the order shown and used for selection.
  */
 export function filterOptions(options: readonly SelectOption[], search: string): readonly SelectOption[] {
-  const query = search.trim().toLowerCase()
-  if (query === '') return options
-  return options.filter(o => o.label.toLowerCase().includes(query) || (o.detail?.toLowerCase().includes(query) ?? false))
+  return groupOptions(options).flatMap(group =>
+    new TextSearchIndex(group.rows, option => ({ fuzzy: [option.label], substring: [option.detail] })).search(search))
 }
 
 /**
@@ -152,10 +151,11 @@ export class PopupSelectController<TCtx = unknown> {
    * @param segment - open-time token segment snapshot for post-select consumption.
    */
   open(command: string, spec: PopupSpec<TCtx>, context: TCtx, segment: TokenSegment): void {
+    const searchLabels = spec.searchLabels?.() ?? null
     this.binding?.abort.abort()
     const binding: OpenBinding<TCtx> = { command, spec, context, segment, abort: new AbortController() }
     this.binding = binding
-    this.state.set({ ...CLOSED, open: true, command })
+    this.state.set({ ...CLOSED, open: true, command, searchLabels })
     this.load(binding)
   }
 
@@ -242,6 +242,28 @@ export class PopupSelectController<TCtx = unknown> {
       this.state.set({ ...s, confirming: option, acknowledged: false, error: null })
       return
     }
+    if (binding.spec.confirm !== undefined) {
+      let confirmed: boolean
+      try {
+        const decision = binding.spec.confirm(option, binding.context, binding.abort.signal)
+        if (typeof decision === 'boolean') {
+          confirmed = decision
+        } else {
+          this.state.set({ ...s, confirming: option, acknowledged: false, error: null })
+          confirmed = await decision
+        }
+      } catch (error) {
+        console.error(`[ui-commands] popupSelect confirm failed for /${binding.command}:`, error)
+        if (this.binding !== binding) return
+        this.state.set({ ...this.state.getSnapshot(), confirming: null, acknowledged: false, error: errorText(error) })
+        return
+      }
+      if (this.binding !== binding) return
+      if (!confirmed) {
+        this.state.set({ ...this.state.getSnapshot(), confirming: null, acknowledged: false })
+        return
+      }
+    }
     await this.settle(binding, option)
   }
 
@@ -251,14 +273,14 @@ export class PopupSelectController<TCtx = unknown> {
    */
   acknowledge(acknowledged: boolean): void {
     const s = this.state.getSnapshot()
-    if (!s.open || s.submitting || s.confirming === null || s.acknowledged === acknowledged) return
+    if (!s.open || s.submitting || s.confirming?.confirmation === undefined || s.acknowledged === acknowledged) return
     this.state.set({ ...s, acknowledged })
   }
 
   /** Cancel only the risk gate and return to the still-open option picker. */
   cancelConfirmation(): void {
     const s = this.state.getSnapshot()
-    if (!s.open || s.submitting || s.confirming === null) return
+    if (!s.open || s.submitting || s.confirming?.confirmation === undefined) return
     this.state.set({ ...s, confirming: null, acknowledged: false })
   }
 
@@ -266,7 +288,7 @@ export class PopupSelectController<TCtx = unknown> {
   async confirm(): Promise<void> {
     const binding = this.binding
     const s = this.state.getSnapshot()
-    if (binding === null || !s.open || s.submitting || s.confirming === null || !s.acknowledged) return
+    if (binding === null || !s.open || s.submitting || s.confirming?.confirmation === undefined || !s.acknowledged) return
     await this.settle(binding, s.confirming)
   }
 

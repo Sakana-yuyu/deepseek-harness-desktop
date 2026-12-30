@@ -1,14 +1,7 @@
 /**
- * `@earendil-works/pi-ai` stub, including its `/providers/all` and `/api/*.lazy`
- * subpaths. The package is Node-only (no `require`/`browser` conditions, Node
- * builtins plus five cloud SDKs in its transport layer) and `llm-pi-ai` imports it
- * statically at module scope, so the row cannot mount without it.
- *
- * Every symbol `llm-pi-ai` imports by name is present: a missing CommonJS symbol
- * would surface as `undefined` at call time instead of a link error. The three catalog readers
- * return empty collections rather than throwing — the row reads them while it
- * activates, and "this deployment ships no pi-ai provider" is the truth here.
- * Everything on a request path is loud.
+ * Exposes the pi-ai imports needed to mount the adapter without Node transports. Catalog reads yield no
+ * models. Request operations must fail explicitly.
+ * @see [Use this package](../../../README.md#use-this-package)
  */
 import { notImplementedFail } from '../notImplementedFail.ts'
 
@@ -26,23 +19,30 @@ export const getSupportedThinkingLevels = notImplementedFail(MODULE, 'getSupport
 /** Context-overflow predicate (unavailable). */
 export const isContextOverflow = notImplementedFail(MODULE, 'isContextOverflow')
 
-/** Builtin provider ids of pi-ai 0.84.2, in catalog order. */
+/** Collection of every builtin provider (unavailable). */
+export const builtinModels = notImplementedFail(MODULE, 'builtinModels')
+
+/**
+ * Preview provider ids, in catalog order. This fixed subset must use valid
+ * installed pi-ai identifiers so the adapter can attach authentication metadata.
+ */
 const BUILTIN_PROVIDER_IDS: readonly string[] = [
-  'amazon-bedrock', 'ant-ling', 'anthropic', 'azure-openai-responses', 'baseten', 'cerebras',
+  'amazon-bedrock', 'ant-ling', 'anthropic', 'azure', 'baseten', 'cerebras',
   'cloudflare-ai-gateway', 'cloudflare-workers-ai', 'deepseek', 'fireworks', 'github-copilot',
   'google', 'google-vertex', 'groq', 'huggingface', 'kimi-coding', 'minimax', 'minimax-cn',
   'mistral', 'moonshotai', 'moonshotai-cn', 'nvidia', 'openai', 'openai-codex', 'opencode',
   'opencode-go', 'openrouter', 'qwen-token-plan', 'qwen-token-plan-cn',
-  'qwen-token-plan-individual', 'together',
+  'qwen-token-plan-individual', 'qwen-token-plan-individual-cn', 'together',
   'vercel-ai-gateway', 'xai', 'xiaomi', 'xiaomi-token-plan-ams', 'xiaomi-token-plan-cn',
   'xiaomi-token-plan-sgp', 'zai', 'zai-coding-cn',
 ]
 
 /**
- * Installed catalog providers, read while `llm-pi-ai` activates. Each carries the
- * api-key auth marker the adapter filters on, and no models: the provider
- * directory therefore matches the served deployment while every request path
- * lands on a loud symbol above.
+ * Installed catalog providers, read while `llm-pi-ai` activates. `llm-pi-ai`
+ * registers the whole catalog as configurable the moment it mounts and rejects
+ * an empty registration, so these carry pi-ai's ids instead of being an empty
+ * list. Each has the api-key auth marker the adapter filters on, and no
+ * models, so every request path lands on a loud symbol above.
  * @returns one entry per builtin provider.
  */
 export function builtinProviders(): unknown[] {
@@ -55,16 +55,6 @@ export function builtinProviders(): unknown[] {
 }
 
 /**
- * Provider route ids of the installed catalog. `llm-pi-ai` registers the whole
- * catalog as configurable the moment it mounts and rejects an empty
- * registration, so these are pi-ai's real ids rather than an empty list.
- * @returns the builtin provider ids.
- */
-export function getBuiltinProviders(): string[] {
-  return [...BUILTIN_PROVIDER_IDS]
-}
-
-/**
  * Models of one installed catalog provider.
  * @returns no models.
  */
@@ -72,8 +62,19 @@ export function getBuiltinModels(): unknown[] {
   return []
 }
 
+/**
+ * Models of every type of one installed catalog provider.
+ * @returns no models.
+ */
+export function getAllBuiltinModels(): unknown[] {
+  return []
+}
+
 /** Anthropic messages API binding (unavailable). */
 export const anthropicMessagesApi = notImplementedFail(MODULE, 'anthropicMessagesApi')
+
+/** Google generative AI binding (unavailable). */
+export const googleGenerativeAIApi = notImplementedFail(MODULE, 'googleGenerativeAIApi')
 
 /** OpenAI completions API binding (unavailable). */
 export const openAICompletionsApi = notImplementedFail(MODULE, 'openAICompletionsApi')
@@ -81,12 +82,15 @@ export const openAICompletionsApi = notImplementedFail(MODULE, 'openAICompletion
 /** OpenAI responses API binding (unavailable). */
 export const openAIResponsesApi = notImplementedFail(MODULE, 'openAIResponsesApi')
 
+/** Request image token estimator (unavailable). */
+export const estimateTextAndImageContentTokens = notImplementedFail(MODULE, 'estimateTextAndImageContentTokens')
+
 /** CommonJS interop marker: the worker loader hands `default` to default imports. */
 export const __esModule = true
 
 /** CommonJS default export: the members `require()` hands a caller of this module. */
 export default {
-  createProvider, createModels, getSupportedThinkingLevels, isContextOverflow, builtinProviders,
-  getBuiltinModels, getBuiltinProviders, anthropicMessagesApi, openAICompletionsApi,
-  openAIResponsesApi,
+  createProvider, createModels, getSupportedThinkingLevels, isContextOverflow, builtinModels, builtinProviders,
+  getBuiltinModels, getAllBuiltinModels, anthropicMessagesApi, googleGenerativeAIApi, openAICompletionsApi, openAIResponsesApi,
+  estimateTextAndImageContentTokens,
 }

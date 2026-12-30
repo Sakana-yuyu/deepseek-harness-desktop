@@ -39,6 +39,9 @@
       "path": "../ui-renderer"
     },
     {
+      "path": "../ui-responsive"
+    },
+    {
       "path": "../ui-session"
     },
     {
@@ -49,6 +52,9 @@
     },
     {
       "path": "../../util/brand"
+    },
+    {
+      "path": "../ui-context-menu"
     }
   ]
 }

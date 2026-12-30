@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { translate } from '../src/translate.ts'
 import { parseSse } from '../src/sse.ts'
-import { providerError } from '../src/transport.ts'
+import { providerError, responseIdentity } from '../src/transport.ts'
 import { assemble, chunks, end, events, MODEL, sse, start, textEvents } from './helpers.ts'
 
 describe('Messages stream', () => {
@@ -37,6 +37,16 @@ describe('Messages stream', () => {
   it.each(['end_turn', 'stop_sequence'])('maps %s and ignores forward-compatible envelope events', async (reason) => {
     const result = await chunks(translate(events([start, { type: 'future_event' }, ...textEvents.slice(1, 4), ...end(reason)]), MODEL))
     expect(result.at(-1)).toMatchObject({ reason: { kind: 'stop' } })
+  })
+
+  it('reports billed usage, then fails a refused response with CONTENT_REFUSED', async () => {
+    const output: unknown[] = []
+    const consume = async () => { for await (const chunk of translate(events([...textEvents.slice(0, 4), ...end('refusal')]), MODEL)) output.push(chunk) }
+    await expect(consume()).rejects.toMatchObject({ code: 'CONTENT_REFUSED' })
+    expect(output.at(-1)).toEqual({ type: 'usage', usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17 } })
+    const blocked = { type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', explanation: 'blocked: messages.1.content.0' } } }
+    await expect(chunks(translate(events([start, blocked, { type: 'message_stop' }]), MODEL)))
+      .rejects.toMatchObject({ code: 'CONTENT_REFUSED', message: expect.stringContaining('blocked: messages.1.content.0') as string })
   })
 
   it.each([{}, { key: 'initial' }])('preserves initial tool input %j without JSON deltas', async (input) => {
@@ -78,11 +88,18 @@ describe('Messages stream', () => {
     await expect(chunks(translate(events(values as Record<string, unknown>[]), MODEL))).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' })
   })
 
-  it.each(['{', '[]'])('refuses completed non-object tool JSON %s without repairing it', async (partial_json) => {
-    await expect(chunks(translate(events([start,
+  it.each([
+    ['{"tasks": [{"id": "probe"', /^Tool call "read": .*JSON.*\n\nReceived arguments:\n\{"tasks": \[\{"id": "probe"$/s],
+    ['{', /^Tool call "read": .*JSON.*\n\nReceived arguments:\n\{$/s],
+    ['[]', /^Tool call "read": Tool arguments must be a JSON object\n\nReceived arguments:\n\[\]$/],
+    ['null', /^Tool call "read": Tool arguments must be a JSON object\n\nReceived arguments:\nnull$/],
+  ])('fails completed non-object tool JSON %s as INVALID_TOOL_ARGUMENTS without repairing it', async (partial_json, message) => {
+    const result = chunks(translate(events([start,
       { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'a', name: 'read', input: {} } },
       { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json } },
-      { type: 'content_block_stop', index: 0 }, ...end('tool_use')]), MODEL))).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' })
+      { type: 'content_block_stop', index: 0 }, ...end('tool_use')]), MODEL))
+    await expect(result).rejects.toMatchObject({ code: 'INVALID_TOOL_ARGUMENTS' })
+    await expect(result).rejects.toThrow(message)
   })
 
   it('refuses unsupported response content, empty responses and premature EOF', async () => {
@@ -133,5 +150,17 @@ describe('SSE framing and provider failures', () => {
     expect(providerError(null, 429, new Headers({ 'retry-after': '2', 'request-id': 'r1' })).failure).toMatchObject({ requestId: 'r1', providerRetryAfterMs: 2000 })
     expect(providerError({}, 503, new Headers({ 'retry-after': new Date(Date.now() + 60_000).toUTCString(), 'x-request-id': 'r2' })).failure.providerRetryAfterMs).toBeGreaterThan(0)
     expect(providerError({}, 500, new Headers({ 'retry-after': 'invalid', 'x-deepseek-request-id': 'r3' })).failure).toMatchObject({ requestId: 'r3' })
+  })
+  it('reads the request and trace identifiers independently, preferring the official request header and skipping empty values', () => {
+    expect(responseIdentity(new Headers({ 'x-request-id': 'gateway', 'x-ds-request-id': 'request', 'x-ds-trace-id': 'trace' })))
+      .toEqual({ requestId: 'request', traceId: 'trace' })
+    expect(responseIdentity(new Headers({ 'x-ds-trace-id': 'trace' }))).toEqual({ traceId: 'trace' })
+    expect(responseIdentity(new Headers({ 'x-ds-request-id': '', 'x-request-id': 'gateway', 'x-ds-trace-id': '' }))).toEqual({ requestId: 'gateway' })
+    expect(responseIdentity(new Headers({ 'content-type': 'text/event-stream' }))).toEqual({})
+    expect(responseIdentity()).toEqual({})
+  })
+  it('reports a rejection that carries only a trace identifier without inventing a request identifier', () => {
+    expect(providerError({ error: { message: 'no key' } }, 401, new Headers({ 'x-ds-trace-id': 'trace' })).failure)
+      .toEqual({ message: 'no key', code: 'AUTH', status: 401, traceId: 'trace' })
   })
 })

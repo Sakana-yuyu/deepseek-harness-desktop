@@ -1,10 +1,21 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session as SessionInterface, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import ApprovalService, { type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { makeBridgeHarness, type BridgeHarness } from './harness.ts'
+
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.use(MemorySessionDataService)
+  return fixtureCtx
+}
 
 describe('ACP machine permission policy', () => {
   let harness: BridgeHarness | undefined
@@ -16,14 +27,14 @@ describe('ACP machine permission policy', () => {
 
   async function ownedRequest(overrides: Partial<ApprovalRequest> = {}): Promise<ApprovalRequest> {
     if (harness === undefined) throw new Error('missing harness')
-    await harness.ctx.plugin(ApprovalService)
+    await harness.ctx.use(ApprovalService)
     await harness.client.initialize({ protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
     const { sessionId } = await harness.client.newSession({ cwd: process.cwd(), mcpServers: [] })
-    const agent = harness.ctx.agents.get(SessionId(sessionId))!
+    const agent = harness.ctx.agents.get(brandString<SessionId>(sessionId))!
     agent.session.append('turn/start', { turn: 1 })
     agent.session.append('step/start', { turn: 1, step: 1 })
-    agent.session.append('tool/call', { turn: 1, step: 1, callId: ToolCallId('call-9'), name: 'bash', arguments: '{}' })
-    return { agent, toolName: 'bash', callId: ToolCallId('call-9'), ...overrides }
+    agent.session.append('tool/call', { turn: 1, step: 1, callId: brandString<ToolCallId>('call-9'), name: 'bash', arguments: '{}' })
+    return { agent, toolName: 'bash', callId: brandString<ToolCallId>('call-9'), ...overrides }
   }
 
   it('maps the two advertised one-shot choices', async () => {
@@ -68,17 +79,13 @@ describe('ACP machine permission policy', () => {
   it('delegates a same-id foreign agent', async () => {
     harness = await makeBridgeHarness()
     const request = await ownedRequest()
-    const events = [{ type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } }]
-    const foreign = {
-      session: {
-        id: request.agent.session.id,
-        seq: events.length,
-        eventAt: (seq: number) => events[seq],
-        snapshotEvents: () => events,
-        append: () => ({}),
-      },
-    } as unknown as Agent
-    await expect(harness.ctx.approval.request({ agent: foreign, toolName: 'bash', callId: ToolCallId('call') }))
+    const events: SessionEvent[] = [{ type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 } }]
+    const session: SessionInterface = await createUnpublishedSession(
+      await memoryFixtureContext(),
+      { id: request.agent.session.id, seed: events },
+    )
+    const foreign = { session } as Agent
+    await expect(harness.ctx.approval.request({ agent: foreign, toolName: 'bash', callId: brandString<ToolCallId>('call') }))
       .resolves.toBe('unavailable')
     expect(harness.permissionRequests).toHaveLength(0)
   })

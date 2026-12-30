@@ -1,0 +1,10 @@
+version: 1
+scenario: ptc-scoped-repl
+profile: headless
+composition: ptc
+recording: live
+header:
+  class: ptc-scoped-repl
+  pin: true
+  toolSchemasSource: ptc-turn-scoped
+permission: workspace-write

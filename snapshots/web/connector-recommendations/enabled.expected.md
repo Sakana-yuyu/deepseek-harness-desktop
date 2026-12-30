@@ -1,0 +1,5 @@
+- region "Feishu":
+  - 'button "View details: Feishu"':
+    - strong: Feishu
+    - text: Official plugin Use Feishu documents, messages, and other authorized features in conversations.
+  - button "Connect account"

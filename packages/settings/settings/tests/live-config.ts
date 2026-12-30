@@ -1,5 +1,5 @@
 /** Test fixtures using the same Loader updates as profile reconciliation. */
-import { Context, resolveConfig, type Fiber, type Plugin } from '@deepseek-ai/cordis'
+import { Context, type Fiber, type FiberState, type Plugin } from '@deepseek-ai/cordis'
 import { expect, vi } from 'vitest'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 
@@ -17,7 +17,7 @@ function merge(base: Record<string, unknown>, patch: Record<string, unknown>): R
 /** Mount a consumer behind Loader and edit its raw configuration. */
 export async function liveConfig(ctx: Context, plugin: Plugin, initial: object = {}) {
   if (ctx.get('loader') === undefined) {
-    await ctx.plugin(Loader)
+    await ctx.use(Loader)
   }
   const name = `live-${Object.keys(ctx.loader.builtins).length}`
   ctx.loader.builtins[name] = plugin
@@ -27,14 +27,19 @@ export async function liveConfig(ctx: Context, plugin: Plugin, initial: object =
   await entry.fiber!.await()
   const replace = async (next: Record<string, unknown>) => {
     const fiber = entry.fiber!
-    resolveConfig(fiber.runtime!, fiber.ctx.waterfall(fiber, 'internal/config', next, () => next))
+    fiber.resolveConfig(next)
     await entry.update({ config: next })
     await entry.fiber!.await()
     ctx.emit('app-boot/config-reload')
   }
+  const transitions: FiberState[] = []
+  // `entry.fiber` is a proxy; the event carries the Fiber itself.
+  ctx.on('internal/status', (fiber) => { if (fiber === entry.fiber?.ctx.fiber) transitions.push(fiber.state) })
   return {
     entry,
     fiber: entry.fiber!,
+    /** Lifecycle states entered after the mount. A remount keeps the same Fiber, so this list shows one and `entry.fiber` does not. */
+    transitions,
     update: (patch: Record<string, unknown>) => replace(merge(entry.options.config as Record<string, unknown>, patch)),
     replace,
   }

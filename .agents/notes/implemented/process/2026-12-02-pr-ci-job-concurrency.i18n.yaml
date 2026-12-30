@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-12-02-pr-ci-job-concurrency.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/process/2026-12-02-pr-ci-job-concurrency.md
+/agent-note-pr-ci-job-concurrency-ceiling:
+  en: a4c7e6ee08f1cfd8
+  zh: 64561c37d6b9cc48
+/agent-note-pr-ci-job-concurrency-ceiling/problem:
+  en: 5fb25deab26e5739
+  zh: 203fad86dd0d81f4
+/agent-note-pr-ci-job-concurrency-ceiling/decision:
+  en: 057171157a3678e5
+  zh: fffcde4e66482dbe
+/agent-note-pr-ci-job-concurrency-ceiling/alternatives-considered:
+  en: a53bf7ef44774f77
+  zh: 38823c0b71b4b653
+/agent-note-pr-ci-job-concurrency-ceiling/consequences:
+  en: 9e26c91e23f83ddf
+  zh: 42b83623b1f60120

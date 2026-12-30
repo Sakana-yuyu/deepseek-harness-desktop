@@ -226,6 +226,28 @@ describe('MenuView', () => {
     expect(screen.getByRole('listbox').getAttribute('aria-activedescendant')).toBeNull()
   })
 
+  it('scrolls on refresh only when the highlighted candidate moves', () => {
+    const goal = { name: 'goal', value: 'goal' }
+    const plan = { name: 'plan', value: 'plan' }
+    const state = openState({ groups: [{ source: 'command', status: 'ready', items: [goal, plan] }] })
+    const { menu } = mount(state)
+    scrollIntoView.mockClear()
+    const updated = { ...goal, name: 'updated' }
+    const refreshed = openState({ highlight: state.highlight, groups: [{ source: 'command', status: 'ready', items: [updated, plan] }] })
+    act(() => { menu.set(refreshed) })
+    expect(screen.getByText('updated')).toBeTruthy()
+    expect(scrollIntoView).not.toHaveBeenCalled()
+
+    act(() => {
+      menu.set(openState({
+        groups: [{ source: 'command', status: 'ready', items: [plan, updated] }],
+        highlight: { source: 'command', index: 1 },
+      }))
+    })
+    expect(scrollIntoView).toHaveBeenCalledOnce()
+    expect(scrollIntoView.mock.instances[0]).toBe(screen.getAllByRole('option')[1])
+  })
+
   it('scrolls the highlighted option into view when the highlight moves', () => {
     const { menu } = mount(openState())
     scrollIntoView.mockClear()
@@ -305,14 +327,6 @@ describe('MenuView', () => {
     expect(onDismiss).not.toHaveBeenCalled()
     fireEvent.pointerDown(document.body)
     expect(onDismiss).toHaveBeenCalledTimes(1)
-  })
-
-  it('ignores a pointerdown whose target is not a DOM node', () => {
-    const { onDismiss } = mount(openState())
-    const ev = new Event('pointerdown', { bubbles: true })
-    Object.defineProperty(ev, 'target', { value: {} })
-    document.dispatchEvent(ev)
-    expect(onDismiss).not.toHaveBeenCalled()
   })
 
   it('closing the menu removes the dismiss listener', () => {

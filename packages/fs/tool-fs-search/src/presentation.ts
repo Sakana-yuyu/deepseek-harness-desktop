@@ -1,28 +1,8 @@
 /**
- * Result-time search-card presentation for `grep` and `glob`. Both tools land on
- * one `card: 'search'` render intent ({@link SearchResultView}) with two
- * `shape`-discriminated variants: `grep` projects its matches grouped by file
- * ({@link SearchMatchesResultView}), `glob` projects a flat path list
- * ({@link SearchPathsResultView}). This module owns the value→`presentationMeta`
- * projection each tool declares and the defensive `meta`→view narrowing each
- * tool's `presentResult` reads back on replay.
- *
- * The canonical value never crosses the wire — only the model-facing render text
- * and this JSON `meta` do — so the structured shape a UI renders MUST ride in
- * `meta`. Each projection consumes the SAME retained matches/paths the
- * model-facing render consumes ({@link module:@deepseek-ai/dsh-tool-fs-search/search-core}
- * `retainGrepMatches`/`retainGlobPaths`), so text and card agree about which
- * results survived the inline cap, and reports `total` (every result found) and
- * `truncated`, so a UI never presents a capped result as complete.
- *
- * A second, independent cap bounds the JSON `meta` itself: the retained matches
- * of a broad search (hundreds of long lines) can still serialize to hundreds of
- * kilobytes, and `meta` is persisted with the session log and re-sent on every
- * request. {@link capMetaBytes} drops trailing groups/paths until the serialized
- * `meta` fits `maxMetaBytes` and marks the result `truncated`; a deployment's
- * final output budget (`dsh-spill-policy`) only shrinks `content`, never `meta`,
- * so this projection owns keeping `meta` bounded.
- *
+ * Builds replayable grep and glob cards from the same retained results as the model text. Only text and
+ * metadata survive serialization. Enforce the separate metadata byte limit and mark omissions because the
+ * spill policy shrinks only text.
+ * @see [How a search runs](../README.md#how-a-search-runs)
  * @module @deepseek-ai/dsh-tool-fs-search/presentation
  */
 
@@ -137,11 +117,18 @@ export function grepSearchMeta(retained: RetainedPage<GrepMatch>, maxMetaBytes: 
   return capMetaBytes(meta, maxMetaBytes)
 }
 
+// Glob paths are V8 substrings of ripgrep's whole stdout, and the Session keeps `meta` for its
+// lifetime. A UTF-16LE round trip copies each path so the stdout string can be garbage-collected.
+function detachText(text: string): string {
+  return Buffer.from(text, 'utf16le').toString('utf16le')
+}
+
 /**
  * Project the retained `glob` paths into {@link SearchMeta} for the search card.
  * Consumes the same {@link RetainedItems} the model-facing render consumes (inline
  * path cap already applied), reports `total` (every discovered path) and
- * `truncated`, then bounds the serialized meta to `maxMetaBytes`.
+ * `truncated`, then bounds the serialized meta to `maxMetaBytes`. Returned paths hold no reference
+ * to the strings in `retained`.
  *
  * @param retained - the retention outcome over every discovered path (capped).
  * @param maxMetaBytes - the serialized-meta byte budget.
@@ -150,7 +137,7 @@ export function grepSearchMeta(retained: RetainedPage<GrepMatch>, maxMetaBytes: 
 export function globSearchMeta(retained: RetainedPage<string>, maxMetaBytes: number): SearchMeta {
   const meta: SearchMeta = {
     shape: 'paths',
-    paths: retained.items,
+    paths: retained.items.map(detachText),
     truncated: retained.truncated,
     total: retained.seen,
   }

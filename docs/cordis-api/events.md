@@ -26,13 +26,18 @@ Dispatch an event, running all listeners concurrently.
 
 **Returns** a promise resolving once every listener has settled.
 
-[Source](../../vendor/cordis/src/events.ts#L44)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.emit(name, ...args)
 
 ```ts cordis-catalog
 /**
  * Dispatch an event synchronously, ignoring listener return values.
+ *
+ * Every listener still registered when its turn comes runs even when one
+ * throws; their synchronous errors are thrown together as one
+ * `AggregateError` afterwards, and a rejected promise returned by a
+ * listener is logged through its logger instead.
  *
  * @param name — the event name.
  * @param args — arguments passed to every listener.
@@ -43,10 +48,12 @@ emit<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, ...
 
 Dispatch an event synchronously, ignoring listener return values.
 
+Every listener still registered when its turn comes runs even when one throws; their synchronous errors are thrown together as one `AggregateError` afterwards, and a rejected promise returned by a listener is logged through its logger instead.
+
 - `name` — the event name.
 - `args` — arguments passed to every listener.
 
-[Source](../../vendor/cordis/src/events.ts#L53)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.serial(name, ...args)
 
@@ -56,7 +63,7 @@ Dispatch an event synchronously, ignoring listener return values.
  *
  * @param name — the event name.
  * @param args — arguments passed to each listener.
- * @returns the first bail value (non-null, non-false, non-undefined), if any.
+ * @returns the first bail value (non-nullish), if any.
  */
 serial<K extends keyof Events>(name: K, ...args: Parameters<Events[K]>): Promisify<ReturnType<Events[K]>>
 serial<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, ...args: Parameters<Events[K]>): Promisify<ReturnType<Events[K]>>
@@ -67,9 +74,9 @@ Dispatch an event, awaiting listeners in order until one bails.
 - `name` — the event name.
 - `args` — arguments passed to each listener.
 
-**Returns** the first bail value (non-null, non-false, non-undefined), if any.
+**Returns** the first bail value (non-nullish), if any.
 
-[Source](../../vendor/cordis/src/events.ts#L63)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.bail(name, ...args)
 
@@ -79,7 +86,7 @@ Dispatch an event, awaiting listeners in order until one bails.
  *
  * @param name — the event name.
  * @param args — arguments passed to each listener.
- * @returns the first bail value (non-null, non-false, non-undefined), if any.
+ * @returns the first bail value (non-nullish), if any.
  */
 bail<K extends keyof Events>(name: K, ...args: Parameters<Events[K]>): ReturnType<Events[K]>
 bail<K extends keyof Events>(thisArg: NoInfer<ThisType<Events[K]>>, name: K, ...args: Parameters<Events[K]>): ReturnType<Events[K]>
@@ -90,9 +97,9 @@ Dispatch an event, calling listeners in order until one bails.
 - `name` — the event name.
 - `args` — arguments passed to each listener.
 
-**Returns** the first bail value (non-null, non-false, non-undefined), if any.
+**Returns** the first bail value (non-nullish), if any.
 
-[Source](../../vendor/cordis/src/events.ts#L73)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.waterfall(name, ...args)
 
@@ -120,7 +127,7 @@ Each listener wraps the rest of the chain: calling `next()` invokes the next lis
 
 **Returns** the outermost listener's return value.
 
-[Source](../../vendor/cordis/src/events.ts#L86)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.on(name, listener, options?)
 
@@ -130,21 +137,21 @@ Each listener wraps the rest of the chain: calling `next()` invokes the next lis
  *
  * @param name — the event name to listen for.
  * @param listener — called with the dispatch arguments.
- * @param options — listener options; a boolean is shorthand for `prepend`.
+ * @param options — listener options.
  * @returns a disposer removing the listener; `true` if it was still registered.
  */
-on<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean
+on<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean
 ```
 
 Register an event listener owned by the current fiber.
 
 - `name` — the event name to listen for.
 - `listener` — called with the dispatch arguments.
-- `options` — listener options; a boolean is shorthand for `prepend`.
+- `options` — listener options.
 
 **Returns** a disposer removing the listener; `true` if it was still registered.
 
-[Source](../../vendor/cordis/src/events.ts#L97)
+[Source](../../vendor/cordis/src/events.ts)
 
 ### ctx.once(name, listener, options?)
 
@@ -154,21 +161,21 @@ Register an event listener owned by the current fiber.
  *
  * @param name — the event name to listen for.
  * @param listener — called at most once with the dispatch arguments.
- * @param options — listener options; a boolean is shorthand for `prepend`.
+ * @param options — listener options.
  * @returns a disposer removing the listener; `true` if it was still registered.
  */
-once<K extends keyof Events>(name: K, listener: Events[K], options?: boolean | EventOptions): () => boolean
+once<K extends keyof Events>(name: K, listener: Events[K], options?: EventOptions): () => boolean
 ```
 
 Same as `on()`, but the listener disposes itself after its first call.
 
 - `name` — the event name to listen for.
 - `listener` — called at most once with the dispatch arguments.
-- `options` — listener options; a boolean is shorthand for `prepend`.
+- `options` — listener options.
 
 **Returns** a disposer removing the listener; `true` if it was still registered.
 
-[Source](../../vendor/cordis/src/events.ts#L106)
+[Source](../../vendor/cordis/src/events.ts)
 
 ## EventOptions
 
@@ -184,7 +191,7 @@ interface EventOptions {
 }
 ```
 
-[Source](../../vendor/cordis/src/events.ts#L112)
+[Source](../../vendor/cordis/src/events.ts)
 
 ## DispatchMode
 
@@ -204,4 +211,4 @@ Event dispatch strategy used by the event service.
 type DispatchMode = 'emit' | 'parallel' | 'serial' | 'bail' | 'waterfall'
 ```
 
-[Source](../../vendor/cordis/src/events.ts#L32)
+[Source](../../vendor/cordis/src/events.ts)

@@ -1,18 +1,11 @@
 {
-  "extends": "../../../tsconfig.base.json",
-  "compilerOptions": {
-    "rootDir": "src",
-    "outDir": "lib/types",
-    "lib": ["ES2024", "DOM", "DOM.Iterable"],
-    "types": ["node"]
-  },
-  "include": ["src"],
+  "files": [],
   "references": [
-    {"path": "../../../vendor/cordis"},
-    {"path": "../../../vendor/loader"},
-    {"path": "../../host/webserver"},
-    {"path": "../../util/package-manifest"},
-    {"path": "../../runtime-diagnostics/invariants"},
-    {"path": "../store"}
+    {
+      "path": "./tsconfig.host.json"
+    },
+    {
+      "path": "./tsconfig.client.json"
+    }
   ]
 }

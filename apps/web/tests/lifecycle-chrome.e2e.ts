@@ -104,7 +104,7 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
     expect(Math.abs(
       launchedBox!.y + launchedBox!.height - typedBox!.y - typedBox!.height,
     )).toBeLessThan(1)
-    await writeComposerDraft(page, input, '/cpt')
+    await writeComposerDraft(page, input, '/cmpt')
     await expect.poll(() => menu.getByRole('option').allTextContents()).toEqual([
       'CompactCompact older conversation history',
     ])
@@ -151,18 +151,22 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
       await writeComposerDraft(inputPage, input, '/')
       await inputPage.getByRole('listbox').getByRole('option', { name: row, exact: true }).click()
       await expect.poll(() => input.textContent()).toBe(`${token} `)
+      const inputHeight = () => input.evaluate(element => element.getBoundingClientRect().height)
+      const claimedHeight = await inputHeight()
       await input.press('End')
       await inputPage.keyboard.insertText('这是任务')
       await expect.poll(() => input.textContent()).toBe(`${token} 这是任务`)
       for (let i = 0; i < 5; i++) await input.press('Backspace')
-      const tokenText = () => input.locator('[data-lexical-text][style*="business-primary"]').textContent()
+      const tokenText = () => input.locator('[data-composer-command]').textContent()
       await expect.poll(() => input.textContent()).toBe(token)
       await expect.poll(() => input.getAttribute('data-phase')).toBe('claimed')
       await expect.poll(tokenText).toBe(token)
+      // The chip now ends its block, where Lexical appends a managed line break; it must not add a line.
+      expect(await inputHeight()).toBe(claimedHeight)
       await input.press('Space')
       await expect.poll(() => input.getAttribute('data-phase')).toBe('claimed')
       await expect.poll(() => input.textContent()).toBe(`${token} `)
-      await expect.poll(async () => (await tokenText())?.trimEnd()).toBe(token)
+      await expect.poll(tokenText).toBe(token)
       const shownHint = () => input.locator('p').last().evaluate(element => getComputedStyle(element, '::after').content)
       await expect.poll(shownHint).toBe(JSON.stringify(hint))
       const cdp = await inputPage.context().newCDPSession(inputPage)
@@ -179,9 +183,14 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
       await expect.poll(shownHint).toBe('none')
       await cdp.send('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 })
       await expect.poll(shownHint).toBe(JSON.stringify(hint))
+      // Backspace removes the separator, then selects the whole chip, then deletes it.
       await input.press('Backspace')
+      await input.press('Backspace')
+      await expect.poll(() => input.locator('[data-composer-command][data-selected]').count()).toBe(1)
+      await expect.poll(() => input.getAttribute('data-phase')).toBe('claimed')
       await input.press('Backspace')
       await expect.poll(() => input.getAttribute('data-phase')).toBe('plain')
+      await expect.poll(() => input.textContent()).toBe('')
       await writeComposerDraft(inputPage, input, '')
       const placeholder = inputPage.locator('[data-composer-placeholder]').first()
       await expect.poll(() => placeholder.isVisible()).toBe(true)
@@ -234,7 +243,7 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
           color: actual.color,
           backgroundColor: actual.backgroundColor,
           height: actual.height,
-          borderRadius: actual.borderRadius,
+          borderRadius: (s => s.borderRadius.replace(/\d+(?:\.\d+)?px/g, v => `${Math.round(parseFloat(v) / Number(s.getPropertyValue('--dsw-corner-radius-scale') || 1) * 100) / 100}px`))(actual),
           cornerShape: actual.getPropertyValue('corner-shape'),
           fontSize: actual.fontSize,
           referenceColor: reference.color,
@@ -249,7 +258,7 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
       expect(planStyle.height).toBe('28px')
       // Half the 28px height, the compact Button geometry, under the theme's
       // corner curvature; a 999px pill would need the circular opt-out.
-      expect(planStyle.borderRadius).toBe('8px')
+      expect(planStyle.borderRadius).toBe('6px')
       expect(planStyle.siblingCornerShape).not.toBeNull()
       expect(planStyle.cornerShape).toBe(planStyle.siblingCornerShape)
       expect(planStyle.fontSize).toBe('13px')
@@ -399,14 +408,13 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
     const processWasOpen = await process.getAttribute('aria-expanded') === 'true'
     try {
       await expandOwningTurnProcess(page, thinkRow)
-      const collapsedHeader = thinkRow.locator('[data-disclosure-row]').first()
+      const collapsedHeader = thinkRow.locator('[data-disclosure-header]').first()
       await collapsedHeader.waitFor({ timeout: 10_000 })
       // Collapsed, the rule's `data-open` gate is absent and the header stays in
-      // flow. It is `relative` here — the row is the sweep-glare overlay anchor
-      // — so the assertion is the absence of `sticky`, not a specific value.
+      // flow, so assert the absence of `sticky`, not a specific value.
       expect(await collapsedHeader.evaluate(element => getComputedStyle(element).position)).not.toBe('sticky')
-      await collapsedHeader.click()
-      const openHeader = page.locator('[data-variant="think"] [data-open] [data-disclosure-row]').first()
+      await collapsedHeader.locator('[data-disclosure-row]').click()
+      const openHeader = page.locator('[data-variant="think"] [data-open] [data-disclosure-header]').first()
       await openHeader.waitFor({ timeout: 10_000 })
       const openStyle = await openHeader.evaluate((element) => {
         const style = getComputedStyle(element)
@@ -557,7 +565,7 @@ describe('web e2e: lifecycle & chrome (workspace flow / reload / dark mode)', ()
         const actual = getComputedStyle(element)
         return { background: actual.backgroundColor, color: actual.color }
       })).toEqual(expectedColors)
-      expect(await indicator.locator('svg').count()).toBe(1)
+      expect(await indicator.locator('[data-state="ongoing"]').count()).toBe(1)
       expect(await indicator.getAttribute('title')).toBeNull()
       rejectConnections = false
       await recoveryPage.clock.fastForward(10_000)

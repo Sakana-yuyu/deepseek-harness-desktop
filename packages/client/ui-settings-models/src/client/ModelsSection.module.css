@@ -6,7 +6,7 @@
 .section {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 24px;
   max-width: 720px;
   color: var(--dsw-alias-label-primary);
 }
@@ -42,12 +42,11 @@
 
 .rows {
   list-style: none;
-  /* Extra air between the title/intro block and the first provider card. */
-  margin: 12px 0 0;
+  margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 
 /* Provider cards share the settings material; editors use the inset module fill. */
@@ -58,19 +57,30 @@
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
+}
+
+/* A row whose editor is open is the editing surface: the module fill of the
+   add and setup cards, under the row's own name. The hairline stays, cleared,
+   so opening a row does not move its content. */
+.rowCardOpen {
+  border-color: transparent;
+  background: var(--dsw-alias-bg-module-platform);
+  padding: 14px 16px;
 }
 
 .rowHead {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-height: 28px;
 }
 
 .rowIdentity {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 2px 6px;
   min-width: 0;
 }
 
@@ -113,6 +123,27 @@
   background: var(--dsw-alias-state-error-primary);
 }
 
+/* The missing-key state in words beside its dot, at caption size like the row tag. */
+.credentialMissing {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.accountStatus {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-state-success-primary);
+}
+
 .rowActions {
   display: inline-flex;
   align-items: center;
@@ -146,8 +177,10 @@
   color: var(--dsw-alias-label-primary-foreground);
 }
 
-.primaryButton:hover:not(:disabled) {
-  background: var(--dsw-alias-button-primary-hover);
+@media (hover: hover) {
+  .primaryButton:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
 }
 
 .secondaryButton,
@@ -157,13 +190,15 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.secondaryButton:hover:not(:disabled),
-.addButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
+@media (hover: hover) {
+  .secondaryButton:hover:not(:disabled),
+  .addButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 
-.secondaryButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
+  .secondaryButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
 }
 
 .dangerButton {
@@ -183,8 +218,10 @@
   cursor: pointer;
 }
 
-.dangerButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-danger);
+@media (hover: hover) {
+  .dangerButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+  }
 }
 
 /* Provider-row controls use the compact Button size. */
@@ -201,7 +238,7 @@
 .secondaryButton:disabled,
 .dangerButton:disabled,
 .addButton:disabled,
-.linkButton:disabled,
+.textAction:disabled,
 .addModelButton:disabled {
   opacity: 0.4;
   cursor: default;
@@ -211,9 +248,10 @@
 .secondaryButton:focus-visible,
 .dangerButton:focus-visible,
 .addButton:focus-visible,
-.linkButton:focus-visible,
+.textAction:focus-visible,
 .addModelButton:focus-visible,
 .iconButton:focus-visible,
+.foldToggle:focus-visible,
 .customizedSummary:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -222,12 +260,32 @@
 /* Editing surface: a filled module on the panel, matching the settings
    selector fill rather than adding another outline inside the row. */
 .editor {
+  --editor-inset: 16px;
+  --editor-end: 14px;
   border-radius: var(--dsw-radius-lg);
   background: var(--dsw-alias-bg-module-platform);
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* Two fields that describe one thing sit side by side while the card has room. */
+.fieldPair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+
+.fieldPair select.input {
+  max-width: none;
+}
+
+@media (width <= 560px) {
+  .fieldPair {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .editorHeader {
@@ -265,25 +323,54 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-.linkButton {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  height: 28px;
-  padding: 0 10px;
-  border: none;
-  border-radius: var(--dsw-radius-sm);
+.helpButton {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0.5px solid var(--dsw-alias-border-l3);
+  border-radius: 50%;
+  corner-shape: round;
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   font: inherit;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: center;
+  cursor: help;
+}
+
+.helpButton:focus-visible {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-label-tertiary);
+}
+
+@media (hover: hover) {
+  .helpButton:hover {
+    color: var(--dsw-alias-label-primary);
+    border-color: var(--dsw-alias-label-tertiary);
+  }
+}
+
+/* An action that answers the state text before it: text weight, underlined,
+   so it reads as part of that line rather than as a second button. */
+.textAction {
+  padding: 0 2px;
+  border: none;
+  border-radius: var(--dsw-radius-xs);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
   font-size: 12px;
   line-height: 18px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 
-.linkButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-secondary);
+@media (hover: hover) {
+  .textAction:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .advancedHint {
@@ -293,10 +380,82 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+/* Notes, then the actions. In an onboarding step the two stack; in a card they
+   share one row that stays at the page's scroll edge. */
+.editorFooter {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.editorNotes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.editorNotes:empty {
+  display: none;
+}
+
 .editorActions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.addBlock > .editorFooter {
+  margin-top: 12px;
+}
+
+/* The row spans the card's width and ends at the card's own edge, whatever
+   padding the card has. */
+.editorFooterSticky {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 calc(-1 * var(--editor-inset)) calc(-1 * var(--editor-end));
+  padding: 12px var(--editor-inset);
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-module-platform);
+}
+
+/* The page's scroll area ends with padding, which leaves the stuck row short
+   of the edge; the same fill covers what would scroll past below it. The card
+   clips it once the row rests at the card's end. */
+.editorFooterSticky::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 100vh;
+  background: inherit;
+}
+
+.editorFooterSticky > .editorNotes {
+  flex: 1 1 200px;
+}
+
+.editorFooterSticky > .editorActions {
+  margin-left: auto;
+}
+
+/* A field focused from the keyboard scrolls clear of the stuck row. */
+.editor :is(input, select, button) {
+  scroll-margin-bottom: 84px;
+}
+
+/* The card renders data-footer-note exactly when its footer holds a note. A
+   note makes the stuck row taller, and the row rests above the scroll area's
+   end padding of up to 24px. This clears a 200px row: a six-line failure with
+   the guide link above actions that wrapped below it. */
+.editor[data-footer-note] :is(input, select, button) {
+  scroll-margin-bottom: 224px;
 }
 
 .addBlock {
@@ -320,7 +479,7 @@
   gap: 6px;
   height: 44px;
   border: 1px dashed var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-lg);
+  border-radius: var(--dsw-radius-xl);
 }
 
 /* The add card's mode switch with the one-line purpose of the chosen mode
@@ -347,7 +506,7 @@
 
 .addCard,
 .setupCard {
-  border-radius: var(--dsw-radius-lg);
+  border-radius: var(--dsw-radius-xl);
   background: var(--dsw-alias-bg-module-platform);
   padding: 14px 16px;
   display: flex;
@@ -356,16 +515,90 @@
   list-style: none;
 }
 
+/* The three editing surfaces. Each tells the editor's action row how far its
+   edges are, and clips what that row paints past the card's end. */
+.rowCardOpen,
+.addCard,
+.setupCard {
+  --editor-inset: 16px;
+  --editor-end: 14px;
+  overflow: clip;
+}
+
 /* Nested in a card that already carries the module chrome. */
+.rowCardOpen .editor,
 .addCard .editor,
 .setupCard .editor {
   background: none;
   padding: 0;
 }
 
-.customized {
+/* A titled part of an editor: the model catalog and the advanced settings. */
+.fold {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
   border-top: 0.5px solid var(--dsw-alias-border-l2);
-  padding-top: 10px;
+}
+
+.foldHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 28px;
+}
+
+/* One step above a field label: the heading of a group of fields. */
+.foldToggle,
+.foldTitle {
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary);
+}
+
+.foldToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: -4px;
+  padding: 2px 2px 2px 4px;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .foldToggle:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.foldMeta {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.foldActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.foldBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.foldBody[hidden] {
+  display: none;
 }
 
 /* Native disclosure marker replaced by a rotating chevron: the built-in
@@ -400,74 +633,256 @@
   transition: transform 120ms ease;
 }
 
-.customized[open] > .customizedSummary::before {
+.retryFold[open] > .customizedSummary::before {
   transform: rotate(45deg) translate(-1px, -1px);
 }
 
-.customizedSummary:hover {
-  color: var(--dsw-alias-label-primary);
+/* The nested fold labels a part of the retry policy, so it reads at field-label weight. */
+.retryFold > .customizedSummary {
+  font-weight: 400;
+  color: var(--dsw-alias-label-tertiary);
 }
 
-.customizedBody {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding-top: 12px;
+@media (hover: hover) {
+  .customizedSummary:hover {
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
-.modelCatalog {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 0.5px solid var(--dsw-alias-border-l2);
-}
-
-.modelCatalogHeading {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.modelCatalogTitle {
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.modelCatalogMeta,
 .modelEmpty {
   margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--dsw-alias-border-l3);
+  border-radius: var(--dsw-radius-lg);
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
 }
 
 .modelList {
+  --model-row-gap: 12px;
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--model-row-gap);
 }
 
-.modelListHead {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+/* A list with no rows takes no room between the notice above it and the action below. */
+.modelList:empty {
+  display: none;
 }
 
+/* The start padding is wider than the rest: the row's fields begin at the
+   card's edge, while its end holds icon buttons whose glyphs sit inside their
+   own boxes. */
 .modelEntry {
+  container: model-row / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px 28px;
+  column-gap: 6px;
+  position: relative;
   border: 0.5px solid var(--dsw-alias-border-l4);
   border-radius: var(--dsw-radius-lg);
-  padding: 6px;
+  padding: 6px 6px 6px 12px;
+}
+
+/* A row with a field the last save refused: its head aligns to the top, so the
+   reason under one field does not move the other controls of the head. Folded,
+   the row hides the marked field, so its own outline carries the mark. */
+.modelEntry[data-invalid]:not(:has(> .modelRow[data-expanded])) {
+  border-color: var(--dsw-alias-state-error-primary);
+}
+
+.modelEntry[data-invalid] > .modelRow {
+  align-items: start;
+}
+
+.modelEntry[data-invalid] > .modelRow > .iconButton {
+  margin-top: 2px;
+}
+
+/* A folded row is the drag source for reordering, as the Session panel's
+   section titles are; its two buttons keep the pointer. */
+.modelEntry[draggable='true'] {
+  cursor: grab;
+}
+
+.modelEntry[draggable='true'] .iconButton {
+  cursor: pointer;
+}
+
+/* The drag mark sits in the row's start inset, between its edge and its text,
+   and takes no room of its own. It shows while the pointer is on the row,
+   during the drag, and in the drag preview. */
+.modelGrip {
+  position: absolute;
+  top: 50%;
+  left: 7px;
+  display: inline-flex;
+  color: var(--dsw-alias-label-tertiary);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.modelEntry[data-dragging] > .modelGrip,
+.modelDragPreview .modelGrip {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .modelEntry:hover > .modelGrip {
+    opacity: 1;
+  }
 }
 
 .modelRow {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto auto;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
   gap: 6px;
+}
+
+/* The folded row's text: the model ID, then the display name. It starts where
+   the ID field's text starts, so unfolding does not move the ID. */
+.modelSummary {
+  grid-column: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding-left: 10px;
+}
+
+.modelEntry:not([draggable='true']) .modelSummary {
+  cursor: pointer;
+}
+
+.modelSummaryId,
+.modelSummaryName {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelSummaryId {
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.modelSummaryId[data-unnamed] {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.modelSummaryName {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+@media (hover: hover) {
+  .modelEntry:has(.modelSummary:hover) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.modelNameLabel {
+  display: none;
+}
+
+@container model-row (max-width: 440px) {
+  .modelRow {
+    grid-template-columns: minmax(0, 1fr) 28px 28px;
+  }
+
+  .modelSummary {
+    grid-column: 1;
+  }
+
+  .modelSummaryName {
+    display: none;
+  }
+
+  .modelRow .modelName {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-top: 6px;
+  }
+
+  .modelNameLabel {
+    display: block;
+  }
+
+  .modelRow > .modelAdvanced {
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 8px;
+  }
+}
+
+.modelEntry[data-dragging] {
+  opacity: 0.5;
+}
+
+.modelEntry[data-drop-target] {
+  z-index: 1;
+}
+
+.modelDragPreview {
+  background: var(--dsw-alias-bg-module-platform);
+}
+
+/* Cover half the row gap plus the border's inward, pixel-rounded positioning edge. */
+.modelEntry::before,
+.modelEntry::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  right: 0;
+  height: calc(var(--model-row-gap) / 2 + 1px);
+}
+
+.modelEntry::before {
+  top: calc(-1 * (var(--model-row-gap) / 2 + 1px));
+}
+
+.modelEntry::after {
+  bottom: calc(-1 * (var(--model-row-gap) / 2 + 1px));
+}
+
+.modelEntry[data-drop-target='before']::before,
+.modelEntry[data-drop-target='after']::after {
+  height: 12px;
+  background:
+    linear-gradient(
+      55deg,
+      transparent calc(50% - 1px),
+      var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    ) 0 0 / 5px 7px no-repeat,
+    linear-gradient(
+      125deg,
+      transparent calc(50% - 1px),
+      var(--dsw-alias-state-business-primary) calc(50% - 1px) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    ) 0 5px / 5px 7px no-repeat,
+    linear-gradient(
+      var(--dsw-alias-state-business-primary) 0 0
+    ) 4px 5px / calc(100% - 4px) 2px no-repeat;
+}
+
+.modelEntry[data-drop-target='before']::before {
+  top: calc(-1 * (var(--model-row-gap) / 2 + 6px));
+}
+
+.modelEntry[data-drop-target='after']::after {
+  bottom: calc(-1 * (var(--model-row-gap) / 2 + 6px));
 }
 
 /* Square, label-free affordances: the row's own inputs carry the meaning, so
@@ -486,9 +901,11 @@
   cursor: pointer;
 }
 
-.iconButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
+@media (hover: hover) {
+  .iconButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .iconButton:disabled {
@@ -497,23 +914,62 @@
 }
 
 /* The delete glyph keeps the danger tint the rest of the section uses. */
-.iconButtonDanger:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-danger);
-  color: var(--dsw-alias-state-error-primary);
+@media (hover: hover) {
+  .iconButtonDanger:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+    color: var(--dsw-alias-state-error-primary);
+  }
 }
 
 .modelAdvanced {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-column: 1 / 3;
+  grid-template-columns: subgrid;
+  row-gap: 16px;
+  padding: 16px 0 6px;
+}
+
+/* Retry-policy fields under the mode select: codes and count, then the folded backoff values. */
+.retryBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+/* Code checkboxes in as many even columns as fit. */
+.retryCodeChoices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px 16px;
+}
+
+/* Custom error-code input beside its Add action. */
+.retryCodeAdd {
+  display: flex;
   gap: 8px;
-  padding: 8px 4px 2px;
+  margin-top: 8px;
+}
+
+/* One backoff column wide, so the count lines up with the delay fields below. */
+.retryCount {
+  width: max(112px, calc((100% - 16px) / 3));
+  max-width: 100%;
+}
+
+.retryBackoff {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  align-items: end;
+  gap: 12px 8px;
+  padding-top: 8px;
 }
 
 .modelField {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  gap: 4px;
+  gap: 6px;
 }
 
 .modelInputTypes {
@@ -526,7 +982,7 @@
 
 .modelInputTypes legend {
   padding: 0;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
 }
 
 .modelInputChoices {
@@ -543,11 +999,42 @@
   line-height: 18px;
 }
 
-.modelEmpty {
-  padding: 12px;
-  border: 1px dashed var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-lg);
-  text-align: center;
+.modelReasoning {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.modelReasoningLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.modelReasoningHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Level select, API value, and delete action; the column labels share the grid. */
+.modelReasoningRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.modelReasoningRow .selectInput {
+  max-width: none;
+}
+
+.modelReasoningValueInput {
+  font-family: var(--ds-font-family-code);
+  font-size: 13px;
 }
 
 .addModelButton {
@@ -555,21 +1042,24 @@
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 28px;
+  gap: 6px;
+  height: 32px;
   padding: 0 10px;
   border: 0.5px solid var(--dsw-alias-border-l3);
-  border-radius: var(--dsw-radius-sm);
+  border-radius: var(--dsw-radius-md);
   background: transparent;
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 12px;
   line-height: 18px;
   cursor: pointer;
+  margin-top: 4px;
 }
 
-.addModelButton:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .addModelButton:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .input {
@@ -598,11 +1088,78 @@ select.input {
   border-color: var(--dsw-alias-state-business-primary);
 }
 
+/* A field a save refused keeps its mark while it has the keyboard. */
+.input[aria-invalid='true'] {
+  border-color: var(--dsw-alias-state-error-primary);
+}
+
 .input::placeholder {
-  color: var(--dsw-alias-label-dimmed);
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .input:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.keyInput {
+  position: relative;
+}
+
+/* Read-only saved key: as tall as the input it alternates with, so entering
+   and leaving the input moves nothing below the field. */
+.keyDisplay {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+}
+
+.keyDisplay .iconButton {
+  flex: none;
+}
+
+.keyDisplayValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.keyInputFilled {
+  padding-right: 40px;
+}
+
+.keyToggle {
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .keyToggle:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.keyToggle:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+.keyToggle:disabled {
   opacity: 0.6;
   cursor: default;
 }
@@ -628,17 +1185,44 @@ select.input {
   color: var(--dsw-alias-state-error-primary);
 }
 
+/* A stored provider failure with the guide link that follows it. */
+.failure {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.guideNote {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.guideLink {
+  color: var(--dsw-alias-link);
+  text-decoration: none;
+}
+
+@media (hover: hover) {
+  .guideLink:hover {
+    text-decoration: underline;
+  }
+}
+
 .deleteDialog {
   width: min(480px, 100%);
 }
 
 .deleteConfirm:not(:disabled) {
-  border-color: var(--dsw-alias-state-error-primary);
+  --dsh-button-outline-color: var(--dsw-alias-state-error-primary);
   color: var(--dsw-alias-state-error-primary);
 }
 
-.deleteConfirm:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover-danger);
+@media (hover: hover) {
+  .deleteConfirm:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover-danger);
+  }
 }
 
 /* Icon-button label seat: named for assistive tech and for the tests that
@@ -721,4 +1305,103 @@ select.input {
   font-size: 13px;
   line-height: 20px;
   text-align: center;
+}
+
+.sectionHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+@media (pointer: coarse) {
+  .input {
+    font-size: 16px;
+  }
+}
+
+.auxiliary {
+  container-type: inline-size;
+  gap: 10px;
+}
+
+.auxiliary .rowName {
+  margin: 0;
+}
+
+.auxiliaryRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr) minmax(0, 8.5rem);
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.menuHint {
+  display: block;
+  margin-top: 2px;
+  max-width: 32ch;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: normal;
+}
+
+.preferenceTrigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.preferenceTrigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preferenceTrigger > svg {
+  flex: none;
+}
+
+@media (hover: hover) {
+  .preferenceTrigger:hover:enabled {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.preferenceTrigger:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+}
+
+.preferenceTrigger[aria-busy='true'] {
+  cursor: progress;
+}
+
+.auxiliary[data-plugin-models] .rowName,
+.auxiliary[data-plugin-models] .auxiliaryRow {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+@container (width < 500px) {
+  .auxiliaryRow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, min(38%, 8rem));
+    row-gap: 4px;
+  }
+
+  .auxiliaryRow > span:first-child {
+    grid-column: 1 / -1;
+  }
 }

@@ -1,5 +1,10 @@
-# The summary output cap inherits the 1,800-token headroom. A 1,000-token
-# request output reservation lowers the proactive trigger to 5,582 tokens.
+# The trigger is 5,050 tokens, 64.34% of the 7,850-token window. The summary
+# cap follows the 1,800-token headroom, which the 2,800 tokens above the
+# trigger give a summary request in full.
+
+
+- id: agent-instructions
+  disabled: true
 
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
@@ -14,9 +19,9 @@
 - id: compaction-basic
   name: '@deepseek-ai/dsh-compaction-basic'
   config:
-    thresholdRatio: 0.8
+    thresholdRatio: 0.6434
     headroomTokens: 1800
-    retainTokens: 20
+    quoteTokens: 20
 
 - insert:
     - id: llm-replay
@@ -27,5 +32,12 @@
             name: DeepSeek
             models:
               - id: deepseek-v4-flash
-                contextWindow: 8382
+                contextWindow: 7850
                 defaultMaxTokens: 1000
+    - id: compaction-working-directory
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/compaction-working-directory.ts'
+
+# Fixed-budget compaction scenario: keep the recorded tool set, whose token counts the thresholds were tuned to.
+- id: tool-fs
+  config:
+    applyPatch: false

@@ -10,6 +10,9 @@
   ],
   "references": [
     {
+      "path": "../config"
+    },
+    {
       "path": "../../../vendor/schemastery"
     },
     {
@@ -17,6 +20,9 @@
     },
     {
       "path": "../../api/session-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-session-status/tsconfig.client.json"
     },
     {
       "path": "../../api/workspace-controller/tsconfig.client.json"
@@ -40,10 +46,19 @@
       "path": "../store"
     },
     {
+      "path": "../input-trigger"
+    },
+    {
+      "path": "../commands"
+    },
+    {
       "path": "../ui-layout"
     },
     {
       "path": "../ui-renderer"
+    },
+    {
+      "path": "../ui-responsive"
     },
     {
       "path": "../ui-session"
@@ -53,6 +68,9 @@
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../interaction/commands"
@@ -97,16 +115,20 @@
       "path": "../../settings/settings"
     },
     {
-      "path": "../../context/file-reference"
+      "path": "../../context/file-reference/tsconfig.client.json"
     },
     {
       "path": "../shortcuts/tsconfig.client.json"
     },
     {
       "path": "../product-analytics/tsconfig.client.json"
+    },
+    {
+      "path": "../ui-context-menu"
     }
   ],
   "exclude": [
-    "src/index.ts"
+    "src/index.ts",
+    "src/host"
   ]
 }

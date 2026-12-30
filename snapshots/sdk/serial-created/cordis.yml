@@ -1,5 +1,10 @@
 # TypeScript SDK snapshot-record patch over `dsh --profile sdk`.
 
+- id: agent-loop
+  config:
+    agents:
+      - id: legacy
+
 # The fixture corpus must not depend on the developer's personal skill roots.
 # Ordinary product launches retain the sdk profile's default skill discovery.
 - id: skill-filesystem
@@ -24,8 +29,6 @@
   config:
     provider: spawn
     toolName: subagent
-    backgroundMode: one-shot
-    enableRunInBackground: false
     maxDepth: 1
 
 - id: session-log-deepseek
@@ -36,3 +39,5 @@
 - insert:
     - id: serial-created-fixture
       name: '../../../packages/core/agent-loop/tests/fixtures/serial-created.mjs'
+      config:
+        checkRootCancellation: true

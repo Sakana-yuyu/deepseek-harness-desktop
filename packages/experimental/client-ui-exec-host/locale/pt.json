@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Host",
+    "description": "Adiciona como espaço de trabalho uma pasta de um host registrado, para que as suas sessões executem ali as chamadas de ferramentas.",
+    "detail": "docs/DETAIL.md"
+  }
+}

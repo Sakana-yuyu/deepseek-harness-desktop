@@ -1,19 +1,11 @@
 /**
- * The browser twin of the tool-cordis context facade: a whitelist of
- * lifecycle-safe verbs plus optional `ctx.get()` lookup and declared-service
- * property access, with
- * framework internals withheld and Context-valued returns denied. Two seats
- * carry extra machinery: `slots`, where the registration proxy assigns any
- * shadowing priority and ledgers ordinary entries or Factory definitions — invoking the service with
- * the traced receiver so the effect lands on the CALLING plugin's fiber
- * (SlotRegistry.register must stay a prototype method for exactly that
- * reason) — and `theme`, whose override source is pinned to the package id.
- *
- * This is API discipline, not a security boundary: a dynamic package's code is
- * as trusted as the host process that accepted its definition.
+ * Limits dynamic plugins to declared services and allowed lifecycle operations. Trace slot calls through
+ * the calling plugin's context for disposal and bind theme overrides to its ID. This API assumes trusted
+ * code.
+ * @see [Lifecycle boundaries](../../README.md#lifecycle-boundaries)
  */
 
-import { Context } from '@deepseek-ai/cordis'
+import { Context, normalizeServiceName } from '@deepseek-ai/cordis'
 import type { DynamicCordisPackage } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { ThemeRuntime } from '@deepseek-ai/dsh-client-ui-theme/client'
@@ -23,6 +15,8 @@ const CTX_VERBS = new Set([
   'effect', 'on', 'once', 'provide', 'timeout', 'interval', 'setTimeout', 'setInterval', 'throttle', 'debounce',
 ])
 const TIMER_VERBS = new Set(['timeout', 'interval', 'setTimeout', 'setInterval', 'throttle', 'debounce'])
+/** Cordis namespace accessors (`ctx.std.foo` reads `std:foo`), gated like direct service reads (host twin). */
+const NAMESPACES = new Set(['std'])
 
 /** One package's Slot or Factory registration ledger row (contribution projection source). */
 export interface DynamicCordisSlotLedgerRow {
@@ -202,27 +196,40 @@ export function dynamicCordisContext(ctx: Context, env: DynamicCordisGuardEnv): 
       )
     }
     return rejectGuard(env,
-      `dynamic ctx does not expose "${prop}". Available: ctx.on / ctx.provide / timer helpers after injecting timer, and any service your `
-      + 'returned plugin declared in inject (slots and theme are the usual UI seats). Framework internals are withheld '
-      + 'by design.',
+      `dynamic ctx does not expose "${prop}". Available: ctx.on / ctx.provide / timer helpers after injecting std:timer, and any service your `
+      + 'returned plugin declared in inject, including std:<name> as ctx.std.<name> (slots and theme are the usual UI seats). '
+      + 'Framework internals are withheld by design.',
     )
   }
   const readService = (name: string, requireDeclaration: boolean): unknown => {
-    if (requireDeclaration && !declared.has(name)) return denyRead(name)
+    if (requireDeclaration && !declared.has(normalizeServiceName(name))) return denyRead(name)
     const service = denyContext(ctx.get(name), name, env)
     if (service === null || (typeof service !== 'object' && typeof service !== 'function')) return service
     if (name === 'slots') return guardedSlots(service as SlotRegistry, env)
     if (name === 'theme') return guardedTheme(service as ThemeRuntime, env, ctx)
     return guardedService(service, name, env)
   }
+  // `ctx.std.<name>` maps to the declared service `std:<name>` through the same read gate.
+  const namespaces = new Map([...NAMESPACES].map(ns => [ns, new Proxy(Object.freeze(Object.create(null)), {
+    get(_target, key) {
+      if (typeof key !== 'string' || key === 'then') return undefined
+      return readService(`${ns}:${key}`, true)
+    },
+    set(_target, key) {
+      return rejectGuard(env, `dynamic ctx is read-only; cannot assign "${ns}.${String(key)}"`)
+    },
+    has: (_target, key) => typeof key === 'string' && declared.has(normalizeServiceName(`${ns}:${key}`)),
+  }) as object]))
   return new Proxy({}, {
     get(_target, prop) {
       if (prop === 'get') return (name: string): unknown => readService(name, false)
       if (typeof prop !== 'string') return undefined
+      const namespace = namespaces.get(prop)
+      if (namespace !== undefined) return namespace
       // Lazy verb forwarder (host twin): resolve ctx[verb] only when called.
       if (CTX_VERBS.has(prop)) {
         return (...args: unknown[]): unknown => {
-          if (TIMER_VERBS.has(prop) && !declared.has('timer')) return denyRead('timer')
+          if (TIMER_VERBS.has(prop) && !declared.has('std:timer')) return denyRead('std:timer')
           const method = ctx[prop as keyof Context]
           return Reflect.apply(method as (...a: unknown[]) => unknown, ctx, args)
         }
@@ -234,7 +241,9 @@ export function dynamicCordisContext(ctx: Context, env: DynamicCordisGuardEnv): 
     },
     has: (_target, prop) => prop === 'get'
       || (typeof prop === 'string'
-        && ((CTX_VERBS.has(prop) && (!TIMER_VERBS.has(prop) || declared.has('timer'))) || declared.has(prop))),
+        && (NAMESPACES.has(prop)
+          || (CTX_VERBS.has(prop) && (!TIMER_VERBS.has(prop) || declared.has('std:timer')))
+          || declared.has(normalizeServiceName(prop)))),
   }) as Context
 }
 

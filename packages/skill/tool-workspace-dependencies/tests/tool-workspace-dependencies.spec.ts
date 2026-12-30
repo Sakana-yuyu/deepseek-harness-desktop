@@ -1,5 +1,7 @@
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import * as fs from 'node:fs/promises'
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -9,16 +11,24 @@ import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import z from '@deepseek-ai/schemastery'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import * as workspaceDependencies from '../src/index.ts'
-import { installPrimaryRuntime, parsePrimaryRuntime, readPrimaryRuntime, resolvePrimaryRuntime, workspaceDependencyPaths, type PrimaryRuntimeManifest } from '../src/index.ts'
+import { copyPrimaryRuntime, installPrimaryRuntime, parsePrimaryRuntime, readPrimaryRuntime, resolvePrimaryRuntime, workspaceDependencyPaths, type PrimaryRuntimeManifest } from '../src/index.ts'
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof fs>()
-  return { ...actual, rename: vi.fn(actual.rename), lstat: vi.fn(actual.lstat), cp: vi.fn(actual.cp) }
+  return {
+    ...actual, rename: vi.fn(actual.rename), lstat: vi.fn(actual.lstat), cp: vi.fn(actual.cp),
+    stat: vi.fn(actual.stat), readFile: vi.fn(actual.readFile),
+  }
 })
+
+const INVALID_PAYLOAD = { name: 'WorkspaceDependencyError', code: 'WORKSPACE_DEPENDENCY_INVALID_PAYLOAD' }
 
 const roots: string[] = []
 afterEach(async () => {
@@ -65,6 +75,59 @@ it('installs offline, reuses the same release, and leaves environment and user p
   expect(installed.pythonDistributions).toEqual(manifest.pythonPackages)
   expect(await readFile(join(installed.pythonPackages, 'user-package.py'), 'utf8')).toBe('user content')
   expect(process.env).toEqual(environment)
+})
+
+// Windows installations use python.exe; this upgrade needs the native POSIX alias layout.
+it.skipIf(process.platform === 'win32')('upgrades expanded Python commands to relocatable aliases and reuses the installed payload', async () => {
+  const { source, root, manifest, directory } = await fixture()
+  await installPrimaryRuntime(source, root)
+  const bin = dirname(workspaceDependencyPaths(source, manifest).python)
+  await rename(join(bin, 'python3'), join(bin, 'python3.12'))
+  for (const name of ['python', 'python3']) await symlink('python3.12', join(bin, name))
+  await writeFile(join(source, 'runtime.json'), JSON.stringify({ ...manifest, payloadDigest: 'a'.repeat(64) }))
+  const installed = await installPrimaryRuntime(source, root)
+  await writeFile(join(installed.pythonPackages, 'user.py'), 'user package')
+  expect(await installPrimaryRuntime(source, root)).toEqual(installed)
+  expect(await readFile(join(installed.pythonPackages, 'user.py'), 'utf8')).toBe('user package')
+  const moved = join(directory, 'moved runtime with spaces')
+  await rename(root, moved)
+  await rm(source, { recursive: true })
+  const relocatedBin = dirname((await resolvePrimaryRuntime(moved)).python)
+  expect((await lstat(join(relocatedBin, 'python3.12'))).isFile()).toBe(true)
+  for (const name of ['python', 'python3']) {
+    expect(await readlink(join(relocatedBin, name))).toBe('python3.12')
+    expect(await readFile(join(relocatedBin, name), 'utf8')).toBe('interpreter')
+  }
+})
+
+// These entry-point checks install real POSIX aliases; Windows payloads have no such entries.
+it.skipIf(process.platform === 'win32').each(['copy', 'reuse', 'in-place'] as const)('rejects escaping Python aliases during %s preparation', async (mode) => {
+  const { source, root, manifest } = await fixture()
+  if (mode === 'reuse') await installPrimaryRuntime(source, root)
+  const payload = mode === 'reuse' ? root : source
+  const python = workspaceDependencyPaths(payload, manifest).python
+  await rename(python, join(dirname(dirname(python)), 'outside-python'))
+  await symlink('../outside-python', python)
+  const operation = mode === 'in-place' ? resolvePrimaryRuntime(source) : installPrimaryRuntime(source, root)
+  await expect(operation).rejects.toThrow('invalid Python alias')
+  await expect(operation).rejects.toMatchObject(INVALID_PAYLOAD)
+})
+
+it('copies Windows payloads without creating interpreter aliases', async () => {
+  const { source, root, manifest } = await fixture()
+  const windows = { ...manifest, platform: 'win32' }
+  const python = workspaceDependencyPaths(source, windows).python
+  await writeFile(python, 'Windows interpreter')
+  await copyPrimaryRuntime(source, root, windows)
+  expect(await readFile(workspaceDependencyPaths(root, windows).python, 'utf8')).toBe('Windows interpreter')
+  expect((await lstat(workspaceDependencyPaths(root, windows).python)).isFile()).toBe(true)
+})
+
+it('propagates an unreadable alias without creating a partial payload', async () => {
+  const { source, root, manifest } = await fixture()
+  vi.mocked(fs.lstat).mockRejectedValueOnce(Object.assign(new Error('alias denied'), { code: 'EACCES' }))
+  await expect(copyPrimaryRuntime(source, root, { ...manifest, platform: 'linux' })).rejects.toThrow('alias denied')
+  await expect(readFile(join(root, 'runtime.json'))).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 it('replaces release components and recovers an interrupted directory swap', async () => {
@@ -145,6 +208,7 @@ it.each(['in-place', 'copy', 'reuse'] as const)('rejects wrong payload entry typ
     else await mkdir(path)
     const operation = mode === 'in-place' ? resolvePrimaryRuntime(source) : installPrimaryRuntime(source, root)
     await expect(operation).rejects.toThrow(`expected ${directory ? 'directory' : 'file'} at`)
+    await expect(operation).rejects.toMatchObject(INVALID_PAYLOAD)
     if (mode === 'copy') await expect(readFile(join(root, 'runtime.json'))).rejects.toMatchObject({ code: 'ENOENT' })
   }
 })
@@ -153,8 +217,59 @@ it('rejects malformed metadata and incompatible targets', async () => {
   const { source, root, manifest } = await fixture()
   await writeFile(join(source, 'runtime.json'), JSON.stringify({ ...manifest, arch: process.arch === 'x64' ? 'arm64' : 'x64' }))
   await expect(installPrimaryRuntime(source, root)).rejects.toThrow('incompatible')
+  await expect(installPrimaryRuntime(source, root)).rejects.toMatchObject({ name: 'WorkspaceDependencyError', code: 'WORKSPACE_DEPENDENCY_UNSUPPORTED_PLATFORM' })
   await writeFile(join(source, 'runtime.json'), JSON.stringify({ ...manifest, python: '../escape' }))
   await expect(readPrimaryRuntime(source)).rejects.toThrow('invalid metadata')
+  await expect(readPrimaryRuntime(source)).rejects.toMatchObject(INVALID_PAYLOAD)
+  await writeFile(join(source, 'runtime.json'), '{')
+  await expect(readPrimaryRuntime(source)).rejects.toMatchObject(INVALID_PAYLOAD)
+  await expect(readPrimaryRuntime(source)).rejects.toHaveProperty('cause', expect.any(SyntaxError))
+  await rm(join(source, 'runtime.json'))
+  await expect(readPrimaryRuntime(source)).rejects.toMatchObject({ ...INVALID_PAYLOAD, cause: { code: 'ENOENT' } })
+})
+
+it('propagates unreadable metadata and payload entries unchanged instead of blaming the payload', async () => {
+  const { source } = await fixture()
+  const denied = Object.assign(new Error('metadata denied'), { code: 'EACCES' })
+  vi.mocked(fs.readFile).mockRejectedValueOnce(denied)
+  await expect(readPrimaryRuntime(source)).rejects.toBe(denied)
+  vi.mocked(fs.stat).mockRejectedValueOnce(Object.assign(new Error('entry denied'), { code: 'EACCES' }))
+  await expect(resolvePrimaryRuntime(source)).rejects.toThrow('entry denied')
+})
+
+it('reports preparation failures with structured tool errors', async () => {
+  const ctx = new Context()
+  try {
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const { source, root, manifest, directory } = await fixture()
+    await ctx.use(workspaceDependencies, { source, root })
+    const call = async (id: string) => (await executeToolFixture(ctx, {
+      name: 'load_workspace_dependencies', arguments: {}, callId: brandString<ToolCallId>(id), signal: new AbortController().signal,
+    })).error
+    await writeFile(join(source, 'runtime.json'), JSON.stringify({ ...manifest, platform: process.platform === 'linux' ? 'darwin' : 'linux' }))
+    expect(await call('platform')).toEqual({
+      message: 'primary runtime: incompatible platform or architecture',
+      info: { name: 'WorkspaceDependencyError', code: 'WORKSPACE_DEPENDENCY_UNSUPPORTED_PLATFORM' },
+    })
+    await writeFile(join(source, 'runtime.json'), JSON.stringify(manifest))
+    await mkdir(dirname(root), { recursive: true })
+    await mkdir(join(directory, 'outside'))
+    await symlink(join(directory, 'outside'), root, process.platform === 'win32' ? 'junction' : 'dir')
+    vi.mocked(fs.readFile).mockRejectedValueOnce(Object.assign(new Error('metadata denied'), { code: 'EACCES' }))
+    expect(await call('unreadable')).toEqual({
+      message: 'primary runtime: preparation failed: metadata denied',
+      info: { name: 'WorkspaceDependencyError', code: 'WORKSPACE_DEPENDENCY_PREPARATION_FAILED' },
+    })
+    const linked = await call('linked')
+    expect(linked?.message).toContain('preparation failed: primary runtime: installation path is a filesystem link')
+    expect(linked?.info).toEqual({ name: 'WorkspaceDependencyError', code: 'WORKSPACE_DEPENDENCY_PREPARATION_FAILED' })
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
 
 /** Previous Desktop files carry interpreter and selected library versions under components. */
@@ -194,19 +309,22 @@ it('loads the real tool through Cordis, exposes payload paths in place, and unre
   const ctx = new Context()
   try {
     ctx.baseUrl = pathToFileURL(directory).href + '/'
-    await ctx.plugin(Loader)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(Loader)
     ctx.loader.builtins.include = Include
     Object.assign(ctx.loader.builtins, {
-      agents: AgentRegistry, systemPrompt: SystemPrompt, tools: ToolRuntime, dependencies: workspaceDependencies,
+      agents: AgentRegistry, systemPrompt: SystemPrompt, tools: ToolRuntime,
+      toolRegistry: NativeToolRegistry, dependencies: workspaceDependencies,
     })
     const config = join(directory, 'cordis.yml')
-    await writeFile(config, `- name: cordis:agents\n- name: cordis:systemPrompt\n- name: cordis:tools\n- name: cordis:dependencies\n  config:\n    source: ${JSON.stringify(source)}\n`)
+    await writeFile(config, `- name: cordis:agents\n- name: cordis:systemPrompt\n- name: cordis:tools\n- name: cordis:toolRegistry\n- name: cordis:dependencies\n  config:\n    source: ${JSON.stringify(source)}\n`)
     await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(config).href } })
     await ctx.loader.await()
     for (const entry of ctx.loader.entries()) await entry.fiber?.await()
     const environment = { ...process.env }
     const request = { signal: new AbortController().signal, name: 'load_workspace_dependencies', arguments: {} }
-    const results = await Promise.all(['first', 'second'].map(id => ctx.tools.execute({ ...request, callId: ToolCallId(id) })))
+    const results = await Promise.all(['first', 'second'].map(id => executeToolFixture(ctx, { ...request, callId: brandString<ToolCallId>(id) })))
     for (const result of results) {
       expect(result.isError).toBe(false)
       expect(result.content).toEqual([{ type: 'text', text: JSON.stringify(workspaceDependencyPaths(source, manifest), undefined, 2) }])
@@ -215,7 +333,7 @@ it('loads the real tool through Cordis, exposes payload paths in place, and unre
     const entry = [...ctx.loader.entries()].find(entry => entry.options.name === 'cordis:dependencies')
     expect(entry).toBeDefined()
     await entry?.fiber?.dispose()
-    expect(ctx.tools.schemas().some(tool => tool.name === 'load_workspace_dependencies')).toBe(false)
+    expect(ctx.tools.getAll().some(tool => tool.name === 'load_workspace_dependencies')).toBe(false)
   } finally {
     await ctx.fiber.dispose()
   }
@@ -237,7 +355,7 @@ it('uses a payload in place without copying and tolerates a payload without Node
   })
   await expect(readFile(join(directory, 'home', 'dsh-runtimes', 'dsh-primary-runtime', 'runtime.json'))).rejects.toMatchObject({ code: 'ENOENT' })
   await rm(paths.python)
-  await expect(resolvePrimaryRuntime(source)).rejects.toMatchObject({ code: 'ENOENT' })
+  await expect(resolvePrimaryRuntime(source)).rejects.toMatchObject({ ...INVALID_PAYLOAD, cause: { code: 'ENOENT' } })
 })
 
 it('rejects a payload whose Node.js or pnpm version is malformed', async () => {
@@ -250,14 +368,17 @@ it('rejects a payload whose Node.js or pnpm version is malformed', async () => {
 async function tool(config: workspaceDependencies.Config) {
   const ctx = new Context()
   try {
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    const fiber = ctx.plugin(workspaceDependencies, config)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const fiber = ctx.use(workspaceDependencies, config)
     await fiber
-    const execute = () => ctx.tools.execute({
+    const execute = () => executeToolFixture(ctx, {
       signal: new AbortController().signal, name: 'load_workspace_dependencies',
-      arguments: {}, callId: ToolCallId('dependencies'),
+      arguments: {}, callId: brandString<ToolCallId>('dependencies'),
     })
     return { ctx, fiber, execute }
   } catch (error) {
@@ -347,7 +468,7 @@ it.each([false, true])('disposal waits for pending filesystem preparation (failu
     release()
     await disposal
     expect((await pending).isError).toBe(failure)
-    expect(ctx.tools.schemas().some(value => value.name === 'load_workspace_dependencies')).toBe(false)
+    expect(ctx.tools.getAll().some(value => value.name === 'load_workspace_dependencies')).toBe(false)
   } finally {
     release()
     await pending

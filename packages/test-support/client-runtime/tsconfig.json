@@ -3,12 +3,18 @@
   "compilerOptions": {
     "rootDir": "src",
     "outDir": "lib/types",
-    "types": ["client-build-environment", "node"]
+    "types": [
+      "client-build-environment",
+      "node"
+    ]
   },
   "include": [
     "src"
   ],
   "references": [
+    {
+      "path": "../../client/config"
+    },
     {
       "path": "../../../vendor/cordis"
     },
@@ -25,7 +31,13 @@
       "path": "../../api/session-controller/tsconfig.client.json"
     },
     {
+      "path": "../../client/ui-session-status/tsconfig.client.json"
+    },
+    {
       "path": "../../api/workspace-controller/tsconfig.client.json"
+    },
+    {
+      "path": "../../api/remote-access/tsconfig.client.json"
     },
     {
       "path": "../../attachment/attachment"
@@ -58,6 +70,15 @@
       "path": "../../client/ui-renderer"
     },
     {
+      "path": "../../client/ui-responsive"
+    },
+    {
+      "path": "../../client/ui-theme/tsconfig.client.json"
+    },
+    {
+      "path": "../../client/ui-workspace/tsconfig.client.json"
+    },
+    {
       "path": "../../client/ui-session"
     },
     {
@@ -70,16 +91,19 @@
       "path": "../../api/remotes/tsconfig.client.json"
     },
     {
-      "path": "../../client/modules"
+      "path": "../../client/modules/tsconfig.client.json"
     },
     {
-      "path": "../../client/web"
+      "path": "../../client/web/tsconfig.client.json"
     },
     {
       "path": "../remote-mock"
     },
     {
-      "path": "../../client/hmr"
+      "path": "../../client/hmr/tsconfig.client.json"
+    },
+    {
+      "path": "../../client/ui-context-menu"
     }
   ]
 }

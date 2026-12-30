@@ -12,13 +12,16 @@
       "path": "../../core/session"
     },
     {
-      "path": "../../ptc-runtime/ptc-runtime"
+      "path": "../../core/session-store"
     },
     {
       "path": "../../../vendor/cosmokit"
     },
     {
       "path": "../../../vendor/cordis"
+    },
+    {
+      "path": "../../../vendor/schemastery"
     },
     {
       "path": "../../llm/llm"
@@ -34,15 +37,6 @@
     },
     {
       "path": "../../interaction/user-approval"
-    },
-    {
-      "path": "../../runtime-diagnostics/invariants"
-    },
-    {
-      "path": "../../sandbox/sandbox"
-    },
-    {
-      "path": "../../sandbox/sandbox-policy"
     }
   ]
 }

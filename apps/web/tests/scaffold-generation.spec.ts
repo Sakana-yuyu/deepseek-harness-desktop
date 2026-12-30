@@ -5,10 +5,13 @@ import { join } from 'node:path'
 import { parseSessionLog, prepareSessionSnapshotFixtureForComparison } from '@deepseek-ai/dsh-llm-replay'
 import {
   assertFixtureInventory,
+  normalizeWebSessionVolatiles,
   parseSeedFixture,
   recordedSessionFixturePath,
+  resolveWebSidecar,
   selectedSessionFixture,
 } from './scaffold.ts'
+import { REPO_ROOT } from './support.ts'
 
 const roots: string[] = []
 
@@ -101,5 +104,52 @@ describe('Web snapshot generation filenames', () => {
 
     await expect(assertFixtureInventory(root, ['session.jsonl', 'ui.expected.md']))
       .resolves.toBeUndefined()
+  })
+})
+
+describe('Web snapshot working directories', () => {
+  it.each([
+    ['/workspace', '/workspace/recipient', '/workspace-other/result.txt'],
+    ['C:\\workspace', 'C:\\workspace\\recipient', 'C:\\workspace-other\\result.txt'],
+  ])('preserves recipient subdirectories below %s', (workspace, recipient, sibling) => {
+    const log = `${JSON.stringify({ type: 'session', cwd: recipient })}\n`
+      + `${JSON.stringify({ path: recipient, unrelated: sibling })}\n`
+    const relative = recipient.slice(workspace.length)
+
+    expect(normalizeWebSessionVolatiles(log, workspace, 'workspace')).toBe(
+      `${JSON.stringify({ type: 'session', cwd: `{{cwd}}${relative}` })}\n`
+      + `${JSON.stringify({ path: `{{cwd}}${relative}`, unrelated: sibling })}\n`,
+    )
+  })
+
+  it.each([undefined, ''])('rejects workspace mode with cwd %j', (workspace) => {
+    const log = `${JSON.stringify({ type: 'session', cwd: '/workspace/recipient' })}\n`
+    expect(() => normalizeWebSessionVolatiles(log, workspace, 'workspace'))
+      .toThrow('workspace cwd normalization requires a non-empty workspaceCwd')
+  })
+
+  it('uses the Session directory by default without requiring a workspace', () => {
+    const log = `${JSON.stringify({ type: 'session', cwd: '/workspace/recipient' })}\n`
+    expect(normalizeWebSessionVolatiles(log)).toBe(
+      `${JSON.stringify({ type: 'session', cwd: '{{cwd}}' })}\n`,
+    )
+  })
+})
+
+describe('Web sidecar resolution', () => {
+  it('resolves owned, same-suite, and cross-suite sidecar sources', () => {
+    const fixtureDir = join(REPO_ROOT, 'snapshots/web/connector-recommendations')
+    expect(resolveWebSidecar(fixtureDir, undefined, 'system-prompt.expected.md')).toEqual({
+      path: join(fixtureDir, 'system-prompt.expected.md'),
+      owned: true,
+    })
+    expect(resolveWebSidecar(fixtureDir, 'fresh-round-trip', 'system-prompt.expected.md')).toEqual({
+      path: join(REPO_ROOT, 'snapshots/web/fresh-round-trip/system-prompt.expected.md'),
+      owned: false,
+    })
+    expect(resolveWebSidecar(fixtureDir, 'session/ptc-turn-scoped', 'tool-schemas.expected.json')).toEqual({
+      path: join(REPO_ROOT, 'snapshots/session/ptc-turn-scoped/tool-schemas.expected.json'),
+      owned: false,
+    })
   })
 })

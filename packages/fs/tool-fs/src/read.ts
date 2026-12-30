@@ -5,11 +5,12 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { GenericCallView, ReadResultView, ToolResult } from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-fs'
+import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
+import type { GenericCallView, ReadResultView, ToolExecution, ToolResult } from '@deepseek-ai/dsh-tools'
+import type { FsInfo, FsTarget } from '@deepseek-ai/dsh-fs'
 import { buildWindow, formatReadOutput, langFromPath, readMetaFromMeta } from './read-render.ts'
-import { resolveRegularReadTarget } from './read-target.ts'
+import { requireRegularReadTarget, resolveRegularReadTarget } from './read-target.ts'
+import type { CallFileSelection, CallFiles } from './exec-host.ts'
 
 /** Default and maximum number of lines returned by one `read` call (the `readLimit` config). */
 export const READ_LIMIT = 2000
@@ -41,7 +42,7 @@ interface ReadInput {
 
 function parsePositiveInteger(value: number, name: string): number {
   if (!Number.isFinite(value) || !Number.isInteger(value) || value < 1) {
-    throw new Error(`${name} must be a positive integer`)
+    throw new ToolArgsError([`${name} must be a positive integer`])
   }
   return value
 }
@@ -53,29 +54,51 @@ function parsePositiveInteger(value: number, name: string): number {
  * @returns the validated input with `offset` defaulted to 1 and `limit` to `maxLimit`.
  */
 export function parseReadArgs(args: { file_path: string; offset?: number; limit?: number }, maxLimit: number): ReadInput {
-  if (args.file_path.trim().length === 0) throw new Error('file_path must be a non-empty string')
+  if (args.file_path.trim().length === 0) throw new ToolArgsError(['file_path must be a non-empty string'])
   const offset = args.offset === undefined ? 1 : parsePositiveInteger(args.offset, 'offset')
   const limit = args.limit === undefined ? maxLimit : parsePositiveInteger(args.limit, 'limit')
-  if (limit > maxLimit) throw new Error(`limit must be less than or equal to ${maxLimit}`)
+  if (limit > maxLimit) throw new ToolArgsError([`limit must be less than or equal to ${maxLimit}`])
   return { filePath: args.file_path, offset, limit }
 }
 
-/**
- * Register the `read` tool and its scope-aware system-prompt guidance.
- * @param ctx - the plugin context; registrations are effects scoped to it, and execution uses its `fs` service.
- * @param caps - the deployment's resolved read caps (plugin config after defaulting).
- */
-export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
-  ctx.systemPrompt.section({
-    name: 'tool:read',
-    order: ctx.systemPrompt.getSectionOrder('TOOL_READ'),
-    text: ({ scope }) => ctx.tools.get('read', scope) === undefined
-      ? ''
-      : 'Use the read tool — not shell commands like cat — to inspect text files. Use offset and limit to continue reading large files.',
-  })
+async function loadReadChunks(
+  ctx: Context,
+  files: CallFiles,
+  exec: ToolExecution,
+  filePath: string,
+  streamMinSize: number,
+): Promise<{ target: FsTarget; info: FsInfo; chunks: AsyncIterable<string> | readonly string[] }> {
+  if (files.fs.readRegular !== undefined) {
+    const result = await files.fs.readRegular(filePath, { ...files.resolveOptions, streamMinSize })
+    const info = requireRegularReadTarget(ctx, result.target, result.status === 'absent' ? undefined : result.info, exec)
+    const chunks = result.status === 'file' ? [result.content] : await files.fs.streamText(result.target, exec.signal)
+    return { target: result.target, info, chunks }
+  }
+  // One stat: absence observation OR type check + size routing + present version.
+  // A concurrent write can only make a later guarded mutation fail stale and require reread.
+  const { target, info } = await resolveRegularReadTarget(ctx, files, exec, filePath)
+  // Stream when the file is large OR size is unknown, so a size-less backend
+  // never buffers an arbitrarily large file.
+  const chunks = info.size === undefined || info.size >= streamMinSize
+    ? await files.fs.streamText(target, exec.signal)
+    : [await files.fs.readText(target, exec.signal)]
+  return { target, info, chunks }
+}
 
+/**
+ * Register the `read` tool and its system-prompt guidance with the same lifetime.
+ * @param ctx - the plugin context; registrations are effects scoped to it, and execution uses the files of each call's execution host.
+ * @param caps - the deployment's resolved read caps (plugin config after defaulting).
+ * @param selection - the plugin's selection of each call's files.
+ */
+export function applyReadTool(ctx: Context, caps: ReadToolCaps, selection: CallFileSelection): void {
   ctx.tools.register(defineTool({
     name: 'read',
+    guidance: {
+      order: 'TOOL_READ',
+      text: 'Use the read tool — not shell commands like cat, sed, head, or tail — to inspect text files. Use offset and limit to read a line range or continue a large file.',
+      retirement: 'The read tool is no longer available. Its guidance no longer applies.',
+    },
     description: 'Read a UTF-8 text file and return line-numbered content.',
     parameters: {
       file_path: { type: 'string', required: true, description: 'Path to read, resolved by the filesystem backend.' },
@@ -87,7 +110,7 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
         type: 'object',
         additionalProperties: false,
         properties: {
-          path: { type: 'string', required: true },
+          path: { type: 'string', required: true, description: 'Canonical absolute path in the filesystem execution world.' },
           offset: { type: 'integer', required: true },
           lines: {
             type: 'array',
@@ -134,17 +157,11 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
     },
     // Observation races fail closed because guarded mutations re-check the version in-lock.
     isConcurrencySafe: () => true,
+    host: 'bound',
     async execute(args, exec) {
       const input = parseReadArgs(args, caps.limit)
-      // One stat: absence observation OR type check + size routing + present version.
-      // A concurrent write can only make a later guarded mutation fail stale and require reread.
-      const { target, info } = await resolveRegularReadTarget(ctx, exec, input.filePath)
-
-      // Stream when the file is large OR size is unknown, so a size-less backend
-      // never buffers an arbitrarily large file.
-      const chunks = info.size === undefined || info.size >= caps.streamMinSize
-        ? await ctx.fs.streamText(target, exec.signal)
-        : [await ctx.fs.readText(target, exec.signal)]
+      const files = await selection.files(exec)
+      const { target, info, chunks } = await loadReadChunks(ctx, files, exec, input.filePath, caps.streamMinSize)
       const window = await buildWindow(
         chunks,
         { offset: input.offset, limit: input.limit, maxLineLength: caps.maxLineLength, maxBytes: caps.maxBytes },
@@ -152,7 +169,7 @@ export function applyReadTool(ctx: Context, caps: ReadToolCaps): void {
       )
 
       const outcome = {
-        path: target.displayPath,
+        path: files.fs.processPath(target),
         offset: input.offset,
         lines: window.lines,
         totalLines: window.totalLines,

@@ -1,36 +1,16 @@
 /**
  * Display resolution for roster presets, shared by every surface that renders
  * preset names: shipped presets resolve through locale dictionary keys, and
- * user-authored metadata is never translated. A pure fold with no imports, so
+ * user-authored metadata is never translated. A pure fold with no runtime imports, so
  * browser bundles inline it and the Host uses the same single home for which
  * shipped id carries which copy key.
  * @module @deepseek-ai/dsh-agent-preset-registry/display
  */
 
-/** Dictionary keys carrying one shipped preset's display copy. */
-export type BuiltInPresetCopyKey =
-  | 'presetStandardName' | 'presetStandardDescription'
-  | 'presetPtcName' | 'presetPtcDescription'
-  | 'presetMinimalName' | 'presetMinimalDescription'
-  | 'presetCordisName' | 'presetCordisDescription'
+import type { BuiltInPresetCopyKey, PresetDisplaySource, PresetDisplayText } from './types.ts'
 
-/** Preset roster fields needed to resolve display copy. */
-export interface PresetDisplaySource {
-  /** Stable preset id. */
-  readonly id: string
-  /** Unlocalized name published by the preset. */
-  readonly name?: string
-  /** Unlocalized description published by the preset. */
-  readonly description?: string
-}
-
-/** Display copy resolved for the active locale. */
-export interface PresetDisplayText {
-  /** Localized built-in name or the preset's own fallback name. */
-  readonly name: string
-  /** Localized built-in description or the preset's own description. */
-  readonly description?: string
-}
+/** Picker restrictions accepted on preset declarations. Omit the field for ordinary choices. */
+export const PRESET_AVAILABILITIES = ['legacy', 'hidden'] as const
 
 interface PresetLocaleKeys {
   readonly name: BuiltInPresetCopyKey
@@ -39,9 +19,9 @@ interface PresetLocaleKeys {
 
 const BUILT_IN_PRESET_KEYS: Readonly<Partial<Record<string, PresetLocaleKeys>>> = {
   standard: { name: 'presetStandardName', description: 'presetStandardDescription' },
-  ptc: { name: 'presetPtcName', description: 'presetPtcDescription' },
+  chat: { name: 'presetChatName', description: 'presetChatDescription' },
+  ptc: { name: 'presetAgentName', description: 'presetAgentDescription' },
   minimal: { name: 'presetMinimalName', description: 'presetMinimalDescription' },
-  cordis: { name: 'presetCordisName', description: 'presetCordisDescription' },
 }
 
 /**
@@ -51,7 +31,7 @@ const BUILT_IN_PRESET_KEYS: Readonly<Partial<Record<string, PresetLocaleKeys>>> 
  * @returns true for a shipped preset id without a published name.
  */
 export function isBuiltInPreset(preset: PresetDisplaySource): boolean {
-  return preset.name === undefined && BUILT_IN_PRESET_KEYS[preset.id] !== undefined
+  return preset.name === undefined && Object.hasOwn(BUILT_IN_PRESET_KEYS, preset.id)
 }
 
 /**

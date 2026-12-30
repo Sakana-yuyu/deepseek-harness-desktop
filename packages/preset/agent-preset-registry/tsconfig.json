@@ -36,6 +36,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../session/session-projection"
     },
     {
@@ -52,9 +55,6 @@
     },
     {
       "path": "../../util/atomic-write"
-    },
-    {
-      "path": "../../runtime-diagnostics/invariants"
     },
     {
       "path": "../../boot/hmr"

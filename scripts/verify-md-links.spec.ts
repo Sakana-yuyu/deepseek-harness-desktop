@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { anchorCache, documentAnchors, findViolations, githubSlug, markdownLinkSourcePaths } from './verify-md-links.ts'
+import { documentAnchors, findViolations, githubSlug, markdownLinkCache, markdownLinkSourcePaths } from './verify-md-links.ts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -27,7 +27,7 @@ function layout(files: Record<string, string>): string {
 }
 
 function violationsIn(root: string, rel: string): { url: string; reason: string }[] {
-  return findViolations(join(root, rel), anchorCache(), root).map(({ url, reason }) => ({ url, reason }))
+  return findViolations(join(root, rel), markdownLinkCache(), root).map(({ url, reason }) => ({ url, reason }))
 }
 
 describe('Markdown source discovery', () => {
@@ -37,7 +37,7 @@ describe('Markdown source discovery', () => {
       'packages/README.zh.md': '[removed group](removed/README.zh.md)\n',
     })
     const sources = markdownLinkSourcePaths(root)
-    const violations = sources.flatMap(file => findViolations(join(root, file), anchorCache(), root))
+    const violations = sources.flatMap(file => findViolations(join(root, file), markdownLinkCache(), root))
     expect(violations.map(({ file, reason }) => ({ file, reason })).sort((a, b) => a.file.localeCompare(b.file)))
       .toEqual([
         { file: join('packages', 'README.md'), reason: 'target' },
@@ -45,19 +45,21 @@ describe('Markdown source discovery', () => {
       ])
   })
 
-  it('checks package instructions and nested docs while excluding frozen notes', () => {
+  it('checks package instructions, nested docs, and detail documents while excluding frozen notes', () => {
     const root = layout({
       'packages/AGENTS.md': '[missing](missing.md)\n',
       'packages/core/README.md': '[missing](missing.md)\n',
       'packages/core/probe/README.md': '[missing](missing.md)\n',
+      'packages/core/probe/docs/DETAIL.md': '![missing](missing.png)\n',
       '.agents/notes/archived/process/frozen.md': '[historical](missing.md)\n',
     })
     const sources = markdownLinkSourcePaths(root)
-    const violations = sources.flatMap(file => findViolations(join(root, file), anchorCache(), root))
+    const violations = sources.flatMap(file => findViolations(join(root, file), markdownLinkCache(), root))
     expect(violations.map(({ file }) => file).sort()).toEqual([
       join('packages', 'AGENTS.md'),
       join('packages', 'core', 'README.md'),
       join('packages', 'core', 'probe', 'README.md'),
+      join('packages', 'core', 'probe', 'docs', 'DETAIL.md'),
     ])
   })
 })
@@ -106,13 +108,26 @@ describe('documentAnchors', () => {
 })
 
 describe('findViolations fragments', () => {
-  it('accepts resolving same-file and cross-file fragments, non-md fragments, and externals', () => {
+  it('accepts resolving same-file and cross-file fragments, non-line non-md fragments, and externals', () => {
     const root = layout({
-      'a.md': '# A\n\n## Deferred work\n\n[self](#deferred-work) [b](b.md#part-two) [code](x.ts#L10) [ext](https://x.example/#frag)\n',
+      'a.md': '# A\n\n## Deferred work\n\n[self](#deferred-work) [b](b.md#part-two) [code](x.ts) [section](x.ts#section) [ext](https://x.example/x.ts#L10)\n',
       'b.md': '# B\n\n## Part two\n',
       'x.ts': 'export {}\n',
     })
     expect(violationsIn(root, 'a.md')).toEqual([])
+  })
+
+  it('rejects local source line fragments and colon-line labels while allowing external line links', () => {
+    const root = layout({
+      'a.md': '# A\n\n[single](x.ts#L10) [range](x.ts#L10-L20) [`x.ts:10`](x.ts) [`dir/x.ts:10-20`](x.ts) [ext](https://x.example/x.ts#L10-L20)\n',
+      'x.ts': 'export {}\n',
+    })
+    expect(violationsIn(root, 'a.md')).toEqual([
+      { url: 'x.ts#L10', reason: 'line-reference' },
+      { url: 'x.ts#L10-L20', reason: 'line-reference' },
+      { url: 'x.ts', reason: 'line-reference' },
+      { url: 'x.ts', reason: 'line-reference' },
+    ])
   })
 
   it('rejects a same-file fragment that names no heading or <a id>', () => {

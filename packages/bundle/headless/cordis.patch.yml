@@ -1,21 +1,25 @@
 # The dsh-headless bundle patch: one-shot task mode directly over dsh-base.
 # It mounts no Host, HTTP server, Web runtime, or browser plugin. An ordinary
 # provider plugin injects `cmdlineArgs`, parses the task positional
-# (`dsh --profile headless "<task>"`), the `--session-id` and `--json` options,
-# and this app's --help, then the direct driver creates a fresh Agent, or adopts
+# (`dsh --profile headless "<task>"`), Session identity, permission and output
+# options, and this app's --help, then the direct driver creates a fresh Agent, or adopts
 # the exact Session the flag names, through the core registry and prints its
 # durable result.
 
 - id: system-prompt
   config:
-    personaSuffix: Your working directory is {{cwd}}.
     personaPrefix: >-
       You are a coding agent powered by the {{model}} model.
 
-- id: tools
-  config:
-    # Keep the same temporary process-wide PTC mode opt-in as the Web surface.
-    mode: !!js process.env.DSH_TOOLS_MODE
+- id: tool-registry-native
+  disabled: true
+
+- id: tool-registry-ptc
+  disabled: false
+
+# Session adoption reads the registry's projection. An earlier bundle may supply its default.
+- id: agent-preset-registry
+  disabled: false
 
 - insert:
     - id: headless-startup
@@ -30,5 +34,23 @@
         sessionId: !!js ctx.headlessStartup.sessionId
         json: !!js ctx.headlessStartup.json
 
+# Replacing config retains the base mode/root defaults while adding the CLI grants.
+- id: sandbox-policy
+  inject: [headlessStartup]
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots: !!js ctx.headlessStartup.additionalWritableRoots
+
 - id: hmr
+  disabled: true
+
+# One-shot jobs use launch-time credentials instead of the interactive store.
+- id: credentials
+  disabled: true
+
+- id: authorization
+  disabled: true
+
+- id: deepseek-account
   disabled: true

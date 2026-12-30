@@ -2,30 +2,30 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/subagent.md
-/subagent:
-  en: 7ef8cafc02c317b5
-  zh: 1ccf8273c706b436
-/subagent/two-kinds-of-capability-discovered-two-ways:
-  en: 7be7cbc224948ed1
-  zh: 6da4f61394ed900e
-/subagent/the-one-shot-start-request:
-  en: 37b7876d6f186642
-  zh: 196a9df4fca5a4fd
-/subagent/continuable-children-and-activations:
-  en: 6cc3f373d6ad49b2
-  zh: dd2cf41fbbc5fbe9
-/subagent/durable-enumeration-listchildren-listdescendants-and-their-entries:
-  en: 5ff018408210d739
-  zh: 909d4a1788d65629
-/subagent/the-terminal-result-subagentresult:
-  en: 6070effb5f84f701
-  zh: 2b8a6980ceb0b7b2
-/subagent/a-one-shot-run-subagentrun:
-  en: 39df94dd1343ffde
-  zh: 047605d7f5ba91ae
-/subagent/the-provider-contract-subagentprovider:
-  en: cb05cffdb837b7bc
-  zh: a53133845d673f0a
-/subagent/in-process-backends-permission-depth-and-seed:
-  en: 3290c070c97c284d
-  zh: ebced35b081ea1c2
+/subagents:
+  en: 3d828004dee084c6
+  zh: f71296b677691151
+/subagents/capabilities-and-activation-requests:
+  en: 5747410f3e09dc6e
+  zh: 86270b2a89b98a27
+/subagents/local-children-and-activations:
+  en: 8c2d4b6af9e6b52c
+  zh: a4eb364ec2744f2e
+/subagents/agent-names:
+  en: 55b2912080a2b021
+  zh: d234521ecce44275
+/subagents/messages-interruption-and-model-selection:
+  en: 96138a0f582c3bd5
+  zh: deaba33420e49c8c
+/subagents/durable-enumeration:
+  en: f656b49b6f8fd414
+  zh: 789887ddab123d61
+/subagents/results-and-backend-handles:
+  en: 69ea5bed7d9fb64a
+  zh: b187a822b813e80a
+/subagents/the-provider-contract-subagentprovider:
+  en: f7c38d84b07a0c37
+  zh: c248986279568025
+/subagents/durable-enumeration-listdescendants-and-catalog-entries:
+  en: 8eebf97fd8893a2e
+  zh: 9ebeee77abed93a6

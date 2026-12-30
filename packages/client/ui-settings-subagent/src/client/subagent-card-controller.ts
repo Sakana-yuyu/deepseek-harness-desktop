@@ -1,6 +1,6 @@
 /** Shared presentation and actions for the two Host-owned Subagent settings sections. */
 
-import type { SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SubagentLimitsCardFace, SubagentLimitsCardState } from './subagent-limits-card-controller.ts'
 import type {
   SubagentModelSelectionCardFace, SubagentModelSelectionCardState,
@@ -12,7 +12,10 @@ export interface SubagentCardFace {
   editLimit: SubagentLimitsCardFace['edit']
   resetLimit: SubagentLimitsCardFace['resetField']
   toggleEnabled: SubagentModelSelectionCardFace['toggleEnabled']
+  toggleParentModel: SubagentModelSelectionCardFace['toggleParentModel']
   toggleModel: SubagentModelSelectionCardFace['toggleModel']
+  setProviderModels: SubagentModelSelectionCardFace['setProviderModels']
+  selectDefault: SubagentModelSelectionCardFace['selectDefault']
   retryCatalog: SubagentModelSelectionCardFace['retryCatalog']
   /** Save valid drafts through their owning namespace controllers. */
   save: () => void
@@ -57,7 +60,10 @@ export function subagentCardFace(
     editLimit: limits.edit,
     resetLimit: limits.resetField,
     toggleEnabled: models.toggleEnabled,
+    toggleParentModel: models.toggleParentModel,
     toggleModel: models.toggleModel,
+    setProviderModels: models.setProviderModels,
+    selectDefault: models.selectDefault,
     retryCatalog: models.retryCatalog,
     save: () => {
       const limitState = limits.hooks.subagentLimitsCard.getSnapshot()

@@ -7,7 +7,7 @@
  * without depending on dsh-llm; see that package's README for the
  * nominal-typing policy.
  *
- * @module @deepseek-ai/dsh-llm/brand
+ * @module @deepseek-ai/dsh-llm/src/brand.ts
  */
 
 import { brandString, type Branded } from '@deepseek-ai/dsh-brand'
@@ -50,6 +50,12 @@ export type ProviderRequestId = Branded<'ProviderRequestId'>
 export function ProviderRequestId(id: string): ProviderRequestId {
   return brandString<ProviderRequestId>(id)
 }
+
+/**
+ * Provider-issued trace identifier retained for diagnostics across package boundaries. An endpoint may
+ * assign it before the request reaches the service that assigns a {@link ProviderRequestId}.
+ */
+export type ProviderTraceId = Branded<'ProviderTraceId'>
 
 /** Identity of one model streaming attempt, unique within one Agent lifecycle. */
 export type LlmAttemptId = Branded<'LlmAttemptId'>

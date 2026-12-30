@@ -1,0 +1,13 @@
+# Replays the native-then-PTC denial details with the scoped REPL.
+- id: tool-registry-native
+  disabled: false
+
+- id: tool-registry-ptc
+  disabled: true
+
+- insert:
+    - id: ptc-runtime
+      name: '@deepseek-ai/dsh-ptc-runtime-node'
+      config: {}
+    - id: structured-denial-fixture
+      name: './deny.mjs'

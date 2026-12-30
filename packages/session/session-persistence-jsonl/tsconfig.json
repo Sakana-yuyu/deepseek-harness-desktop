@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../../util/brand"
+    },
+    {
       "path": "../../../native/system/packages/entry"
     },
     {
@@ -25,6 +28,9 @@
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../session-persistence"

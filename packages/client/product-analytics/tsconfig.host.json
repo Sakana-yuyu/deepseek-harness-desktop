@@ -23,19 +23,25 @@
       "path": "../../host/product-telemetry-otel"
     },
     {
+      "path": "../../telemetry/host-environment"
+    },
+    {
       "path": "../../credentials/credentials"
     },
     {
-      "path": "../../credentials/deepseek-account"
+      "path": "../../account/deepseek-account"
     },
     {
-      "path": "../../host/webserver"
+      "path": "../../host/webserver/tsconfig.host.json"
     },
     {
       "path": "../../core/session"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../core/session-store"
+    },
+    {
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../llm/llm"

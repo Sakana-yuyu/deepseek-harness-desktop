@@ -39,16 +39,16 @@
       name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
       config:
         enabled: true
-        allowedModels:
-          - provider: mock
-            model: mock-routed
+        allowParentModel: false
+        defaultModel:
+          provider: mock
+          model: mock-routed
 
     - id: tool-subagent-dsh-sdk
       name: '../../../packages/subagent/subagent-dsh-sdk/tests/fixtures/loader/scoped-tool-subagent.ts'
       config:
         provider: dsh-sdk
         toolName: subagent
-        enableRunInBackground: false
         agentOptions:
           maxTokens: 777
         maxDepth: 'provider-managed'
@@ -63,3 +63,7 @@
 - id: session-log-deepseek
   config:
     enabled: false
+
+- insert:
+    - id: await-external-subagents
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/subagent-settlement-barrier.ts'

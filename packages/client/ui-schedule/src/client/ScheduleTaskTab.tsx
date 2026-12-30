@@ -1,29 +1,19 @@
 /**
- * The task tab's body: one retained task's detail in the right Sidebar.
- *
- * The tab's layout record stores nothing durable. It selects its task from the
- * shared Host catalog by the navigation parameters it was opened with and
- * renders the same `TaskDetail` component the Tasks page renders, so both views
- * offer identical fields, timing edits, saved deliveries, confirmed deletion,
- * and the original Session link. A record restored by a reload carries no
- * parameters, so the body falls back to the provider-owned binding that the
- * navigation wrote; a retained edit draft keeps the detail on screen after the
- * catalog row disappears, and a confirmed deletion closes this tab once the
- * refreshed catalog reports the row gone; without a draft, the body reports
- * that the task is gone.
- *
- * The parameters name the task's original Session, and every mutation carries
- * that binding, so reading or deleting from here never activates a Session.
+ * Restores task identity from the tab binding when navigation parameters are absent. Retain unsaved
+ * details through catalog changes and close after confirmed deletion and refresh. Reading or deleting by
+ * task ID never activates a Session.
+ * @see [Understand the implementation](../../README.md#understand-the-implementation)
  */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { IconClockOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { IconClockOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule/client'
 import type { CatalogSnapshot } from './catalog-source.ts'
 import { CatalogFeedback } from './CatalogFeedback.tsx'
 import { TaskDetail, useTaskDetail, type TaskDetailInjected } from './TaskDetail.tsx'
 import type { TaskTabBindings } from './task-tab-bindings.ts'
+import type { TaskEditorStoreProps } from './editor-store.ts'
 import { useTaskTabTarget } from './task-tab-target.ts'
 import css from './TaskManagerPage.module.css'
 
@@ -44,6 +34,7 @@ export interface ScheduleTaskTabInjected extends TaskDetailInjected, ScheduleTas
 
 /** Props of the task tab's body: the tab it draws, localized copy, and its catalog face. */
 export type ScheduleTaskTabProps = PropsRuntime<'sidebar.right.pane.tab'>
+  & TaskEditorStoreProps
   & PropsLocale<'schedule.manager'>
   & InjectFace<ScheduleTaskTabInjected>
 
@@ -67,15 +58,8 @@ export function ScheduleTaskTab(props: ScheduleTaskTabProps): ReactNode {
   const catalog = useCatalog(snapshot => snapshot)
   const detail = useTaskDetail(props, catalog, params?.id)
   const { task, record: catalogRecord } = detail
-  // A restored tab can appear with a task whose creation the last successful read
-  // has not seen yet, so the retained records state that this tab's task is gone
-  // only from a read requested after the baseline for its current navigation - the
-  // rule the created-task card applies to a missing record. The baseline is the
-  // request ordinal this tab observed when it started showing that navigation: the
-  // Sidebar navigates a tab again without remounting its component, so the
-  // navigation's revision moves the baseline, while a restored tab whose binding is
-  // forgotten keeps the baseline it appeared with. A row the records already hold is
-  // shown from whatever read published it.
+  // Only a read issued after the current navigation can establish that a restored task is gone. Reset
+  // the request baseline on navigation changes because the tab can be reused without a remount.
   const navigationRevision = navigated ? tab.navigation.revision : undefined
   const [baseline, setBaseline] = useState(() => (
     { revision: navigationRevision, request: catalog.readRequest }
@@ -107,6 +91,8 @@ export function ScheduleTaskTab(props: ScheduleTaskTabProps): ReactNode {
     taskBindings.forget(sessionId, { id: tab.id, kind: tab.kind, contentId: tab.contentId })
   }, [taskBindings, sessionId, tab.id, tab.kind, tab.contentId, recovered, navigated, answered, catalogRecord])
 
+  const closeTab = useCallback((): void => { tab.actions.close() }, [tab.actions])
+
   if (task === undefined) {
     // A tab this window cannot name a task for has nothing left to load once a
     // read succeeds, so it states the task's absence rather than reporting a load
@@ -130,8 +116,7 @@ export function ScheduleTaskTab(props: ScheduleTaskTabProps): ReactNode {
       {...detail.props}
       task={task}
       authoritative={catalogRecord !== undefined}
-      onDeleted={() => { tab.actions.close() }}
-      withinSession={sessionId}
+      onDeleted={closeTab}
     />
   </div>
 }

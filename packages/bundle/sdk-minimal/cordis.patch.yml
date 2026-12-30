@@ -23,6 +23,9 @@
     - id: plugin-package-inventory-deepseek
       name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
 
+    - id: deepseek-auth
+      name: '@deepseek-ai/dsh-deepseek-auth'
+
     - id: llm-deepseek
       name: '@deepseek-ai/dsh-llm-deepseek-api-key'
       config:
@@ -35,8 +38,37 @@
 
     # Shared projection registry: sandbox-policy and terminal-bash fold
     # sandbox-mode state through its units and require it as a hard injection.
+    - id: filesystem
+      name: '@deepseek-ai/dsh-fs-local'
+
+    - id: attachment-local
+      name: '@deepseek-ai/dsh-attachment-local'
+
+    - id: tool-fs
+      name: '@deepseek-ai/dsh-tool-fs'
+      config:
+        read: false
+        readImage: true
+        write: false
+        edit: false
+
+    - id: working-directory
+      name: '@deepseek-ai/dsh-working-directory'
+
+    - id: working-directory-context
+      name: '@deepseek-ai/dsh-working-directory-context'
+
     - id: session-projection
       name: '@deepseek-ai/dsh-session-projection'
+
+    - id: token-meter
+      name: '@deepseek-ai/dsh-token-meter'
+
+    - id: compaction-basic
+      name: '@deepseek-ai/dsh-compaction-basic'
+
+    - id: image-offload
+      name: '@deepseek-ai/dsh-compaction-image-offload'
 
     - id: sandbox-policy
       name: '@deepseek-ai/dsh-sandbox-policy'
@@ -72,7 +104,7 @@
       name: '@deepseek-ai/dsh-llm'
 
     - id: session
-      name: '@deepseek-ai/dsh-session'
+      name: '@deepseek-ai/dsh-session-store'
 
     - id: session-title
       name: '@deepseek-ai/dsh-session-title'
@@ -91,11 +123,15 @@
     - id: tools
       name: '@deepseek-ai/dsh-tools'
 
+    - id: tool-registry-native
+      name: '@deepseek-ai/dsh-tool-registry-native'
+
     - id: mcp-resources
       name: '@deepseek-ai/dsh-mcp-resources'
 
     - id: agent
       name: '@deepseek-ai/dsh-agent'
+
 
     - id: llm-retry
       name: '@deepseek-ai/dsh-llm-retry'
@@ -103,25 +139,8 @@
     - id: jobs
       name: '@deepseek-ai/dsh-jobs-local'
 
-    - id: invariants
-      name: '@deepseek-ai/dsh-invariants'
-
-    - id: session-invariant
-      name: '@deepseek-ai/dsh-session/invariant'
-
-    - id: agent-invariant
-      name: '@deepseek-ai/dsh-agent/invariant'
-
-    - id: scope-invariant
-      name: '@deepseek-ai/dsh-scope/invariant'
-
-    - id: agent-loop-invariant
-      name: '@deepseek-ai/dsh-agent-loop/invariant'
-
     - id: agent-loop
       name: '@deepseek-ai/dsh-agent-loop'
-      config:
-        agents: []
 
     - id: persistent-bash
       name: '@deepseek-ai/dsh-tool-bash-persistent'
@@ -156,3 +175,11 @@
       config:
         root: !!js dshHomePath('sessions')
         compression: none
+
+    # Session data for the Agent factory: in-memory Session logs stored through
+    # the persistence backend above.
+    - id: session-data-persisted
+      name: '@deepseek-ai/dsh-session-data-persisted'
+
+    - id: session-checkpoint-policy
+      name: '@deepseek-ai/dsh-session-checkpoint-policy'

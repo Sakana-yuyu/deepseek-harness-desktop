@@ -15,17 +15,23 @@
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-typert-generator/use-this-package:
-  en: 949dec3bb987644a
-  zh: 0ed333a6067465dc
+  en: bd0d2dba9f430044
+  zh: 545bd550a1511df8
 /deepseek-ai-dsh-typert-generator/use-this-package/publishing-typert-artifacts-from-a-package:
-  en: b8720f6ac186a8e8
-  zh: 3e04a4c1bebc2cf4
+  en: c7078becc8f12609
+  zh: 4b8838b559ecb677
+/deepseek-ai-dsh-typert-generator/use-this-package/ordinary-remote-metadata:
+  en: 6bb456bb03fc6617
+  zh: 029407c373b8e6a6
 /deepseek-ai-dsh-typert-generator/use-this-package/analyzing-a-workspace-statically:
-  en: 88f4e7fc9d4c7701
-  zh: cecd35ff4f35bfd2
+  en: 06142a9bf51aa55f
+  zh: 67c927c99e03fb07
 /deepseek-ai-dsh-typert-generator/use-this-package/running-generation-inside-a-tsdown-build:
-  en: cc3f7d23739380f6
-  zh: 864d15088f581271
+  en: b40c81e7fa1a23e1
+  zh: 8c1c85efbbe89512
+/deepseek-ai-dsh-typert-generator/use-this-package/generating-without-a-bundler:
+  en: cacc7bb2032a9675
+  zh: ad81b2027d7da561
 /deepseek-ai-dsh-typert-generator/understand-the-implementation:
   en: b90762df7a978580
   zh: 123ab225a2b5df2a
@@ -33,20 +39,20 @@
   en: 0a515742229bf442
   zh: dfd2c5eddd943af9
 /deepseek-ai-dsh-typert-generator/understand-the-implementation/source-map:
-  en: 783dec50106bcabb
-  zh: 2627f55ce69a1a2c
+  en: e86f1608415e70ae
+  zh: 0cea0c482ace2503
 /deepseek-ai-dsh-typert-generator/understand-the-implementation/analysis-and-faces:
   en: a844aafcafbc27b6
   zh: 8efe7d472361bbc2
 /deepseek-ai-dsh-typert-generator/understand-the-implementation/emission-and-publication-contract:
-  en: 2f6f72eecffc33c2
-  zh: ded33dbc1d9a4ea5
+  en: 73216193cc41f13a
+  zh: 8f405228b2c8982d
 /deepseek-ai-dsh-typert-generator/understand-the-implementation/catalog-projection:
-  en: e85b521a1e01ab2c
-  zh: 4416dca569de0f61
+  en: 6efd3c8c4d479aba
+  zh: 141203e1c1b386ca
 /deepseek-ai-dsh-typert-generator/further-exploration:
-  en: 6df514142eaad512
-  zh: e1ca60bd9fa30096
+  en: 29327881fd463596
+  zh: e06b3d65bde8029f
 /deepseek-ai-dsh-typert-generator/model-experience:
   en: e6641e8b5e5f42ca
   zh: 2fdc0d3fde7e9216
@@ -54,8 +60,8 @@
   en: 09310605f7d136d4
   zh: 3535ec7eba83b90f
 /deepseek-ai-dsh-typert-generator/known-limitations-and-deferred-work:
-  en: f3b1002133fe8736
-  zh: e8d5fecd10db5e3a
+  en: 5198b881c91e4a3a
+  zh: c1cbe5bcf444e76c
 /deepseek-ai-dsh-typert-generator/known-limitations-and-deferred-work/dev-note:
-  en: cc7e47f271475e4c
-  zh: 8426eb322816bd28
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

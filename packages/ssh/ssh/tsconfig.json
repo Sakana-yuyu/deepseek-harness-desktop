@@ -39,10 +39,16 @@
       "path": "../../sandbox/sandbox-policy"
     },
     {
+      "path": "../../session/session-data-persisted"
+    },
+    {
       "path": "../../session/session-projection"
     },
     {
       "path": "../../util/brand"
+    },
+    {
+      "path": "../../util/values"
     }
   ]
 }

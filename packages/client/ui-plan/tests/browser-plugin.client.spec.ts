@@ -42,7 +42,7 @@ function providePreview(ctx: Context) {
   ctx.provide('resources', { register: vi.fn(() => removeResources) })
   ctx.provide('sidebarRightTabs', { register: registerType })
   ctx.provide('sidebarRight', { openResourceIn, openResource, mounted })
-  ctx.provide('remote.session', {})
+  ctx.provide('remote:session', {})
   return { events, removeResources, removeType, registerType, openResourceIn, openResource, mounted, subagentAddress, chat, binding }
 }
 
@@ -51,7 +51,7 @@ const SID = 's-plan' as SessionId
 async function bench() {
   const ctx = new Context()
   const preview = providePreview(ctx)
-  await ctx.plugin(SlotRegistry).await()
+  await ctx.use(SlotRegistry).await()
   const slots = ctx.get('slots') as SlotRegistry
   slots.register({
     name: 'root',
@@ -67,7 +67,7 @@ async function bench() {
     Promise.resolve({ ok: true, value: { commandId: 'c1', result: { kind: 'success' as const } } }))
   const commandsRemote = { execute }
   ctx.provide('remote', { commands: commandsRemote })
-  ctx.provide('remote.commands', commandsRemote)
+  ctx.provide('remote:commands', commandsRemote)
   ctx.provide('locale', new LocaleRuntime(ctx))
   return { ctx, slots, execute, ...preview }
 }
@@ -83,7 +83,7 @@ describe('ui-plan browser apply', () => {
         return EMPTY_CHAT_SNAPSHOT.nodes.turnDataSource(turn, kind)
       },
     } })
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     try {
       await fiber.await()
       const entry = b.slots.entries('conversation.chat.turnTail')[0]!
@@ -109,18 +109,18 @@ describe('ui-plan browser apply', () => {
     const tabs = new SidebarRightTabRegistry(b.ctx)
     b.registerType.mockImplementation(definition => tabs.register(definition))
     const store = createSidebarRightStore(() => ({ kind: 'guide', title: 'Guide' })).create()
-    const { controller, adopt } = createSidebarRightController(tabs, vi.fn())
+    const { controller, adopt, show } = createSidebarRightController(tabs, vi.fn(), {
+      autoFullscreen: () => false,
+      openWithFocus: (_sessionId, open) => { open() },
+      closeWithFocus: (_sessionId, _paneId, close) => { close() },
+    }, () => () => {})
     const release = adopt(parent, store)
     store.actions.open(parent)
-    const unbind = controller.bind({
-      sessionId: parent, actions: store.actions, surfaces: store.getSnapshot().bySession, canSplitPane: () => true,
-      closeWithFocus: (_paneId, close) => { close() },
-      openWithFocus: (open) => { open() },
-    })
+    show(parent)
     b.openResource.mockImplementation(controller.openResource.bind(controller))
     b.openResourceIn.mockImplementation(controller.openResourceIn.bind(controller))
     b.subagentAddress.mockReturnValue({ parentSessionId: parent, childSessionId: child, mode: 'continuable' })
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     try {
       await fiber.await()
       const card = b.slots.entries('conversation.chat.turnTail')[0]!
@@ -137,14 +137,14 @@ describe('ui-plan browser apply', () => {
       expect(store.getSnapshot().bySession[child]).toBeUndefined()
     } finally {
       await fiber.dispose()
-      unbind()
+      show(undefined)
       release()
       controller.tabDomain.dispose()
     }
   })
 
   it('declares every service it binds', () => {
-    expect(inject).toEqual(['slots', 'remote', 'remote.commands', 'remote.session', 'sessions', 'locale', 'uiConversation', 'resources', 'sidebarRight', 'sidebarRightTabs'])
+    expect(inject).toEqual(['slots', 'remote', 'remote:commands', 'remote:session', 'sessions', 'locale', 'uiConversation', 'resources', 'sidebarRight', 'sidebarRightTabs'])
   })
 
   it('node-half apply is an intentional no-op', () => {
@@ -154,11 +154,11 @@ describe('ui-plan browser apply', () => {
   it('waits until conversation declares the plan seat', async () => {
     const ctx = new Context()
     providePreview(ctx)
-    await ctx.plugin(SlotRegistry).await()
+    await ctx.use(SlotRegistry).await()
     ctx.provide('remote', { commands: {} })
-    ctx.provide('remote.commands', {})
+    ctx.provide('remote:commands', {})
     ctx.provide('locale', new LocaleRuntime(ctx))
-    const fiber = ctx.plugin({ inject: [...inject], apply })
+    const fiber = ctx.use({ inject: [...inject], apply })
     await fiber.await()
     expect(ctx.slots.entries('conversation.input.plan')).toHaveLength(0)
     ctx.slots.register({
@@ -170,7 +170,7 @@ describe('ui-plan browser apply', () => {
 
   it('registers the chip, executes /plan off, and unregisters on teardown', async () => {
     const b = await bench()
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     await fiber.await()
     const entry = b.slots.entries('conversation.input.plan')[0]!
     expect(entry.component).toBe(PlanChip)
@@ -200,7 +200,7 @@ describe('ui-plan browser apply', () => {
   })
   it('binds both entry points to the same Session resource and removes the sidebar seats', async () => {
     const b = await bench()
-    const fiber = b.ctx.plugin({ inject: [...inject], apply })
+    const fiber = b.ctx.use({ inject: [...inject], apply })
     try {
       await fiber.await()
       const removeFileEntry = b.slots.register({ name: 'conversation.chat.turnTail', id: 'test-file-deliveries' }, () => null)
@@ -220,7 +220,7 @@ describe('ui-plan browser apply', () => {
       const review = b.slots.entries('conversation.plan-review.actions')[0]!
       expect(review.component).toBe(PlanReviewOpen)
       const reviewInjected = (review.inject as unknown as (sessionId: SessionId) => PlanReviewOpenInjected)(SID)
-      // The automatic open reads the service's mounted-seat source, not a copy.
+      // The automatic open reads the service's on-screen Session source, not a copy.
       expect(reviewInjected.hooks.sidebarMounted).toBe(b.mounted)
       const pending = { id: 'review', question: 'Approve?', plan: plan.markdown, callId: plan.callId, approve: { label: 'Approve' } }
       reviewInjected.openReview(pending, 'question:1')

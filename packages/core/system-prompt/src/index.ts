@@ -5,10 +5,18 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { AnonymousEntries, NamedEntries, ScopedLayers, scopeTarget } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer, Scoped } from '@deepseek-ai/dsh-scope'
-import type { ContextSnapshotSection, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { createMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextSnapshotSection, SystemMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { Session, SurfaceIntent } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { assembleSystemAdmission, assertDistinctSections } from './admission.ts'
+import { sectionAdmissionsDefinition } from './projection.ts'
+import type { RenderedSection } from './admission.ts'
+import type { SectionAdmissions } from './projection.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -17,9 +25,12 @@ declare module '@deepseek-ai/cordis' {
 
   interface Events {
     /**
-     * Expert waterfall over the assembled sections, contexts, tools, and variables.
+     * Presentation waterfall over assembled sections, contexts, and variables.
      * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): scoped listeners
-     * receive only that scope's assemblies. The returned value is authoritative.
+     * receive only that scope's assemblies. Returned section text determines updates;
+     * omitting a previously admitted section leaves its instructions unchanged.
+     * Empty text withdraws its instructions; registration disposal retires it.
+     * Tool declarations remain provider-owned.
      * A supplied signal controls only this explicit assembly request and must not
      * be retained to control later turns. A registered complete section is
      * restored after this waterfall, so listeners cannot add to or replace
@@ -28,7 +39,7 @@ declare module '@deepseek-ai/cordis' {
      * @param context - the caller's per-assembly context.
      * @mode waterfall
      */
-    'system-prompt/assemble'(this: Scoped<SystemPrompt>, assembly: PromptAssembly, context: AssembleContext, next: () => Promise<PromptAssembly>): Promise<PromptAssembly>
+    'system-prompt/assemble'(this: Scoped<SystemPrompt>, assembly: PromptPresentation, context: AssembleContext, next: () => Promise<PromptPresentation>): Promise<PromptPresentation>
     /**
      * Emitted when any prompt provider changes. This registry notification is
      * unfiltered because a global change affects every scope.
@@ -40,6 +51,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Merge-extensible context for one prompt assembly. */
 export interface AssembleContext {
+  /** Session receiving system updates; omission produces a registry-only presentation. */
+  session?: Session
   /**
    * Scope whose providers and waterfall listeners participate. When absent,
    * only global providers and subject-less listeners participate.
@@ -51,7 +64,7 @@ export interface AssembleContext {
 
 /** One contributed section of the system prompt (registry input). */
 export interface PromptSection {
-  /** Unique name — a duplicate registration throws (see {@link SystemPrompt.section}). */
+  /** Logical source name; the nearest scope and latest registration in that scope win. */
   readonly name: string
   /**
    * Sections are concatenated in ascending order. Equal orders use code-unit
@@ -59,9 +72,10 @@ export interface PromptSection {
    */
   readonly order: number
   /**
-   * Static text or a provider evaluated at each assembly with that assembly's
-   * {@link AssembleContext}. The text may reference `{{variable}}`s — they are
-   * interpolated later, by {@link renderPrompt}, unless `interpolate` is false.
+   * Static text or a provider evaluated with that assembly's {@link AssembleContext}
+   * only while this registration is effective. The text may reference `{{variable}}`s — they are
+   * interpolated later unless `interpolate` is false, then trimmed before rendering
+   * and admission. Interior whitespace is preserved.
    */
   readonly text: string | ((context: AssembleContext) => string)
   /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
@@ -70,9 +84,30 @@ export interface PromptSection {
    * Treat this contribution as the complete system prompt. Assembly still
    * runs the cooperative waterfall so tools, contexts, and variables can be
    * resolved, then restores this exact section as the sole prompt section.
+   * Admission appends prospective supersession notices on entry, changes,
+   * and exit; earlier messages retain their positions until compaction.
    * More than one effective complete section makes assembly fail.
    */
   readonly complete?: boolean
+  /** Optional trimmed notice before changed text; blank text suppresses this notice. */
+  readonly replacement?: string
+  /**
+   * Literal notice, nonempty after trimming, sent when no visible registration remains
+   * to Sessions that previously admitted this name. The last disposed definition captured
+   * by the Session supplies the notice; omission uses a notice naming the section.
+   * A remaining or newly registered definition is compared as ordinary source text.
+   */
+  readonly retirement?: string
+}
+
+/**
+ * Live Cordis registration shared with the Sessions that captured its definition.
+ * Disposal order selects the final retirement notice when all captured owners leave.
+ */
+interface SectionRegistration {
+  readonly definition: PromptSection
+  /** Undefined while live; otherwise the service-local disposal order. */
+  disposedAt?: number
 }
 
 /** Dynamic model context materialized as a durable user-role snapshot. */
@@ -81,12 +116,24 @@ export interface PromptContext {
   readonly name: string
   /** Contexts are joined in ascending order. */
   readonly order: number
-  /** Static text or a provider evaluated for each assembly. Empty text contributes nothing. */
+  /** Static text or a provider evaluated at assembly and admission refresh. Empty text contributes nothing. */
   readonly text: string | ((context: AssembleContext) => string)
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  readonly interpolate?: boolean
+  /** Keep this operational context when optional runtime context is disabled. */
+  readonly required?: boolean
 }
 
 /** One section of an assembly: {@link PromptSection} with its text resolved. */
 export interface AssembledSection {
+  /** This contribution exclusively supersedes earlier system-prompt sections from admission onward. */
+  complete?: boolean
+  /** Notice preceding an ordinary update to this section. */
+  replacement?: string
+  /** This literal text retires a disposed registration. */
+  retire?: boolean
+  /** Placement retained for canonical history reconstruction. */
+  order: number
   /** The contributing section's unique name. */
   name: string
   /** The resolved (but not yet interpolated) section text. */
@@ -101,6 +148,8 @@ export interface AssembledContext {
   name: string
   /** The resolved text before variable interpolation. */
   text: string
+  /** Whether to interpolate prompt variables. Defaults to true; false preserves literal text. */
+  interpolate?: boolean
 }
 
 /** Tool schemas visible in one assembly and their pre-restriction name set. */
@@ -112,19 +161,38 @@ export interface ToolProviderResult {
 }
 
 /**
- * Merge-extensible assembled model input. Sections and contexts remain
- * uninterpolated until rendered; tools are already in canonical order.
+ * Prompt text contributions that the assembly waterfall may transform.
+ * Sections and contexts remain uninterpolated until rendered; tool
+ * declarations are owned by their providers.
  */
-export interface PromptAssembly {
+export interface PromptPresentation {
   sections: AssembledSection[]
   contexts: AssembledContext[]
-  tools: ToolSchema[]
   variables: Record<string, string | undefined>
+}
+
+/** One `system/message` write that admits captured sections into a Session. */
+export interface SystemUpdate {
+  readonly message: SystemMessage
+  readonly intent: SurfaceIntent<'system/message'>
+}
+
+/** Completed model inputs: the presentation plus tool declarations in canonical order. */
+export interface PromptAssembly extends PromptPresentation {
+  /**
+   * Compare the captured sections with the Session's committed state at the time of the call.
+   * Append the returned writes in order, without yielding, before each model attempt.
+   * A retry returns only the rebuild that compaction requires; an assembly without a Session returns none.
+   * @param retry - whether an earlier attempt of the step already committed this assembly.
+   */
+  systemUpdates: (retry: boolean) => readonly SystemUpdate[]
+  tools: ToolSchema[]
 }
 
 const SECTION_ORDERS = {
   HARNESS_IDENTITY: -1000,
   DEPLOYMENT_PERSONA_PREFIX: 0,
+  BEHAVIOR_PROGRESS_UPDATES: 100,
   PLAN_POLICY: 500,
   TEAM_POLICY: 600,
   PTC_ONLY: 800,
@@ -134,24 +202,24 @@ const SECTION_ORDERS = {
   TOOL_READ: 1100,
   TOOL_WRITE: 1200,
   TOOL_EDIT: 1300,
+  TOOL_APPLY_PATCH: 1350,
   TOOL_GLOB: 1400,
   TOOL_GREP: 1500,
   TOOL_JOBS: 1600,
   TOOL_PTY: 1700,
+  TOOL_PTY_PANEL: 1710,
   TOOL_WEB_SEARCH: 2000,
   TOOL_WEB_FETCH: 2100,
   TOOL_LSP: 2200,
   TOOL_SESSION_QUERY: 2300,
   TOOL_GOAL: 2400,
-  TOOL_WORKFLOW: 2600,
-  TOOL_RALPH: 2700,
+  TOOL_SCHEDULE: 2500,
   TOOL_SUBAGENT: 2800,
   TOOL_REPORT: 2900,
   TOOL_COMPUTER_USE: 3000,
   MCP_SERVERS: 3100,
   TOOLS_SDK: 5000,
   DELIVERABLE_FILE_REFERENCES: 9000,
-  STRUCTURED_OUTPUT: 9900,
   // Local paths and endpoints follow reusable instructions.
   HARNESS_SOURCE: 10000,
   WEB_SURFACE: 10100,
@@ -162,23 +230,25 @@ const SECTION_ORDERS = {
 export type PromptSectionOrderName = keyof typeof SECTION_ORDERS
 
 const CONTEXT_ORDERS = {
+  WORKING_DIRECTORY: 100,
+  // 101 is taken by the execution host context, which places itself by an offset from the working directory.
+  OTHER_DIRECTORIES: 105,
   SANDBOX_POLICY: 110,
   APPROVAL_POLICY: 115,
   SUBAGENT_DELEGATION: 120,
+  // Process-specific paths and endpoints stay out of the cached system prompt.
+  HARNESS_SOURCE: 200,
+  WEB_SURFACE: 210,
+  PLUGIN_CLIS: 220,
 } as const
 
 /** Name of a centrally allocated runtime-context position. */
 export type PromptContextOrderName = keyof typeof CONTEXT_ORDERS
 
-/**
- * The deployment persona prefix's section name. Exported because a
- * composition can replace this slot — an agent preset shadows the
- * deployment's persona with its own — and both sides naming the same section
- * is what makes the replacement work rather than duplicate.
- */
+/** Persona prefix name for deployment defaults and ordinary scoped section overrides. */
 export const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
 
-/** Deployment persona suffix section name shared by global and scoped contributions. */
+/** Persona suffix name for deployment defaults and independent scoped section overrides. */
 export const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix'
 
 /** Valid variable names: how they are written between the braces. */
@@ -193,9 +263,10 @@ export const TOOL_ORDER_REST = '<unlisted-tools>'
 /**
  * Validate duplicate names and the required {@link TOOL_ORDER_REST} marker.
  * Registered names are checked later because plugins have not loaded yet.
+ * An omitted or `null` order is no configured order.
  */
-function validateToolOrder(toolOrder: string[] | undefined): string[] | undefined {
-  if (toolOrder === undefined) return undefined
+function validateToolOrder(toolOrder: readonly string[] | null | undefined): readonly string[] | undefined {
+  if (toolOrder == null) return undefined
   const seen = new Set<string>()
   for (const name of toolOrder) {
     if (seen.has(name)) throw new Error(`toolOrder lists "${name}" more than once`)
@@ -212,7 +283,7 @@ function validateToolOrder(toolOrder: string[] | undefined): string[] | undefine
  * {@link TOOL_ORDER_REST}. Unknown configured names fail; known but restricted
  * names may be absent.
  */
-function orderTools(tools: ToolSchema[], toolOrder: string[] | undefined, knownNames: ReadonlySet<string>): ToolSchema[] {
+function orderTools(tools: ToolSchema[], toolOrder: readonly string[] | undefined, knownNames: ReadonlySet<string>): ToolSchema[] {
   const reserved = tools.find(tool => tool.name === TOOL_ORDER_REST)
   if (reserved !== undefined) {
     throw new Error(`tool provider returned reserved tool name "${TOOL_ORDER_REST}" (reserved for toolOrder's rest entry)`)
@@ -245,46 +316,62 @@ function compareToolNames(a: ToolSchema, b: ToolSchema): number {
 
 /** Plugin config: the deployment-authored fragment of the system prompt (see {@link Config.personaPrefix} for its contract). */
 export interface Config {
-  /** Include the fixed DeepSeek Harness identity before the deployment persona (default true). */
-  includeHarnessIdentity?: boolean
-  /** Include dynamic runtime-context snapshots in model history (default true). */
-  includeRuntimeContext?: boolean
   /**
-   * Deployment-wide persona prefix template before first-party guidance. A scoped section named
-   * `deployment:persona-prefix` shadows it; `{{variable}}` references are strict.
+   * Include the fixed DeepSeek Harness identity before the deployment persona (default true). Each assembly reads the
+   * current value, as for {@link Config.personaPrefix}: a Session that received the identity is told that it no longer
+   * applies once the value turns false.
    */
-  personaPrefix?: string
+  includeHarnessIdentity: Volatile<boolean>
   /**
-   * Persona suffix template after first-party guidance. A scoped `deployment:persona-suffix`
-   * section shadows it; `{{variable}}` references are strict. Defaults to empty.
+   * Include optional runtime-context snapshots in model history (default true); required context remains. Each
+   * assembly and each context refresh reads the current value, and a configuration update keeps the plugin mounted.
    */
-  personaSuffix?: string
+  includeRuntimeContext: Volatile<boolean>
+  /**
+   * Deployment-wide persona prefix template before first-party guidance. A section
+   * named {@link PERSONA_PREFIX_SECTION} can override it; `{{variable}}` references are strict.
+   * Each assembly reads the current value: a configuration update keeps the plugin mounted and
+   * reaches a Session as an ordinary section update. Defaults to empty.
+   */
+  personaPrefix: Volatile<string>
+  /**
+   * Persona suffix template after first-party guidance. A section named
+   * {@link PERSONA_SUFFIX_SECTION} can override it; `{{variable}}` references are strict.
+   * Each assembly reads the current value, as for {@link Config.personaPrefix}. Defaults to empty.
+   */
+  personaSuffix: Volatile<string>
   /**
    * Model-facing tool names in order, with {@link TOOL_ORDER_REST} exactly once.
-   * Invalid fields fail at load and unknown names fail at assembly; known names
-   * hidden in one scope may be absent there. Omitted means lexicographic order.
+   * Invalid fields fail at load. At assembly each listed name must be offered
+   * by the scope's own or inherited contributions or declared by its root, and
+   * any other name fails the assembly; a known name the scope does not declare
+   * is absent from its order. Omitted or `null` means lexicographic order. Each
+   * assembly reads the current value, as for {@link Config.personaPrefix}; an
+   * update with a duplicate name or without the rest entry is logged and the
+   * running order stays.
    */
-  toolOrder?: string[]
+  toolOrder: Volatile<string[] | null | undefined>
 }
 
 /**
- * Interpolate strict `{{variable}}` references, drop empty sections, and join
- * the rest with blank lines. Sections with `interpolate: false` retain literal
- * text. Malformed, unknown, or undefined references in other sections throw;
- * a lone `{{` without any later `}}` is literal prose, and substituted values
- * are not scanned again.
+ * Interpolate strict `{{variable}}` references, trim each section, drop empty
+ * text, and join the rest with blank lines. Sections with `interpolate: false` retain literal
+ * text except for surrounding whitespace. Malformed, unknown, or undefined
+ * references in other sections throw; a lone `{{` without any later `}}` is
+ * literal prose, and substituted values are not scanned again.
  * @param assembly - the assembly whose sections and variables to render.
  * @returns the rendered prompt, or `''` when all sections are empty.
  */
 export function renderPrompt(assembly: PromptAssembly): string {
-  return assembly.sections
+  return assembly.sections.filter(section => !section.retire)
     .map(section => section.interpolate === false ? section.text : interpolate(section, assembly.variables, 'section'))
+    .map(text => text.trim())
     .filter(text => text.length > 0)
     .join('\n\n')
 }
 
 /**
- * Render the complete dynamic context snapshot.
+ * Render the complete dynamic context snapshot, preserving literal contributions.
  * @param assembly - the assembly whose contexts and variables to render.
  * @returns the current full snapshot, or `''` when no context is active.
  */
@@ -311,13 +398,17 @@ export function joinContextSections(sections: readonly ContextSnapshotSection[])
  *
  * {@link renderContextSnapshot} joins these for the model; a consumer that
  * presents the snapshot uses them to attribute each part to the subsystem that
- * contributed it, without re-splitting the joined prose.
+ * contributed it, without re-splitting the joined prose. Contributions with
+ * `interpolate: false` preserve literal text instead of resolving prompt variables.
  * @param assembly - the assembly whose contexts and variables to render.
  * @returns one entry per contributing context that rendered to non-empty text.
  */
 export function renderContextSections(assembly: PromptAssembly): ContextSnapshotSection[] {
   return assembly.contexts
-    .map(context => ({ name: context.name, text: interpolate(context, assembly.variables, 'context') }))
+    .map(context => ({
+      name: context.name,
+      text: context.interpolate === false ? context.text : interpolate(context, assembly.variables, 'context'),
+    }))
     .filter(section => section.text.length > 0)
 }
 
@@ -361,6 +452,15 @@ function interpolate(
   return result + text.slice(last)
 }
 
+/** Resolve one registered runtime fact without assembling sections or tools. */
+function resolveContext(entry: PromptContext, context: AssembleContext): AssembledContext {
+  return {
+    name: entry.name,
+    text: typeof entry.text === 'function' ? entry.text(context) : entry.text,
+    ...entry.interpolate !== undefined ? { interpolate: entry.interpolate } : {},
+  }
+}
+
 /** One tool-schema provider stored in a prompt layer. */
 type ToolProvider = (context: AssembleContext) => ToolProviderResult
 
@@ -369,7 +469,8 @@ type VariableProvider = (context: AssembleContext) => string | undefined
 
 /** All prompt registrations owned by one global or scoped layer. */
 class PromptLayer implements ScopeLayer {
-  readonly sections: NamedEntries<PromptSection>
+  /** Same-name registrations in insertion order; disposal removes the exact entry. */
+  readonly sections = new Map<string, SectionRegistration[]>()
   readonly contexts: NamedEntries<PromptContext>
   readonly runtimeContextSuppressors = new AnonymousEntries<true>()
   readonly toolProviders = new AnonymousEntries<ToolProvider>()
@@ -380,9 +481,6 @@ class PromptLayer implements ScopeLayer {
    * @param scope - the scoped owner, or `undefined` for global registrations.
    */
   constructor(scope: ScopeKey | undefined) {
-    this.sections = new NamedEntries(name => new Error(scope === undefined
-      ? `prompt section "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)`
-      : `prompt section "${name}" is already registered in this scope`))
     this.contexts = new NamedEntries(name => new Error(scope === undefined
       ? `prompt context "${name}" is already registered (for a per-agent override, register through that agent's \`agent.ctx\` instead)`
       : `prompt context "${name}" is already registered in this scope`))
@@ -393,7 +491,7 @@ class PromptLayer implements ScopeLayer {
 
   /** @returns whether this layer owns no prompt registrations. */
   isEmpty(): boolean {
-    return this.sections.isEmpty()
+    return this.sections.size === 0
       && this.contexts.isEmpty()
       && this.runtimeContextSuppressors.isEmpty()
       && this.toolProviders.isEmpty()
@@ -403,63 +501,102 @@ class PromptLayer implements ScopeLayer {
 
 /** Registry service for the prompt inputs assembled before each model step. */
 export class SystemPrompt extends Service {
-  static Config: z<Config> = z.object({
-    includeHarnessIdentity: z.boolean().default(true),
-    includeRuntimeContext: z.boolean().default(true),
-    personaPrefix: z.string().default(''),
-    personaSuffix: z.string().default(''),
+  static inject = ['sessionProjections']
+  static Config = z.object({
+    includeHarnessIdentity: z.boolean().default(true).volatile(),
+    includeRuntimeContext: z.boolean().default(true).volatile(),
+    personaPrefix: z.string().default('').volatile(),
+    personaSuffix: z.string().default('').volatile(),
     // Preserve omission because an explicit empty order lacks the rest marker.
-    toolOrder: z.array(z.string()).default(undefined as unknown as string[]),
+    toolOrder: z.array(z.string()).default(undefined as unknown as string[]).volatile(),
   })
 
   private readonly layers = new ScopedLayers(
     scope => new PromptLayer(scope),
     () => { this.ctx.emit('system-prompt/change') },
   )
-  private readonly toolOrder: string[] | undefined
+  private readonly configuredToolOrder: Volatile<string[] | null | undefined>
+  /** The configured value last read, valid or not, with the last valid order. */
+  private acceptedToolOrder: { configured: readonly string[] | null | undefined; order: readonly string[] | undefined }
+  private readonly includeRuntimeContext: Volatile<boolean>
+  /** Orders disposals without retaining dead registrations in the shared registry. */
+  private readonly retirementOrder = { next: 0 }
+  /** Visible owners captured per Session, including disposed definitions awaiting admission. */
+  private readonly sessionSources = new WeakMap<Session, Map<string, SectionRegistration[]>>()
+  /** Initialized before dependent plugins activate. */
+  private admission!: ProjectionHandle<SectionAdmissions>
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'systemPrompt')
-    this.toolOrder = validateToolOrder(config.toolOrder)
+    this.configuredToolOrder = config.toolOrder
+    // An invalid order fails the load; a later invalid update keeps the order accepted here.
+    const configured = config.toolOrder.get()
+    this.acceptedToolOrder = { configured, order: validateToolOrder(configured) }
+    this.includeRuntimeContext = config.includeRuntimeContext
     // Keep harness-owned openers independent of the selected loop plugin.
-    if (config.includeHarnessIdentity ?? true) {
-      this.section({
-        name: 'harness:identity',
-        order: this.getSectionOrder('HARNESS_IDENTITY'),
-        text: 'You are an AI agent powered by DeepSeek Harness.',
-      })
-    }
+    this.section({
+      name: 'harness:identity',
+      order: this.getSectionOrder('HARNESS_IDENTITY'),
+      text: () => config.includeHarnessIdentity.get() ? 'You are an AI agent powered by DeepSeek Harness.' : '',
+    })
     this.section({
       name: PERSONA_PREFIX_SECTION,
       order: this.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
-      // The fallback narrows the optional input type; the schema already defaults it.
-      text: config.personaPrefix ?? '',
+      text: () => config.personaPrefix.get(),
     })
     this.section({
       name: PERSONA_SUFFIX_SECTION,
       order: this.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX'),
-      text: config.personaSuffix ?? '',
+      text: () => config.personaSuffix.get(),
     })
-    if (!(config.includeRuntimeContext ?? true)) this.suppressRuntimeContext()
+  }
+
+  protected async [Service.init](): Promise<void> {
+    this.admission = await this.ctx.sessionProjections.register(sectionAdmissionsDefinition)
+  }
+
+  /** The configured tool order, or the last valid one while the configured value is invalid. */
+  private toolOrder(): readonly string[] | undefined {
+    // A reference keeps one snapshot until the Loader commits another value.
+    const configured = this.configuredToolOrder.get()
+    if (configured === this.acceptedToolOrder.configured) return this.acceptedToolOrder.order
+    let order = this.acceptedToolOrder.order
+    try {
+      order = validateToolOrder(configured)
+    } catch (error) {
+      this.ctx.logger.warn(`toolOrder update ignored, the running order stays: ${String(error)}`)
+    }
+    // Recording a rejected value reports it once.
+    this.acceptedToolOrder = { configured, order }
+    return order
   }
 
   /**
-   * Register an ordered prompt section in the calling context's scope. A scoped
-   * section shadows a global section with the same name; duplicates within one
-   * layer and non-finite orders throw. Registration and disposal emit
-   * `system-prompt/change`.
-   * @param section - the section to register.
-   * @returns the exact Cordis effect disposer.
+   * Register a section; the nearest scope wins, then the latest registration
+   * within that scope. Disposal reveals the next live definition. Retirement
+   * is admitted only after no registration remains in the visible scope chain.
+   * @param section - definition, canonical order and optional transition notices.
+   * @returns the exact Cordis disposer; retirement is observed at later assembly.
    */
   section(section: PromptSection): () => void {
     if (!Number.isFinite(section.order)) {
       throw new TypeError(`prompt section "${section.name}" order must be a finite number`)
     }
-    return this.layers.effect(
-      this.ctx,
-      layer => layer.sections.insert(section.name, section),
-      { label: 'systemPrompt.section()' },
-    )
+    if (section.retirement?.trim().length === 0) {
+      throw new TypeError(`retirement for prompt section "${section.name}" requires nonempty literal text`)
+    }
+    const registration: SectionRegistration = { definition: section }
+    const retirementOrder = this.retirementOrder
+    return this.layers.effect(this.ctx, (layer) => {
+      const registrations = layer.sections.get(section.name) ?? []
+      layer.sections.set(section.name, registrations)
+      registrations.push(registration)
+      return () => {
+        registration.disposedAt = retirementOrder.next++
+        registrations.splice(registrations.indexOf(registration), 1)
+        if (registrations.length === 0) layer.sections.delete(section.name)
+      }
+    }, { label: 'systemPrompt.section()' })
   }
 
   /**
@@ -498,7 +635,7 @@ export class SystemPrompt extends Service {
   }
 
   /**
-   * Suppress every dynamic runtime-context contribution in the calling
+   * Suppress optional dynamic runtime-context contributions in the calling
    * context's scope without changing the services that own or enforce those
    * facts. Multiple suppressors remain independently disposable.
    * @returns the exact Cordis effect disposer.
@@ -546,39 +683,116 @@ export class SystemPrompt extends Service {
   }
 
   /**
-   * Assemble global and scoped providers, detach tool parameters, apply
-   * canonical ordering, then run the assembly waterfall. Scoped sections and
-   * variables shadow globals. The returned waterfall value is authoritative
-   * except that an effective complete section is restored afterwards as the
-   * sole prompt section.
-   * @param context - the optional scope and plugin-defined assembly fields.
-   * @returns the post-waterfall assembly with any complete prompt enforced.
+   * Refresh accepted registered runtime facts for request admission. Contexts
+   * added only by the assembly waterfall retain their accepted values. Current
+   * suppression removes optional contexts, and missing required registrations
+   * are restored in registry order. Sections, tools, and interpolation variables
+   * retain the accepted assembly; their providers and waterfall do not rerun.
+   * @param assembly - accepted assembly for this scope and step.
+   * @param context - the same scope and current plugin-defined assembly fields.
+   * @returns the accepted assembly with current runtime-context provider text.
    */
-  // Keep configuration failures on the declared asynchronous error path.
+  refreshContext(assembly: PromptAssembly, context: AssembleContext = {}): PromptAssembly {
+    const providers = this.layers.merge(context.scope, layer => layer.contexts)
+    const suppressed = !this.includeRuntimeContext.get() || !this.layers.global.runtimeContextSuppressors.isEmpty()
+      || this.layers.chainLayers(context.scope).some(layer => !layer.runtimeContextSuppressors.isEmpty())
+    const required = new Map([...providers].filter(([, entry]) => entry.required === true))
+    const contexts: AssembledContext[] = []
+    for (const accepted of assembly.contexts) {
+      const provider = providers.get(accepted.name)
+      required.delete(accepted.name)
+      if (suppressed && provider?.required !== true) continue
+      contexts.push(provider === undefined ? accepted : resolveContext(provider, context))
+    }
+    for (const provider of required.values()) {
+      const index = contexts.findIndex((entry) => {
+        const next = providers.get(entry.name)
+        return next !== undefined && next.order > provider.order
+      })
+      contexts.splice(index < 0 ? contexts.length : index, 0, resolveContext(provider, context))
+    }
+    return { ...assembly, contexts }
+  }
+
+  /**
+   * Assemble global and scoped providers, detach tool parameters, apply
+   * canonical ordering, then run the presentation waterfall. Scoped variables
+   * shadow globals; section IDs have one effective owner. The waterfall's text is authoritative except
+   * that an effective complete section is restored afterwards as the sole
+   * prompt section; tool declarations stay provider-owned. Section text and
+   * lifecycle are fixed here; `systemUpdates()` compares them with committed state later.
+   * @param context - the optional scope, model step, and plugin-defined assembly fields.
+   * @returns the post-waterfall presentation and the system updates for the supplied Session.
+   */
   async assemble(context: AssembleContext = {}): Promise<PromptAssembly> {
     const scope = context.scope
+
+    // Committed names and provider values are captured before the waterfall can yield.
+    const session = context.session
+    const committed = session === undefined ? undefined : this.admission.stateOf(session)
+    const retained = context.session === undefined
+      ? new Map<string, SectionRegistration[]>()
+      : this.sessionSources.get(context.session) ?? new Map<string, SectionRegistration[]>()
+    if (context.session !== undefined) this.sessionSources.set(context.session, retained)
+
+    // Outer scopes are visited first; later registrations replace the effective definition.
     const scopeLayers = this.layers.chainLayers(scope)
-    const runtimeContextSuppressed = !this.layers.global.runtimeContextSuppressors.isEmpty()
-      || scopeLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
-    // Scoped variables shadow globals.
-    const variables: Record<string, string | undefined> = {}
-    for (const [name, provider] of this.layers.global.variables.entries()) {
-      variables[name] = provider(context)
+    const visibleLayers = [this.layers.global, ...scopeLayers]
+    const sectionByName = new Map<string, PromptSection & { retire?: true }>()
+    const visibleRegistrations = new Map<string, SectionRegistration[]>()
+    for (const layer of visibleLayers) {
+      for (const [name, registrations] of layer.sections) {
+        const inherited = visibleRegistrations.get(name) ?? []
+        visibleRegistrations.set(name, inherited.concat(registrations))
+        for (const registration of registrations) sectionByName.set(name, registration.definition)
+      }
     }
-    // Scope-chain variables, farthest first, so the nearest scope wins a name.
-    for (const layer of scopeLayers) {
+    for (const [name, registrations] of visibleRegistrations) {
+      retained.set(name, registrations)
+    }
+
+    const admittedNames = new Set(committed?.sections.map(section => section.name))
+    for (const [name, registrations] of retained) {
+      let retiredDefinition: PromptSection | undefined
+      let lastDisposal = -1
+      for (const registration of registrations) {
+        const disposedAt = registration.disposedAt
+        if (disposedAt === undefined) {
+          // Any live owner keeps the logical source active, regardless of other disposals.
+          retiredDefinition = undefined
+          break
+        }
+        if (disposedAt > lastDisposal) {
+          retiredDefinition = registration.definition
+          lastDisposal = disposedAt
+        }
+      }
+      if (retiredDefinition === undefined) continue
+      if (!admittedNames.has(name)) {
+        retained.delete(name)
+        continue
+      }
+      sectionByName.set(name, {
+        name,
+        order: retiredDefinition.order,
+        text: retiredDefinition.retirement ?? `The earlier instructions from ${name} no longer apply.`,
+        interpolate: false,
+        retire: true,
+      })
+    }
+
+    const runtimeContextSuppressed = !this.includeRuntimeContext.get()
+      || visibleLayers.some(layer => !layer.runtimeContextSuppressors.isEmpty())
+    const variables: Record<string, string | undefined> = {}
+    for (const layer of visibleLayers) {
       for (const [name, provider] of layer.variables.entries()) {
         variables[name] = provider(context)
       }
     }
-    // Scoped sections shadow globals before the deterministic order sort.
-    const sectionByName = this.layers.merge(scope, layer => layer.sections)
     const contextByName = this.layers.merge(scope, layer => layer.contexts)
-    // Validate order against pre-restriction names while collecting visible schemas.
-    const providers = [
-      ...this.layers.global.toolProviders.values(),
-      ...scopeLayers.flatMap(layer => [...layer.toolProviders.values()]),
-    ]
+
+    // Keep all declared names for order validation, including tools restricted from this step.
+    const providers = visibleLayers.flatMap(layer => [...layer.toolProviders.values()])
     const collected: ToolSchema[] = []
     const knownNames = new Set<string>()
     for (const provider of providers) {
@@ -589,50 +803,99 @@ export class SystemPrompt extends Service {
         parameters: structuredClone(parameters),
         ...deferLoading === true ? { deferLoading } : {},
       }))
-      const acceptedKnownNames = result.knownNames ?? schemas.map(tool => tool.name)
       collected.push(...schemas)
+      const acceptedKnownNames = result.knownNames ?? schemas.map(tool => tool.name)
       for (const name of acceptedKnownNames) knownNames.add(name)
     }
+
     const sectionDefinitions = [...sectionByName.values()].sort(comparePromptSections)
     const completeSections = sectionDefinitions.filter(section => section.complete === true)
     if (completeSections.length > 1) {
       throw new Error(`multiple complete prompt sections are active: ${completeSections.map(section => JSON.stringify(section.name)).join(', ')}`)
     }
+    const sections: AssembledSection[] = []
     let completeSection: AssembledSection | undefined
-    const sections = sectionDefinitions
-      .map((section) => {
-        const assembled = {
-          name: section.name,
-          text: typeof section.text === 'function' ? section.text(context) : section.text,
-          ...section.interpolate !== undefined ? { interpolate: section.interpolate } : {},
-        }
-        if (section.complete === true) completeSection = { ...assembled }
-        return assembled
-      })
-    const assembly: PromptAssembly = {
-      sections,
-      contexts: runtimeContextSuppressed
-        ? []
-        : [...contextByName.values()]
-          .sort((a, b) => a.order - b.order)
-          .map(entry => ({
-            name: entry.name,
-            text: typeof entry.text === 'function' ? entry.text(context) : entry.text,
-          })),
-      tools: orderTools(collected, this.toolOrder, knownNames),
-      variables,
+    for (const section of sectionDefinitions) {
+      const text = typeof section.text === 'function' ? section.text(context) : section.text
+      const assembled: AssembledSection = { name: section.name, order: section.order, text }
+      if (section.interpolate !== undefined) assembled.interpolate = section.interpolate
+      if (section.replacement !== undefined) assembled.replacement = section.replacement
+      if (section.retire !== undefined) assembled.retire = section.retire
+      if (section.complete !== undefined) assembled.complete = section.complete
+      if (section.complete === true) completeSection = { ...assembled }
+      sections.push(assembled)
     }
+    const tools = orderTools(collected, this.toolOrder(), knownNames)
+    const contexts = [...contextByName.values()]
+      .filter(entry => !runtimeContextSuppressed || entry.required === true)
+      .sort((a, b) => a.order - b.order)
+      .map(entry => resolveContext(entry, context))
+    const assembly: PromptPresentation = { sections, contexts, variables }
     const transformed = await this.ctx.waterfall(
       scopeTarget(this, scope), 'system-prompt/assemble', assembly, context,
       () => Promise.resolve(assembly),
     )
-    if (completeSection === undefined && !runtimeContextSuppressed) return transformed
-    return {
+
+    const presentation: PromptPresentation = {
       ...transformed,
-      sections: completeSection === undefined ? transformed.sections : [completeSection],
-      contexts: runtimeContextSuppressed ? [] : transformed.contexts,
+      sections: [...transformed.sections].sort(comparePromptSections),
     }
+    if (completeSection !== undefined) {
+      // A registered complete prompt cannot be altered or supplemented by middleware.
+      presentation.sections = [completeSection]
+    }
+    if (runtimeContextSuppressed) {
+      const requiredNames = new Set([...contextByName.values()].filter(entry => entry.required === true).map(entry => entry.name))
+      presentation.contexts = transformed.contexts.filter(entry => requiredNames.has(entry.name))
+    }
+
+    if (session === undefined) {
+      return { ...presentation, tools, systemUpdates: () => [] }
+    }
+    const renderedSections = presentation.sections.map((section): RenderedSection => {
+      const text = section.interpolate === false ? section.text : interpolate(section, presentation.variables, 'section')
+      if (section.retire) {
+        return { kind: 'retired', name: section.name, order: section.order, notice: text.trim(), complete: section.complete === true }
+      }
+      return {
+        kind: 'active', name: section.name, order: section.order, text: text.trim(),
+        replacement: section.replacement?.trim(), complete: section.complete === true,
+      }
+    })
+    assertDistinctSections(renderedSections)
+    return { ...presentation, tools, systemUpdates: retry => this.systemUpdates(session, renderedSections, retry) }
   }
+
+  /** Writes that bring a Session's committed sections to one assembly's captured sections. */
+  private systemUpdates(session: Session, sections: readonly RenderedSection[], retry: boolean): SystemUpdate[] {
+    const state = this.admission.stateOf(session)
+    // System changes that another writer logs between attempts wait for the next assembly.
+    if (retry && !state.needsRebuild) return []
+    const admission = assembleSystemAdmission(state, sections)
+    if (admission.kind === 'append') {
+      // The first commitment reserves a system head even without instructions.
+      const messages = admission.messages.length === 0 && session.surface.nodes.length === 0
+        ? [createMessage({ role: 'system', content: [], source: { kind: 'system-prompt', sections: [] } })]
+        : admission.messages
+      return messages.map(message => ({ message, intent: { surfaceOp: 'append' } }))
+    }
+
+    const [head, ...additions] = session.surface.systemNodes
+    const updates: SystemUpdate[] = []
+    for (const { seq, isEmpty } of additions) {
+      if (isEmpty) continue
+      const message = createMessage({
+        role: 'system', content: [], source: { kind: 'system-prompt', sections: [] },
+      })
+      updates.push({ message, intent: { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] } })
+    }
+    // A head reset completes recovery; write it last so interrupted cleanup stays pending.
+    updates.push({ message: admission.message, intent: head === undefined
+      ? { surfaceOp: 'append' }
+      : { surfaceOp: { op: 'replace', startSeq: head.seq, endSeq: head.seq }, sourceEventSeqs: [head.seq] } })
+    return updates
+  }
+
 }
 
 export default SystemPrompt

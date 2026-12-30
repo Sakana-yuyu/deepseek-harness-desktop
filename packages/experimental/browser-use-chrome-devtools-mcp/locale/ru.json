@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Работа с браузером (Chrome DevTools)",
+    "description": "Позволяет модели проверять веб-страницы и управлять ими через Chrome DevTools MCP в отдельно запущенном Chrome."
+  }
+}

@@ -4,18 +4,18 @@
   "private": true,
   "type": "module",
   "license": "BSD-3-Clause",
-  "packageManager": "pnpm@11.7.0",
+  "packageManager": "pnpm@11.28.5",
   "scripts": {
     "build": "pnpm build:ts",
-    "build:ts": "tsc -b",
+    "build:ts": "tsc-compat -b",
     "build:native": "tsx ./scripts/build.ts",
     "build:test-oracle": "node ./scripts/build-test-oracle.mjs",
-    "typecheck": "tsc --noEmit && tsc -b --dry",
-    "test": "node ./test/entry.test.js && node ./test/launcher.test.js && node --test ./test/flock.test.js ./test/package-matrix.test.js ./test/release-packing.test.js",
+    "typecheck": "tsc-compat --noEmit && tsc-compat -b --dry",
+    "test": "node ./test/entry.test.js && node ./test/launcher.test.js && node ../../scripts/ci-results/node-test.mjs ./test/flock.test.js ./test/package-matrix.test.js ./test/release-packing.test.js",
     "test:entry": "node ./test/entry.test.js",
     "test:launcher": "node ./test/launcher.test.js",
-    "test:flock": "node --test ./test/flock.test.js",
-    "test:packaging": "node --test ./test/package-matrix.test.js ./test/release-packing.test.js",
+    "test:flock": "node ../../scripts/ci-results/node-test.mjs ./test/flock.test.js",
+    "test:packaging": "node ../../scripts/ci-results/node-test.mjs ./test/package-matrix.test.js ./test/release-packing.test.js",
     "gha:matrix": "node ./scripts/github-matrix.mjs",
     "release:bump": "node ./scripts/bump-release.mjs",
     "release:commit": "node ./scripts/commit-release.mjs",
@@ -27,8 +27,8 @@
   },
   "devDependencies": {
     "@deepseek-ai/node-addon-system": "workspace:~",
-    "@types/node": "^26.0.1",
-    "tsx": "^4.20.6",
+    "@types/node": "^26.4.1",
+    "tsx": "^4.23.13",
     "typescript": "^6.0.3"
   }
 }

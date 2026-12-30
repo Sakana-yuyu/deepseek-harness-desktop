@@ -4,11 +4,11 @@
  * split seats, drop resolution, floating, and the notification contract.
  */
 import { describe, expect, it } from 'vitest'
-import { DockController } from '../src/engine/controller.ts'
-import { dockPaneCount, FLOAT_DEFAULT_SIZE } from '../src/engine/constraints.ts'
+import { DockController } from '../src/client/engine/controller.ts'
+import { dockPaneCount, FLOAT_DEFAULT_SIZE } from '../src/client/engine/constraints.ts'
 import { SEED_CONTENT_ID, childAt, firstTab, seededController } from './fixtures.client.ts'
-import { dockPaneIds, findTabPane, getPane, getSplit } from '../src/engine/tree.ts'
-import type { LayoutState, PaneId } from '../src/contract/types.ts'
+import { dockPaneIds, findTabPane, getPane, getSplit } from '../src/client/engine/tree.ts'
+import type { LayoutState, PaneId } from '../src/client/contract/types.ts'
 
 /** Tab titles of one pane, in strip order. */
 function titles(state: LayoutState, paneId: PaneId): string[] {
@@ -113,6 +113,16 @@ describe('tab identity', () => {
     expect(getPane(state, paneId).activeTabId).toBe(first)
     expect(state.activePaneId).toBe(paneId)
     expect(Object.values(state.tabs).filter(tab => tab.contentId === 'dsh-resource://file/session/s/a.txt')).toHaveLength(1)
+  })
+
+  it.each(['background-lazy', 'background-eager'] as const)('keeps the selected pane when %s finds an existing tab', (openMode) => {
+    const { controller } = expanded()
+    const file = { contentId: 'file:a', title: 'a.txt', kind: 'text-preview' }
+    const first = controller.openContent(file)
+    controller.splitPane()
+    const before = controller.getSnapshot().state
+    expect(controller.openContent({ ...file, openMode })).toBe(first)
+    expect(controller.getSnapshot().state).toBe(before)
   })
 
   it('opens an explicit second copy beside the original', () => {

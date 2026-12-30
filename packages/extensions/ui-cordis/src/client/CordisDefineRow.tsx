@@ -1,10 +1,10 @@
 /** Read-only `cordis_define` card with Host and Client source tabs. */
 
-import { useId, useState } from 'react'
+import { useCallback, useId, useState } from 'react'
 import {
-  CodeBlock, DisclosureRow, IconCodeOutlineRegular, IconInspectOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+  CodeBlock, DisclosureRow, IconCodeOutlineRegular, InspectButton,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { cordisDefineCard, type CordisToolState } from './card-model.ts'
 import type { CordisCardFace } from './slots.ts'
@@ -52,6 +52,7 @@ function StartedCordisDefineRow({
   const [expanded, setExpanded] = useState(false)
   const [selectedSource, setSelectedSource] = useState<SourceTab>(card.clientCode !== null ? 'client' : 'host')
   const sourcePanelId = useId()
+  const onToggle = useCallback(() => { setExpanded(value => !value) }, [])
 
   const row = card.pluginId === null
     ? undefined
@@ -76,6 +77,7 @@ function StartedCordisDefineRow({
   return (
     <div
       className={css.card}
+      data-inspect-scope
       data-tool="cordis_define"
       data-state={card.state}
       data-terminal={reading === 'removed' || undefined}
@@ -94,7 +96,7 @@ function StartedCordisDefineRow({
         expandable={expandable}
         expandOnRowClick
         keepContentWhenOpen
-        onToggle={() => { setExpanded(value => !value) }}
+        onToggle={onToggle}
         collapsedContent={(
           <>
             <span className={css.separator} aria-hidden />
@@ -160,10 +162,7 @@ function StartedCordisDefineRow({
           )}
           {card.pluginId !== null && <div className={css.panelHint}>{t('panel.hint')}</div>}
           {inspect !== undefined && (
-            <button type="button" className={css.inspectButton} onClick={inspect}>
-              <IconInspectOutlineRegular />
-              {t('action.inspect')}
-            </button>
+            <InspectButton label={t('action.inspect')} onClick={inspect} />
           )}
         </div>
       </DisclosureRow>

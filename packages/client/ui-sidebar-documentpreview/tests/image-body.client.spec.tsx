@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
+import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
 /** Image Blob ownership, media types, pane-contained rendering, and failure states. */
 import { useSyncExternalStore } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import { ImageBody, imageMediaType, type ImageBodyProps } from '../src/client/image/ImageBody.tsx'
 import { en } from '../src/client/image/locales.ts'
 import { createZoomStore, type ZoomState } from '../src/client/zoom/store.ts'
@@ -35,7 +36,7 @@ afterEach(() => {
   }
 })
 
-function props(path = 'asset.png', data: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3]),
+function props(path = 'asset.png', data: Blob = new Blob([Uint8Array.of(1, 2, 3)]),
   instance = createZoomStore().create(), controller = new AbortController()): ImageBodyProps {
   const subscribe = (listener: () => void) => instance.subscribe(listener)
   const snapshot = () => instance.getSnapshot()
@@ -43,6 +44,8 @@ function props(path = 'asset.png', data: Uint8Array<ArrayBuffer> = new Uint8Arra
     return selector(useSyncExternalStore(subscribe, snapshot))
   }
   return {
+    fileDrag,
+    useContextMenu: contextMenuHook(vi.fn()),
     resourceAddress: `dsh-resource://file/session/image/${path}`,
     content: { kind: 'bytes', data },
     wrap: false,
@@ -83,13 +86,13 @@ describe('ImageBody', () => {
     expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:https://preview.invalid/1')
   })
 
-  it('keeps the image non-draggable, then shows it after decoding succeeds', async () => {
+  it('allows a contained image to drag, then shows it after decoding succeeds', async () => {
     render(<ImageBody {...props('photo.svg')} />)
     const image = await screen.findByRole('img', { hidden: true })
     Object.defineProperty(image, 'naturalWidth', { configurable: true, value: 50 })
     expect(image.getAttribute('alt')).toBe('Image preview: photo.svg')
     expect(image.getAttribute('decoding')).toBe('async')
-    expect(image.getAttribute('draggable')).toBe('false')
+    expect(image.getAttribute('draggable')).toBe('true')
     expect(image.getAttribute('referrerpolicy')).toBe('no-referrer')
     expect(image.parentElement?.hasAttribute('hidden')).toBe(true)
     fireEvent.load(image)
@@ -104,12 +107,12 @@ describe('ImageBody', () => {
     const first = await screen.findByRole('img', { hidden: true })
     fireEvent.error(first)
     expect(screen.getByRole('alert').textContent).toBe(en.failed)
-    const changed = props('asset.png', new Uint8Array([4, 5, 6]))
+    const changed = props('asset.png', new Blob([Uint8Array.of(4, 5, 6)]))
     view.rerender(<ImageBody {...changed} />)
     await screen.findByRole('img', { hidden: true })
     expect(revoke).toHaveBeenCalledWith('blob:https://preview.invalid/1')
     create.mockImplementationOnce(() => { throw new Error('Blob unavailable') })
-    view.rerender(<ImageBody {...props('changed.png', new Uint8Array([7]))} />)
+    view.rerender(<ImageBody {...props('changed.png', new Blob([Uint8Array.of(7)]))} />)
     expect((await screen.findByRole('alert')).textContent).toBe(en.failed)
     view.unmount()
     expect(revoke).toHaveBeenCalledWith('blob:https://preview.invalid/2')
@@ -132,7 +135,7 @@ describe('ImageBody', () => {
 
   it('retains image zoom without recreating the image or Blob URL', async () => {
     const instance = createZoomStore().create()
-    const initial = props('diagram.svg', new Uint8Array([4, 5, 6]), instance)
+    const initial = props('diagram.svg', new Blob([Uint8Array.of(4, 5, 6)]), instance)
     const view = render(<ImageBody {...initial} />)
     const image = await screen.findByRole('img', { hidden: true })
     Object.defineProperty(image, 'naturalWidth', { configurable: true, value: 200 })
@@ -143,11 +146,34 @@ describe('ImageBody', () => {
     expect(instance.getSnapshot().byTab['image-tab' as TabId]).toEqual({ kind: 'fixed', scale: 1.5 })
     expect(screen.getByRole('img')).toBe(image)
     expect(create).toHaveBeenCalledOnce()
-    view.rerender(<ImageBody {...props('diagram.svg', initial.content.kind === 'bytes' ? initial.content.data : new Uint8Array(), instance)} />)
+    view.rerender(<ImageBody {...props('diagram.svg', initial.content.kind === 'bytes' ? initial.content.data : new Blob(), instance)} />)
     expect(screen.getByRole('img')).toBe(image)
     expect(screen.getByRole('button', { name: 'Choose zoom' }).textContent).toContain('150%')
     fireEvent.click(screen.getByRole('button', { name: 'Choose zoom' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Fit width' }))
     expect(instance.getSnapshot().byTab['image-tab' as TabId]).toEqual({ kind: 'fit-width' })
+  })
+})
+
+const fileDrag = { prepare: vi.fn(async () => ({ start: () => true, release: () => {} })), reportFailure: vi.fn() }
+
+
+it('opens the original image menu from the preview', async () => {
+  const p = props('asset.svg')
+  const openMenu = vi.fn()
+  p.useContextMenu = contextMenuHook(openMenu)
+  render(<ImageBody {...p} />)
+  const image = await screen.findByRole('img', { hidden: true })
+  fireEvent.contextMenu(image, { clientX: 35, clientY: 46 })
+  expect(openMenu).toHaveBeenLastCalledWith({ kind: 'image', value: { sessionId: 'image', path: 'asset.svg', url: 'blob:https://preview.invalid/1', mediaType: 'image/svg+xml' } }, { x: 35, y: 46 })
+})
+
+it('keeps the originating Session and execution host on a remote image menu', async () => {
+  const openMenu = vi.fn()
+  render(<ImageBody {...props()} resourceAddress="dsh-resource://file/session/source//remote/photo.png?host=build"
+    useContextMenu={contextMenuHook(openMenu)} />)
+  fireEvent.contextMenu(await screen.findByRole('img', { hidden: true }))
+  expect(openMenu.mock.calls[0]?.[0]).toMatchObject({
+    kind: 'image', value: { sessionId: 'source', hostId: 'build', path: '/remote/photo.png' },
   })
 })

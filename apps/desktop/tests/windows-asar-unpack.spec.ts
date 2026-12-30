@@ -9,6 +9,7 @@ import { getFileMatchers } from 'app-builder-lib/out/fileMatcher.js'
 import { readAsar } from 'app-builder-lib/out/asar/asar.js'
 import { afterEach, expect, it, vi } from 'vitest'
 import { prepareWindowsAsarUnpack, verifyWindowsAsarUnpack } from '../scripts/windows-asar-unpack.mjs'
+import { windowsRuntimeCode } from '../scripts/windows-runtime-signature.mjs'
 import { createElectronBuilderConfig } from '../scripts/electron-builder-config.mjs'
 import { verifyRuntimeArchive } from '../scripts/verify-runtime-archive.ts'
 import { DESKTOP_HOST_PROTOCOL_VERSION } from '../src/host-protocol.ts'
@@ -23,6 +24,11 @@ vi.mock('../scripts/windows-sign.mjs', async importOriginal => ({
 vi.mock('../scripts/windows-runtime-signature.mjs', async importOriginal => ({
   ...await importOriginal<typeof import('../scripts/windows-runtime-signature.mjs')>(),
   signWindowsCode: async () => {},
+}))
+// Native artifact receipts have their own packaging tests; ASAR fixtures contain only runtime files.
+vi.mock('../scripts/verify-shared-texture.mjs', async importOriginal => ({
+  ...await importOriginal<typeof import('../scripts/verify-shared-texture.mjs')>(),
+  verifySharedTextureAddons: async () => {},
 }))
 // Vite's root-relative IDs also resolve mocked build outputs on a clean checkout.
 vi.mock('/apps/desktop/lib/types/runtime-tree.js', () => ({ verifyDesktopRuntime: async () => {} }))
@@ -125,6 +131,42 @@ async function packageFixture(input: Awaited<ReturnType<typeof fixture>>) {
   }).pack([{ src: mapping.from, destination: join(destination, 'dsh'), files, metadata }])
 }
 
+it('includes the diagnostic worker in the archive selected by the shipping file rules', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'diagnostic-worker-asar-'))
+  roots.push(root)
+  const appDir = join(root, 'app')
+  const resources = join(root, 'resources')
+  const destination = join(resources, 'app')
+  await mkdir(join(appDir, 'lib'), { recursive: true })
+  await mkdir(resources)
+  const worker = join(appDir, 'lib', 'operation-report-worker.js')
+  const excluded = join(appDir, 'lib', 'not-shipped.js')
+  await writeFile(worker, 'export {}')
+  await writeFile(excluded, 'export {}')
+  const config = unsignedWindowsConfig('com.example.diagnostics', join(root, 'dsh'))
+  const filesConfig = config.files.map(entry => typeof entry === 'string' ? entry : { ...entry, filter: [...entry.filter] })
+  const matchers = getFileMatchers({ files: filesConfig }, 'files', destination, {
+    defaultSrc: appDir, globalOutDir: root, customBuildOptions: {}, macroExpander: value => value,
+  })!
+  const matcher = matchers.find(entry => entry.from === appDir)!
+  const filter = matcher.createFilter()
+  const files: string[] = []
+  const metadata = new Map<string, Stats>()
+  for (const file of [worker, excluded]) {
+    const stat = await lstat(file)
+    if (filter(file, stat)) {
+      files.push(file)
+      metadata.set(file, stat)
+    }
+  }
+  await new AsarPackager({ info: { getWorkspaceRoot: async () => root } }, {
+    defaultDestination: destination, resourcePath: resources, options: {}, unpackPattern: () => false,
+  }).pack([{ src: appDir, destination, files, metadata }])
+  const archive = await readAsar(join(resources, 'app.asar'))
+  expect(archive.getFile('lib/operation-report-worker.js').size).toBe(Buffer.byteLength('export {}'))
+  expect(() => archive.getFile('lib/not-shipped.js')).toThrow()
+})
+
 it.each([false, true])('unpacks PE files through builder source patterns (external=%s)', async (external) => {
   const input = await fixture(external)
   const files = await prepareWindowsAsarUnpack(input.context, input.source)
@@ -191,7 +233,7 @@ it.each([true, false])('validates the real builder hook for unsigned=%s', async 
     DSH_DESKTOP_TARGET_PLATFORM: 'win32', DSH_DESKTOP_TARGET_ARCH: 'x64', DSH_DESKTOP_UNSIGNED: unsigned ? '1' : '0',
     DSH_DESKTOP_WINDOWS_CER_FILE: certificate, DOWNLOAD_TEST_ORIGIN: 'https://updates.example.com', DOWNLOAD_TEST_RELEASE_ID: '0123456789abcdef0123456789abcdef',
   }, 'win32', 'x64', input.source)
-  // Qualification replaces files after creating the base configuration; builder owns a separate config object.
+  // Packaging hooks may mutate a separate builder config object during execution.
   input.config.asarUnpack = [...config.asarUnpack]
   await config.beforePack(input.context)
   await packageFixture(input)
@@ -230,7 +272,7 @@ it.each([false, true])('unpacks platform ripgrep executables with external sourc
 it.each([false, true])('keeps the complete Office engine outside ASAR with external source=%s', async (external) => {
   const input = await fixture(external)
   const engine = join('node_modules', '@deepseek-ai', 'libreoffice-kit-win32-x64')
-  const files = ['package.json', 'prebuilds.json', 'bin/libreoffice-kit', 'program/registry/main.xcd']
+  const files = ['package.json', 'prebuilds.json', 'bin/dsoffice', 'program/registry/main.xcd']
   for (const file of files) {
     const path = join(input.source, engine, file)
     await mkdir(dirname(path), { recursive: true })
@@ -251,6 +293,30 @@ it.each([false, true])('keeps the complete Office engine outside ASAR with exter
   for (const file of files) {
     expect(archive.getFile(join('dsh', engine, file), false).unpacked).toBe(true)
     expect(await readFile(join(input.resources, 'app.asar.unpacked', 'dsh', engine, file), 'utf8')).toBe('{}')
+  }
+})
+
+it.each([false, true])('keeps the complete Windows Computer Use helper outside ASAR with external source=%s', async (external) => {
+  const input = await fixture(external)
+  const provider = join('node_modules', '@deepseek-ai', 'dsh-cua-windows')
+  // A publish directory pairs its executable with configuration that the general executable rule does not match.
+  const helper = ['dsh-cua-windows.exe', 'dsh-cua-windows.exe.config', 'CuaProtocol.dll', 'zh-Hans/System.CommandLine.resources.dll']
+    .map(file => join('native', 'bin', 'win-x64', file))
+  for (const file of [...helper, 'package.json', 'lib/index.js']) {
+    const path = join(input.source, provider, file)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, 'helper fixture')
+  }
+  const config = unsignedWindowsConfig('com.example.cua', input.source)
+  input.config.asarUnpack = [...config.asarUnpack]
+  await packageFixture(input)
+  const archive = await readAsar(join(input.resources, 'app.asar'))
+  for (const file of ['package.json', 'lib/index.js']) {
+    expect(archive.getFile(join('dsh', provider, file)).unpacked).not.toBe(true)
+  }
+  for (const file of helper) {
+    expect(archive.getFile(join('dsh', provider, file), false).unpacked).toBe(true)
+    expect(await readFile(join(input.resources, 'app.asar.unpacked', 'dsh', provider, file), 'utf8')).toBe('helper fixture')
   }
 })
 
@@ -334,4 +400,50 @@ it.skipIf(process.platform === 'win32')('rejects group-only executable files who
   const expected = await seal(input)
   await packageFixture(input)
   await expect(verifyRuntimeArchive(join(input.resources, 'app.asar'), expected)).rejects.toThrow('ASAR integrity')
+})
+
+it('ships the Windows texture addons unpacked, where application code signing enumerates them', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-texture-files-'))
+  roots.push(root)
+  const appDir = join(root, 'app')
+  const resources = join(root, 'resources')
+  const destination = join(resources, 'app')
+  await mkdir(resources, { recursive: true })
+  const config = unsignedWindowsConfig('com.example.texture', '/fixture/dsh')
+  const paths = ['shared-texture-hop', 'shared-texture-ingress'].map(name => `lib/native/win32-x64/${name}.node`)
+  expect(config.files).toEqual(expect.arrayContaining(paths))
+  const builder: Configuration = {
+    files: config.files.map(file => typeof file === 'string' ? file : { ...file, filter: [...file.filter] }),
+    asarUnpack: [...config.asarUnpack],
+  }
+  const options = { defaultSrc: appDir, globalOutDir: root, customBuildOptions: {}, macroExpander: (value: string) => value }
+  const include = getFileMatchers(builder, 'files', destination, options)!.find(matcher => matcher.from === appDir)!.createFilter()
+  const unpack = getFileMatchers(builder, 'asarUnpack', destination, options)![0]!.createFilter()
+  // A minimal PE image: the `MZ` header pointing at a `PE\0\0` signature.
+  const image = Buffer.alloc(128)
+  image.write('MZ', 0, 'latin1')
+  image.writeUInt32LE(64, 0x3c)
+  image.write('PE\0\0', 64, 'latin1')
+  const files: string[] = []
+  const metadata = new Map<string, Stats>()
+  for (const path of paths) {
+    const file = join(appDir, ...path.split('/'))
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, image)
+    const stat = await lstat(file)
+    expect(include(file, stat)).toBe(true)
+    expect(unpack(file, stat)).toBe(true)
+    files.push(file)
+    metadata.set(file, stat)
+  }
+  const consoleLog = console.log
+  try {
+    await new AsarPackager({ info: { getWorkspaceRoot: async () => root } }, {
+      defaultDestination: destination, resourcePath: resources, options: { smartUnpack: false }, unpackPattern: unpack,
+    }).pack([{ src: appDir, destination, files, metadata }])
+  } finally { console.log = consoleLog }
+  const archive = await readAsar(join(resources, 'app.asar'))
+  for (const path of paths) expect(archive.getFile(join(...path.split('/'))).unpacked).toBe(true)
+  // `signWindowsCode` signs every PE file `windowsRuntimeCode` finds under the application output directory.
+  expect(await windowsRuntimeCode(resources)).toEqual(paths.map(path => join(resources, 'app.asar.unpacked', ...path.split('/'))).sort())
 })

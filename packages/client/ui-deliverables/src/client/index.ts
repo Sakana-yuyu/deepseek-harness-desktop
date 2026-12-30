@@ -1,12 +1,8 @@
+import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /**
- * Deliverables plugin, browser half: registers the changed-files card and
- * delivery cards into the chat view's turn-tail list, the `changes-review`
- * right-Sidebar tab type that reviews one turn's changed files one comparison
- * at a time, and provides the `chatFileMentions` service that links
- * inline-code mentions of produced or delivered files in the closing prose.
- * All policy lives here — the supported mutation calls, mention matching, row
- * cap, and copy — so composing this plugin out of cordis.yml removes every
- * surface; the owning view renders an empty list and inert prose at zero cost.
+ * Owns the turn's file cards, changes review tab and inline file mentions. Removing the plugin leaves
+ * the chat list empty and the prose inert.
+ * @see [Understand the implementation](../../README.md#understand-the-implementation)
  */
 import './file-actions.ts'
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
@@ -27,12 +23,14 @@ import { DeliverablesTail, type DeliverablesInjected } from './Deliverables.tsx'
 import { ReviewTab, type ReviewInjected } from './ReviewTab.tsx'
 import { CHANGES_REVIEW_ID, changesReviewDefinition } from './review-definition.ts'
 import { createReviewStore } from './review-store.ts'
-import { en, NS, zh, type DeliverablesKey } from './locales.ts'
+import { en, ja, es, fr, de, ru, pt, NS, zh, type DeliverablesKey } from './locales.ts'
 import {
   deliverablesDefinition, presentedForClosing, producedFileMentions, selectProducedFiles,
 } from './turn-deliverables.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+export type { PresentedOpenOutcome, PresentedOpenFailure } from './present-open.ts'
+
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Changed-files card, review tab, delivery card, and file-mention copy. */
     'deliverables': DeliverablesKey
@@ -40,7 +38,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 }
 
 /** Required services for the tail-slot and tab-type registrations and their dictionaries. */
-export const inject = ['slots', 'locale', 'uiConversation', 'remote', 'remote.session', 'sidebarRightTabs', 'sidebarRight', 'configForms']
+export const inject = ['slots', 'locale', 'uiConversation', 'remote', 'remote:session', 'sidebarRightTabs', 'sidebarRight', 'configForms']
 
 /**
  * Client plugin body: register the dictionaries, the turn-tail entry, and the comparison tab type.
@@ -57,7 +55,7 @@ export function apply(ctx: ClientContext): void {
     diffs.reset()
   })
   ctx.uiConversation.events.register(deliverablesDefinition)
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-deliverables: dictionaries')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-deliverables: dictionaries')
   ctx.slots.inject(
     'conversation.chat.turnTail',
     () => ctx.slots.register({
@@ -101,12 +99,14 @@ export function apply(ctx: ClientContext): void {
   // The prose side of the same vocabulary: the chat view reaches this face
   // via ctx.get, so its absence — this plugin composed out — is the off state.
   const mentions: ChatFileMentions = {
-    forClosing(owner) {
+    forClosing(owner, _sessionId, getFileTriggerProps) {
       const paths = selectProducedFiles(owner)
       const presented = presentedForClosing(owner)
       if (paths === null && presented.length === 0) return undefined
       return producedFileMentions([...new Set([...paths ?? [], ...presented.map(file => file.path)])], owner.openFile,
-        path => t('presented.previewButton', { name: path }))
+        path => t('presented.previewButton', { name: path }),
+        owner.turn.data.get('deliverables')?.produced,
+        getFileTriggerProps)
     },
   }
   ctx.provide('chatFileMentions', mentions)

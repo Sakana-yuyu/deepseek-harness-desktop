@@ -11,7 +11,6 @@ import type { RemoteErrorCode } from '@deepseek-ai/dsh-api-remotes/client'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import {
   AGENT_PRESET_SETTINGS_NS, AgentPresetSettingsController,
   writeDefaultPreset,
@@ -206,12 +205,10 @@ describe('the new-session chip controller', () => {
       failSelect?: string
       failList?: string
       failListCode?: RemoteErrorCode
-      developerTools?: ObservableSnapshot<boolean>
       list?: () => Promise<ReturnType<typeof remoteRoster>>
     } = {},
   ): AgentPresetSeatController {
     const partial = {
-      configForms: { developerTools: { enabled: options.developerTools ?? createSnapshotStore(true) } },
       remote: {
         agentPresets: {
           list: options.list ?? (() => {
@@ -265,6 +262,19 @@ describe('the new-session chip controller', () => {
     ])
   })
 
+  it.each([['classic', 'ptc'], ['cordis', 'ptc'], ['standard', 'standard'], ['mine', 'mine']])('drops only a disabled Legacy stage (staged %s)', async (preset, expected) => {
+    const controller = chip([], undefined, { list: async () => ({
+      ok: true,
+      value: {
+        legacyEnabled: false, legacyIds: ['classic', 'cordis'],
+        presets: [{ id: 'ptc', isDefault: true }, { id: 'mine', isDefault: false }, { id: 'standard', isDefault: false }],
+      },
+    }) })
+    controller.stage(preset)
+    await controller.load()
+    expect(controller.store.getSnapshot().current).toBe(expected)
+  })
+
   it('publishes only the newest overlapping roster read', async () => {
     const first = Promise.withResolvers<ReturnType<typeof remoteRoster>>()
     const second = Promise.withResolvers<ReturnType<typeof remoteRoster>>()
@@ -283,14 +293,13 @@ describe('the new-session chip controller', () => {
     })
   })
 
-  it('shows the first preset when the roster marks none default', async () => {
+  it('keeps the picker unselected when the Host marks no default', async () => {
     const controller = chip([{ id: 'minimal', isDefault: false }], undefined)
 
     await controller.load()
 
-    // Settings can name a preset that was since deleted; the chip still has
-    // to open on something rather than render nothing.
-    expect(controller.store.getSnapshot().current).toBe('minimal')
+    expect(controller.store.getSnapshot().current).toBe('')
+    expect(controller.store.getSnapshot().options).toEqual([{ id: 'minimal' }])
   })
 
   it('carries the display metadata into the menu rows', async () => {
@@ -435,7 +444,9 @@ describe('the new-session chip controller', () => {
 
     // Showing `minimal` after a refusal would claim a composition the session
     // never got.
-    expect(controller.store.getSnapshot()).toMatchObject({ current: 'standard', error: 'already started' })
+    expect(controller.store.getSnapshot()).toMatchObject({
+      current: 'standard', error: { preset: { id: 'minimal' }, reason: 'already started' },
+    })
   })
 
   it('ignores a pick while a switch is in flight', async () => {
@@ -466,51 +477,22 @@ describe('the new-session chip controller', () => {
     expect(controller.store.getSnapshot().current).toBe('minimal')
   })
 
-  it('clears an unconsumed stage when Developer tools are off', async () => {
+  it('keeps the introduction cue after applying a staged pick', async () => {
     const writes: Recorded[] = []
-    const developerTools = createSnapshotStore(false)
-    const controller = chip(ROSTER, {
-      id: 's1' as SessionId,
-      blank: false,
-      projectionValues: { agentPreset: 'standard' },
-    }, { writes, developerTools })
-    controller.stage('minimal', true)
-
-    await controller.load()
-    await controller.apply()
-
-    expect(writes).toEqual([])
-    expect(controller.store.getSnapshot()).toMatchObject({
-      current: 'standard',
-      introduce: false,
-    })
-  })
-
-  it('drops a stage made while Developer tools were on once they turn off', async () => {
-    const writes: Recorded[] = []
-    const developerTools = createSnapshotStore(true)
     const session = {
       id: 's1' as SessionId,
       blank: true,
       projectionValues: { agentPreset: 'standard' },
     }
-    const controller = chip(ROSTER, session, { writes, developerTools })
+    const controller = chip(ROSTER, session, { writes })
     await controller.load()
-    // The blank session keeps the composition its own screen already names.
     controller.stage('minimal', true)
-    developerTools.set(false)
-
     await controller.apply()
-
-    expect(writes).toEqual([])
-    expect(controller.store.getSnapshot()).toMatchObject({
-      current: 'standard',
-      introduce: false,
-    })
+    expect(writes).toEqual([{ ns: 'select', ops: 'minimal' }])
+    expect(controller.store.getSnapshot()).toMatchObject({ current: 'minimal', introduce: true })
   })
 
-  it('leaves the introduction cue to the chip while Developer tools stay on', async () => {
-    const developerTools = createSnapshotStore(true)
+  it('keeps the introduction cue until acknowledged when the Session already runs the staged preset', async () => {
     const session = {
       id: 's1' as SessionId,
       blank: true,
@@ -518,7 +500,7 @@ describe('the new-session chip controller', () => {
       // no-op that leaves the cue for the chip to play.
       projectionValues: { agentPreset: 'minimal' },
     }
-    const controller = chip(ROSTER, session, { developerTools })
+    const controller = chip(ROSTER, session)
     await controller.load()
     controller.stage('minimal', true)
 
@@ -529,6 +511,27 @@ describe('the new-session chip controller', () => {
     expect(controller.store.getSnapshot().current).toBe('minimal')
     controller.introduced()
     expect(controller.store.getSnapshot().introduce).toBe(false)
+  })
+
+  it('keeps display-only rows separate from menu choices and preserves a recorded preset', async () => {
+    const unavailable = { cordis: { id: 'standard', name: 'My mode', description: 'My tools' } }
+    const controller = chip([], { id: 's1' as SessionId, blank: true, projectionValues: { agentPreset: 'cordis' } }, {
+      list: async () => ({
+        ok: true, value: { presets: [{ id: 'ptc', isDefault: true }], unavailable },
+      }),
+    })
+    await controller.load()
+    expect(controller.store.getSnapshot()).toMatchObject({
+      current: 'cordis', options: [{ id: 'ptc' }], unavailable,
+    })
+  })
+
+  it('keeps the recorded id on the first failed roster read', async () => {
+    const controller = chip([], {
+      id: 's1' as SessionId, blank: true, projectionValues: { agentPreset: 'cordis' },
+    }, { failList: 'offline' })
+    await controller.load()
+    expect(controller.store.getSnapshot()).toMatchObject({ current: 'cordis', error: 'offline' })
   })
 
   it('reports a refused roster read without emptying the chip', async () => {

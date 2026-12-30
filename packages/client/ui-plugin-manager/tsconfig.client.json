@@ -7,7 +7,13 @@
   },
   "references": [
     {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../util/package-manifest"
+    },
+    {
+      "path": "../../util/official-bundles"
     },
     {
       "path": "../../../vendor/cordis"
@@ -34,6 +40,15 @@
       "path": "../ui-primitives"
     },
     {
+      "path": "../ui-conversation/tsconfig.client.json"
+    },
+    {
+      "path": "../input-trigger"
+    },
+    {
+      "path": "../modules/tsconfig.client.json"
+    },
+    {
       "path": "../ui-renderer"
     },
     {
@@ -41,6 +56,9 @@
     },
     {
       "path": "../ui-slots"
+    },
+    {
+      "path": "../ui-theme/tsconfig.client.json"
     },
     {
       "path": "../../util/crypto"

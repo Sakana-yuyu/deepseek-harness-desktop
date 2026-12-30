@@ -6,23 +6,23 @@
   en: b94bcdbebcd6355e
   zh: 9fd61c2b986da759
 /cookbook-adding-a-workspace-package/1-create-the-package:
-  en: 3499082415478cc5
-  zh: 65d3120abd646b64
+  en: bc526228daa8d854
+  zh: 53d5aaeca2717ed9
 /cookbook-adding-a-workspace-package/2-register-it-in-the-root-configs:
-  en: 12b985dee93a47a7
-  zh: 1027db3d251cd860
+  en: e6acb02157ee6966
+  zh: 110aada2d34c6ff4
 /cookbook-adding-a-workspace-package/3-decide-the-package-topology:
-  en: 455fd18c17d2e813
-  zh: 610f17d2ca673492
+  en: 31e02ad4677cb64c
+  zh: 9da58f20edfb3af6
 /cookbook-adding-a-workspace-package/3-decide-the-package-topology/name-the-role-that-exists:
   en: 995813ee34abfbd6
   zh: 328d78e65599e0cc
 /cookbook-adding-a-workspace-package/4-write-the-package-readme:
-  en: 519b4adbef7b0b91
-  zh: b0b857ec6ee50ad7
+  en: d225694e23b8ac5d
+  zh: 5be18f1018720614
 /cookbook-adding-a-workspace-package/5-add-optional-plugin-display-metadata:
-  en: c883c460403c2b15
-  zh: 07f3269cb0d404dd
+  en: ee71fb0a70f02550
+  zh: 1f0d6936d6c2acad
 /cookbook-adding-a-workspace-package/6-verify:
   en: 80c7fb90b1175aae
   zh: 2ba37962dbc57299

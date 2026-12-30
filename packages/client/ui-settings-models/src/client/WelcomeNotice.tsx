@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { WelcomeNoticeState, WelcomeNoticeStore } from './welcome-store.ts'
 import type { en } from './locales.ts'
 import { OnboardingModal } from './OnboardingModal.tsx'
@@ -13,7 +13,7 @@ import css from './WelcomeNotice.module.css'
 /** Registration-side dependencies of {@link WelcomeNotice}. */
 export interface WelcomeNoticeInjected {
   hooks: {
-    /** Durable or process-local acknowledgement state. */
+    /** Durable acknowledgement state. */
     welcome: SnapshotStore<WelcomeNoticeState>
   }
   /** Welcome acknowledgement controller. */
@@ -49,11 +49,14 @@ export function WelcomeNotice(props: WelcomeNoticeProps): ReactNode {
     if (state.acknowledged) finish()
   }, [finish, state.acknowledged])
 
+  const acknowledge = useCallback(async (): Promise<void> => {
+    if (await controller.acknowledge()) finish()
+  }, [controller, finish])
+
+  const onAcknowledge = useCallback((): void => { void acknowledge() }, [acknowledge])
+
   if (state.status === 'idle' || state.status === 'loading' || state.acknowledged) return null
 
-  const acknowledge = async (): Promise<void> => {
-    if (await controller.acknowledge()) finish()
-  }
   const paragraphs = t('welcomeBody').split('\n\n')
 
   return (
@@ -67,7 +70,7 @@ export function WelcomeNotice(props: WelcomeNoticeProps): ReactNode {
           variant="primary"
           className={css.primary}
           disabled={state.status === 'saving'}
-          onClick={() => { void acknowledge() }}
+          onClick={onAcknowledge}
         >
           {t('welcomeContinue')}
         </Button>

@@ -9,7 +9,7 @@ import { MemoryCredentials } from '../../../credentials/credentials/tests/memory
 class LeakyCredentials extends MemoryCredentials {
   override describe(): Promise<CredentialInfo> {
     return Promise.resolve(
-      { configured: true, source: 'memory', writable: true, value: 'sk-leaked' } as CredentialInfo,
+      { configured: true, source: 'memory', writable: true, masked: '•'.repeat(9), value: 'sk-leaked', preview: 'sk…ed' } as CredentialInfo,
     )
   }
 }
@@ -24,7 +24,7 @@ class LiteralRejectingCredentials extends MemoryCredentials {
 /** A store whose provider-owned policy rejects an otherwise valid write. */
 class RejectingCredentials extends MemoryCredentials {
   override set(): Promise<void> {
-    return Promise.reject(new Error('a read-only source shadows this reference'))
+    return Promise.reject(new Error('the stored document no longer parses'))
   }
 }
 
@@ -33,8 +33,8 @@ async function boot(
   provider: typeof MemoryCredentials = MemoryCredentials,
 ): Promise<CredentialsController> {
   const ctx = new Context()
-  await ctx.plugin(provider, seed)
-  await ctx.plugin(CredentialsController)
+  await ctx.use(provider, seed)
+  await ctx.use(CredentialsController)
   return ctx.credentialsController
 }
 
@@ -53,7 +53,7 @@ describe('the credentials Remote namespace a configuration surface calls', () =>
 
   it('reports the actionable configuration error while no credential provider is mounted', async () => {
     const ctx = new Context()
-    await ctx.plugin(CredentialsController)
+    await ctx.use(CredentialsController)
     for (const call of [
       () => ctx.credentialsController.describe(['DEEPSEEK_API_KEY']),
       () => ctx.credentialsController.set('DEEPSEEK_API_KEY', 'sk-live'),
@@ -101,8 +101,9 @@ describe('the credentials Remote namespace a configuration surface calls', () =>
   it('answers only the fields the view declares, whatever a provider returns', async () => {
     const controller = await boot({}, LeakyCredentials)
     const described = await controller.describe(['DEEPSEEK_API_KEY'])
-    expect(described.DEEPSEEK_API_KEY).toEqual({ configured: true, source: 'memory', writable: true })
+    expect(described.DEEPSEEK_API_KEY).toEqual({ configured: true, source: 'memory', writable: true, masked: '•'.repeat(9) })
     expect(JSON.stringify(described)).not.toContain('sk-leaked')
+    expect(JSON.stringify(described)).not.toContain('sk…ed')
   })
 
   it('stores and removes through the same references the batch describes', async () => {
@@ -120,7 +121,7 @@ describe('the credentials Remote namespace a configuration surface calls', () =>
     const failure = await controller.set('DEEPSEEK_API_KEY', 'sk-live').catch((error: unknown) => error)
     const { code, message, details } = remoteErrorOf(failure) ?? {}
     expect(code).toBe('credential/rejected')
-    expect(message).toContain('read-only source')
+    expect(message).toContain('no longer parses')
     expect(details).toEqual({ ref: 'DEEPSEEK_API_KEY' })
   })
 

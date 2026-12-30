@@ -5,12 +5,24 @@
 /deepseek-harness-python-sdk:
   en: 43f7de064985e731
   zh: 9ad59629660b1f13
+/deepseek-harness-python-sdk/optional-office-operations:
+  en: ddf4dabea526cef1
+  zh: 6e31cab10d2f3ed8
 /deepseek-harness-python-sdk/start-a-runtime:
-  en: 9a069c1a7cbb0779
-  zh: 7f625a802cd1e9ea
+  en: 165c9c1616f1e8a3
+  zh: befef76ebd9c8233
+/deepseek-harness-python-sdk/run-text-and-commands:
+  en: 6dec2d510bce71bd
+  zh: 742ca999aaacd137
+/deepseek-harness-python-sdk/client-approvals:
+  en: 1d18c09832dd4a42
+  zh: 6e7260b650a1f987
 /deepseek-harness-python-sdk/customize-plugins:
-  en: d32ee602f121e6af
-  zh: fdea4487688e5774
+  en: 5d91d1905add265f
+  zh: ecec2471aba1d2ad
+/deepseek-harness-python-sdk/native-user-questions:
+  en: 979ad00fe498b2be
+  zh: 4b656bd268292a13
 /deepseek-harness-python-sdk/results-and-notifications:
-  en: 2658424dd12e1ad9
-  zh: 110d72f5bd836caf
+  en: 26dcdc193e82adb5
+  zh: 5d4075ff9859b0ce

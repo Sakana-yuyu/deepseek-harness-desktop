@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import { sandboxDefineTool } from '../src/guard.ts'
 import { syntaxErrorContext } from '../src/sandbox.ts'
 import { AGENT_A, call, CONTENT_OUTPUT_CODE, mount, setup, text, running } from './helpers.ts'
@@ -14,6 +15,8 @@ import { AGENT_A, call, CONTENT_OUTPUT_CODE, mount, setup, text, running } from 
 describe('dynamic tool declaration boundary', () => {
   it.each([
     [42, 'options must be an object'],
+    [{ parameters: {}, guidance: { order: 'TOOL_READ', text: 'Use me.' } }, 'does not accept guidance; describe the tool in its description and parameter descriptions'],
+    [{ parameters: {}, host: 'independent' }, 'does not accept host; a runtime-written tool runs only on this host'],
     [{ parameters: {} }, 'output must declare { schema, render, presentationMeta? }'],
     [{ parameters: {}, output: { schema: { type: 'json' } }, execute: async (): Promise<null> => null }, 'output.render must be a function'],
     [{ parameters: {}, output: { schema: { type: 'json' }, render: () => [] }, execute: true }, 'execute must be a function'],
@@ -41,6 +44,59 @@ describe('dynamic tool declaration boundary', () => {
   })
 })
 
+describe('dynamic tool execution failures', () => {
+  const tool = (execute: () => Promise<unknown>) => sandboxDefineTool({
+    name: 'failing', description: 'failing tool', parameters: {},
+    output: { schema: { type: 'json' }, render: () => [] },
+    execute,
+  })
+  const run = (execute: () => Promise<unknown>, signal = new AbortController().signal) =>
+    tool(execute).execute({}, { signal } as never)
+
+  it('classifies thrown values and non-JSON results as PluginToolError', async () => {
+    const thrown = Object.assign(new Error('quota exhausted'), { code: 'QUOTA' })
+    await expect(run(() => Promise.reject(thrown))).rejects.toMatchObject({
+      name: 'PluginToolError', code: 'PLUGIN_TOOL_FAILED', message: 'quota exhausted (code QUOTA)', cause: thrown,
+    })
+    // Sandbox code may reject with any value, not only an Error.
+    // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+    await expect(run(() => Promise.reject('bare failure'))).rejects.toMatchObject({
+      name: 'PluginToolError', code: 'PLUGIN_TOOL_FAILED', message: 'bare failure',
+    })
+    const trapped = new Proxy({}, { get: (_target, key) => { if (key === 'code') throw new Error('trap'); return undefined } })
+    // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+    await expect(run(() => Promise.reject(trapped))).rejects.toMatchObject({ name: 'PluginToolError', code: 'PLUGIN_TOOL_FAILED' })
+    await expect(run(() => Promise.resolve(new Map()))).rejects.toMatchObject({
+      name: 'PluginToolError', code: 'PLUGIN_TOOL_INVALID_RESULT',
+    })
+  })
+
+  it('keeps a HarnessError and a failure after cancellation unchanged', async () => {
+    const coded = new HarnessError('service failed', 'SERVICE_FAILED')
+    await expect(run(() => Promise.reject(coded))).rejects.toBe(coded)
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    controller.abort(reason)
+    await expect(run(() => Promise.reject(reason), controller.signal)).rejects.toBe(reason)
+    await expect(run(() => Promise.reject(new Error('cleanup failed')), controller.signal)).rejects.toMatchObject({
+      name: 'PluginToolError', code: 'PLUGIN_TOOL_FAILED', message: 'cleanup failed',
+    })
+  })
+
+  it('classifies hostile thrown values and results that throw during the clone', async () => {
+    const revocable = Proxy.revocable({}, {})
+    revocable.revoke()
+    // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+    await expect(run(() => Promise.reject(revocable.proxy))).rejects.toMatchObject({ name: 'PluginToolError', code: 'PLUGIN_TOOL_FAILED' })
+    for (const thrown of ['getter failed', null]) {
+      const value = { get broken(): never { throw thrown } }
+      await expect(run(() => Promise.resolve(value))).rejects.toMatchObject({
+        name: 'PluginToolError', code: 'PLUGIN_TOOL_INVALID_RESULT', message: String(thrown),
+      })
+    }
+  })
+})
+
 describe('sandbox isolation and Node-API traps', () => {
   it('isolates sandbox globals: no process/Buffer, and globalThis writes do not leak to the host', async () => {
     const harness = await setup()
@@ -64,19 +120,38 @@ describe('sandbox isolation and Node-API traps', () => {
     expect(running(harness.runner, AGENT_A)).toEqual([{ id: 'probe-1', running: false }])
   })
 
-  it('lets a host half schedule through the cordis timer service (inject: [\'timer\'])', async () => {
+  it('lets a host half schedule through the cordis timer service (inject: [\'std:timer\'])', async () => {
     const harness = await setup()
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     const id = await mount(harness, `
       return {
         name: 'ticker',
-        inject: ['timer'],
+        inject: ['std:timer'],
         apply(ctx) {
           ctx.setTimeout(() => console.log('tick'), 10)
         },
       }
     `)
     await new Promise(resolve => setTimeout(resolve, 50))
+    expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'tick')
+    vi.restoreAllMocks()
+  })
+
+  it('lets a host half reach the timer service as ctx.std.timer after injecting std:timer', async () => {
+    const harness = await setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const id = await mount(harness, `
+      return {
+        name: 'std-ticker',
+        inject: ['std:timer'],
+        apply(ctx) {
+          console.log('declared', 'timer' in ctx.std)
+          ctx.std.timer.timeout(() => console.log('tick'), 10)
+        },
+      }
+    `)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'declared', true)
     expect(log).toHaveBeenCalledWith(`[cordis:${id}]`, 'tick')
     vi.restoreAllMocks()
   })

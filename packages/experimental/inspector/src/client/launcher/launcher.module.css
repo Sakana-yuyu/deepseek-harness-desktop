@@ -1,0 +1,91 @@
+/* The column the launcher moves in, 16px from the viewport's right edge. It
+   starts 16px below the height of a Session header (76px from the top of the
+   frame, which the Windows caption row pads) and ends 16px above the viewport's
+   bottom edge. A viewport too short for that keeps the launcher 16px above its
+   bottom edge. Presses pass through the column to the page. */
+.track {
+  position: fixed;
+  top: min(calc(var(--dsh-windows-titlebar-height, 0px) + 76px + 16px), calc(100% - 34px - 16px));
+  right: 16px;
+  bottom: 16px;
+  width: 34px;
+  pointer-events: none;
+}
+
+/* A drag sets the position inline: 0 at the top of the track, 1 at its bottom. */
+.launcher {
+  position: absolute;
+  top: calc(var(--inspector-launcher-position, 1) * (100% - 34px));
+  left: 0;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l3);
+  border-radius: 100px;
+  corner-shape: round;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-button-floating-fill);
+  box-shadow: var(--dsw-elevation-panel);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.launcher[data-dragging] {
+  cursor: grabbing;
+}
+
+/* macOS desktop: the button subtracts its box from window drag rows beneath it.
+   Electron collects the boxes again only when a computed app-region changes, so a
+   press and a window resize withdraw the declaration; the release and the end of
+   the resize declare the box where the button then is. */
+:global(:where(html[data-platform='darwin'])) .launcher:not(:active, [data-resizing]) {
+  -webkit-app-region: no-drag;
+}
+
+@media (hover: hover) {
+  .launcher:hover {
+    background: var(--dsw-alias-button-floating-hover);
+  }
+}
+
+.badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-state-error-primary);
+  color: var(--dsw-alias-label-primary-foreground);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.menu {
+  min-width: 260px;
+}
+
+.capture {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.duration {
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}

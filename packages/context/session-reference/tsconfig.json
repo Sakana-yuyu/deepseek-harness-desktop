@@ -9,6 +9,12 @@
   ],
   "references": [
     {
+      "path": "../../util/crypto"
+    },
+    {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -30,22 +36,22 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../core/agent"
     },
     {
       "path": "../../core/system-prompt"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../session-query/session-query"
     },
     {
       "path": "../../session/session-projection"
-    },
-    {
-      "path": "../../session/session-projection-cache"
     },
     {
       "path": "../../session/session-title"

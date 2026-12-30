@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Notion",
+    "description": "Используйте страницы, базы данных и другой разрешённый контент Notion в диалогах.",
+    "detail": "docs/DETAIL.md"
+  }
+}

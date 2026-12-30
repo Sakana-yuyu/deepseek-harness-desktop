@@ -1,9 +1,6 @@
-# Publish the documentation website to GitHub Pages. This workflow is manual-only
-# (workflow_dispatch) and intentionally does not listen to pull_request or push:
-# the site presents a released snapshot, so publication is an explicit act from a
-# dsh-v* tag and must never appear as a PR check. `release:verify` rejects every
-# other ref, and the github-pages environment repeats that restriction as a
-# deployment tag policy with required reviewers.
+# The site presents a released snapshot. Operators can dispatch from a dsh-v*
+# tag directly or through Release publish (dsh). The github-pages environment
+# enforces the deployment tag policy and requires reviewer approval.
 #
 # The build signal does not depend on this workflow. Every pull request builds
 # the production site through `check:ci:static`, and ci-master.yml builds it
@@ -21,7 +18,9 @@ permissions:
   contents: read
 
 env:
-  PRIMARY_NODE_VERSION: '24'
+  # Resolved against RUNNER_TEMP by scripts/ci-results/results.mjs.
+  DSH_CI_RESULTS_DIR: ci-results
+  PRIMARY_NODE_VERSION: '^24.22.3'
   # Projected source links target the public repository, whose history can
   # differ from this workflow's source repository. This stays on master rather
   # than following the dispatched tag: that repository advances only to each
@@ -32,6 +31,8 @@ env:
   # CI runs must never report to the production telemetry endpoint baked
   # into apps/cli/cordis.yml (AppCLIEntry disables the row when set).
   DSH_TELEMETRY_DISABLED: '1'
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
 
 jobs:
   build:
@@ -41,14 +42,14 @@ jobs:
       pages: read
     steps:
       # Complete history: the release scripts read tags.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5.0.0
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           cache: pnpm
@@ -77,6 +78,13 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: website/.dist
+
+      - name: Upload CI results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-results
+        with:
+          job-index: ${{ strategy.job-index || 0 }}
 
   deploy:
     needs: build

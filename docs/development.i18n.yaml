@@ -9,41 +9,41 @@
   en: 5207d17725c07a27
   zh: 258884c4300ac63a
 /development-guide/setup-tutorial/prerequisites:
-  en: 6078798f0fda1347
-  zh: ea73704c4ec4f2a9
+  en: be5a0ab68d037d2f
+  zh: 8f6969e3edcb064b
 /development-guide/setup-tutorial/windows-and-wsl-2:
   en: e86be579be6f1813
   zh: 14f6a220337d0861
 /development-guide/setup-tutorial/first-time-setup:
-  en: f82b635837db9627
-  zh: ca23888533b0ffc1
+  en: 120b82e6ab435860
+  zh: 0940cf3777e3c75d
 /development-guide/contributor-reference:
   en: 3221d1076554001f
   zh: 29f166be6a5c04d9
 /development-guide/contributor-reference/typescript-project-layout:
-  en: de9ab4baab0c5c91
-  zh: cde7e8ab4f698fcb
+  en: e3dd852836a1ff04
+  zh: d6a8a13579e9885b
 /development-guide/contributor-reference/environment-variables:
-  en: dba2c72ee6ffa930
-  zh: b65c27fbb9129ec8
+  en: 9a0b2f1a520cfc68
+  zh: 62c9ec565909f605
 /development-guide/contributor-reference/git-integrations:
-  en: dc98eda4f4021feb
-  zh: b08766708803cf10
+  en: 0960b6b8616fe5dd
+  zh: e2d64e98d639de50
 /development-guide/contributor-reference/ci-gates:
-  en: 731fcaffe9210a72
-  zh: d682e221a71b0ef6
+  en: 16834b8e2196e19e
+  zh: 90abfd30a5fa65b6
 /development-guide/contributor-reference/daily-commands:
   en: 08aa6ec1cdabfeb7
   zh: dcce5ae9d3c829d0
 /development-guide/contributor-reference/profile-runs:
-  en: 7ce6264a6a06dc4a
-  zh: e12b684f2bef942b
+  en: a4feebf32cb47f81
+  zh: d2be5b2436b3729c
 /development-guide/contributor-reference/application-commands:
-  en: 28a029c8768f0880
-  zh: 67c17256e046624e
+  en: ff09a1cc3ec163a7
+  zh: 80407ab2605ac4ff
 /development-guide/contributor-reference/todo-markers:
   en: 85b38f78d87fc88f
   zh: 00d5eb625e7dfb61
 /development-guide/contributor-reference/documenting-types-verbatim-ts-type-equiv:
-  en: 9d578b6797be921b
-  zh: 823cbfcfd9a75c17
+  en: 6b9b948e0b80cf76
+  zh: 2642f4127ed9b719

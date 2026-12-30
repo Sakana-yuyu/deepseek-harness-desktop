@@ -1,17 +1,20 @@
-/** Desktop renderer analytics sender; browser applications have no collection capability. */
+/** Product analytics sender for Desktop and Web. */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 export type {} from '@deepseek-ai/dsh-client-product-analytics/remote'
 import type { ProductEvent, ProductEventMap } from '../events.ts'
-export type { ProductEvent, ProductEventMap, TrackProductEvent } from '../events.ts'
+export type {
+  AnalyticsPreset, EntryAnalyticsRegion, ProductEvent, ProductEventMap,
+  SidebarAnalyticsEntry, SidebarAnalyticsPosition, TrackProductEvent,
+} from '../events.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    productAnalytics: DesktopAnalytics
+    productAnalytics: ClientAnalytics
   }
 }
 
-class DesktopAnalytics extends Service {
+class ClientAnalytics extends Service {
   private collecting = false
   // RPC dispatch stays in the provider context when Cordis traces a consumer call.
   private readonly submit: (event: ProductEvent) => Promise<void>
@@ -23,7 +26,6 @@ class DesktopAnalytics extends Service {
         // Missing or disconnected Remote services must not interrupt the interaction.
       }
     }
-    if (!('dshDesktop' in globalThis)) return
     const stream = ctx.remote.$stream<boolean>({
       name: 'product analytics policy', open: signal => ctx.remote.productAnalytics.watchPolicy(signal),
       ended: () => new Error('product analytics policy stream ended'),
@@ -54,7 +56,7 @@ class DesktopAnalytics extends Service {
 }
 
 /** Analytics consumes authenticated RPC and its reconnecting policy stream. */
-export const inject = ['remote', 'remote.productAnalytics']
+export const inject = ['remote', 'remote:productAnalytics']
 
 /** @param ctx - browser application context. */
-export function apply(ctx: Context): void { ctx.plugin(DesktopAnalytics) }
+export function apply(ctx: Context): void { ctx.use(ClientAnalytics) }

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { CodeBlock } from '../src/markdown/CodeBlock.tsx'
-import { MarkdownText } from '../src/markdown/MarkdownText.tsx'
-import { ReadBlock } from '../src/ReadBlock.tsx'
-import { DiffBlock } from '../src/DiffBlock.tsx'
+import { CodeBlock } from '../src/client/markdown/CodeBlock.tsx'
+import { MarkdownText } from '../src/client/markdown/MarkdownText.tsx'
+import { ReadBlock } from '../src/client/ReadBlock.tsx'
+import { DiffBlock } from '../src/client/DiffBlock.tsx'
 import { diffBlockLabels, readBlockLabels } from './labels.client.ts'
 
 const toolbarLabels = { codeLabel: 'Code block', wrapLabel: 'Wrap lines', unwrapLabel: 'Do not wrap lines' }
@@ -50,15 +52,15 @@ describe('code-card controls', () => {
   it('shows hover tooltips for copying and wrapping and updates the wrapping action', () => {
     render(<CodeBlock code="source" {...labels} />)
     const copy = screen.getByRole('button', { name: 'Copy' })
-    fireEvent.mouseEnter(copy)
+    fireEvent.pointerEnter(copy)
     expect(screen.getByRole('tooltip').textContent).toBe('Copy')
-    fireEvent.mouseLeave(copy)
+    fireEvent.pointerLeave(copy)
     const wrap = screen.getByRole('button', { name: 'Wrap lines' })
-    fireEvent.mouseEnter(wrap)
+    fireEvent.pointerEnter(wrap)
     expect(screen.getByRole('tooltip').textContent).toBe('Do not wrap lines')
     fireEvent.click(wrap)
     expect(screen.queryByRole('tooltip')).toBeNull()
-    fireEvent.mouseEnter(wrap)
+    fireEvent.pointerEnter(wrap)
     expect(screen.getByRole('tooltip').textContent).toBe('Wrap lines')
   })
 
@@ -95,5 +97,12 @@ describe('code-card controls', () => {
       { path: 'example.py', oldText: '', newText: 'print(1)' },
     ]} labels={{ ...diffBlockLabels, ...toolbarLabels }} />)
     expect(screen.getByText('Code block')).toBeTruthy()
+  })
+
+  it('prevents text selection on code-card headers and standalone code banners', () => {
+    const codeCardCss = readFileSync(resolve(import.meta.dirname, '../src/client/CodeCard.module.css'), 'utf8')
+    const codeBlockCss = readFileSync(resolve(import.meta.dirname, '../src/client/markdown/CodeBlock.module.css'), 'utf8')
+    expect(codeCardCss).toMatch(/\.header\s*\{[^}]*-webkit-user-select:\s*none;[^}]*user-select:\s*none;/)
+    expect(codeBlockCss).toMatch(/\.banner\s*\{[^}]*-webkit-user-select:\s*none;[^}]*user-select:\s*none;/)
   })
 })

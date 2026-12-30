@@ -1,10 +1,12 @@
 /** Client catalog projection, explicitly retained scopes, streams, and Host operations. */
+import { listedWorkingDirectory } from '@deepseek-ai/dsh-util-workspace-path'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionReference } from '../src/client/contract/sessions.ts'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { LlmAttemptId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/types'
 import { RemoteStreamCarrierError } from '@deepseek-ai/dsh-api-gateway/client'
 import { SESSION_FORMAT_VERSION, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { ok, streamHandle, type RemoteMock } from '@deepseek-ai/dsh-remote-mock'
@@ -12,9 +14,10 @@ import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/s
 import { ClientSessions, SessionCreateError, SessionForkError } from '../src/client/sessions/service.ts'
 import { scopeOf } from '../src/client/scope.ts'
 import type {
-  SessionAssistantStreamBaseline, SessionFollowFrame, SessionFollowRequest,
+  SessionAssistantStreamBaseline, SessionFollowFrame, SessionFollowRequest, SessionHistoryRecord,
+  SessionSearchFrame,
 } from '../src/types.ts'
-import { FOLLOW, err, followScript, sessionWorld } from './remote/session.client.ts'
+import { FOLLOW, err, followScript, followSnapshot, sessionWorld } from './remote/session.client.ts'
 
 const sid = (s: string): SessionId => s as SessionId
 /** ClientSessions uses the Gateway client for stream supervision and the native Remote mocks for responses. */
@@ -79,10 +82,154 @@ async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
 }
 
 describe('list store projection', () => {
+  it('reads a live directory before list publication and falls back to the original project on reset', async ({ bench }) => {
+    const b = bench()
+    const id = sid('s1')
+    await feedList(b, [{ id, cwd: '/project', projections: { workingDirectory: '/checkout' } }])
+    expect(listedWorkingDirectory(b.svc.list.getSnapshot(), id)).toBe('/checkout')
+    expect(b.svc.binding(id)).toBeUndefined()
+
+    using reference = b.svc.retain(id, { source: 'controllerOperation' })
+    await reference.ready
+    const before = b.svc.list.getSnapshot()
+    expect(listedWorkingDirectory(before, id)).toBe('/checkout')
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: id, changes: [{ key: 'workingDirectory', val: '/moved' }], seq: 2,
+    })
+    expect(reference.binding.session.workingDirectory()).toBe('/moved')
+    expect(listedWorkingDirectory(b.svc.list.getSnapshot(), id)).toBe('/checkout')
+    await Promise.resolve()
+    expect(listedWorkingDirectory(b.svc.list.getSnapshot(), id)).toBe('/moved')
+    expect(listedWorkingDirectory(before, id)).toBe('/checkout')
+
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: id, changes: [{ key: 'workingDirectory', val: null }], seq: 3,
+    })
+    await Promise.resolve()
+    expect(reference.binding.session.workingDirectory()).toBe('/project')
+    expect(listedWorkingDirectory(b.svc.list.getSnapshot(), id)).toBe('/project')
+  })
+
+  it('updates a retained Session when its header arrives and keeps the execution host separate', async ({ bench }) => {
+    const b = bench()
+    const id = sid('s1')
+    await feedList(b, [{ id }])
+    using reference = b.svc.retain(id, { source: 'controllerOperation' })
+    await reference.ready
+    const { session } = reference.binding
+    expect(session.workingDirectory()).toBeUndefined()
+    await feedList(b, [{ id, cwd: '/project' }])
+    expect(session.getSnapshot().cwd).toBe('/project')
+    expect(session.executionWorkingDirectory()).toBe('/project')
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: id, changes: [{ key: 'workingDirectoryHost', val: { id: 'build', cwd: '/remote' } }], seq: 1,
+    })
+    expect(session.executionWorkingDirectory()).toBe('/remote')
+    expect(session.workingDirectory()).toBe('/project')
+    await feedList(b, [{ id }])
+    expect(session.getSnapshot().cwd).toBe('/project')
+  })
+
+  it('takes the original project directory from the follow opening when the catalog row carries none', async ({ bench }) => {
+    const b = bench()
+    b.mock.stream(FOLLOW, async ([request], stream) => {
+      const opening = followSnapshot({ records: [], hasMore: false }, request as SessionFollowRequest)
+      stream.push({ ...opening, header: { ...opening.header, cwd: '/original' } })
+    })
+    await feedList(b, [{ id: 'root' }])
+    b.mock.remote.session.projections.mockResolvedValue(ok({
+      kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ id: sid('child'), createdAt: 1, mode: 'continuable', label: 'Child' }] },
+    }))
+    await b.svc.refreshProjections(sid('root'))
+    using reference = b.svc.retain(sid('child'), { source: 'controllerOperation' })
+    await reference.ready
+    const { session } = reference.binding
+    expect(b.svc.list.getSnapshot().byId[sid('child')]?.cwd).toBeUndefined()
+    expect(session.getSnapshot().cwd).toBe('/original')
+    expect(session.workingDirectory()).toBe('/original')
+  })
+
+  it('keeps a retained Session subscribed to its projections across removal and re-addition', async ({ bench }) => {
+    const b = bench()
+    const id = sid('s1')
+    const project = (key: string, val: string | { id: string; cwd: string }, seq: number): void => {
+      b.svc.handleControlFrame({ type: 'projection', sessionId: id, changes: [{ key, val }], seq })
+    }
+    await feedList(b, [{ id, cwd: '/project', projections: { workingDirectory: '/old' } }])
+    using reference = b.svc.retain(id, { source: 'controllerOperation' })
+    await reference.ready
+    const { session } = reference.binding
+    project('workingDirectoryHost', { id: 'build', cwd: '/remote-old' }, 1)
+    expect(session.executionWorkingDirectory()).toBe('/remote-old')
+    const notified = vi.fn()
+    const unsubscribe = session.projections.faceOf('workingDirectory').subscribe(notified)
+    b.svc.handleSessionRemoved(id)
+    await Promise.resolve()
+    expect(session.getSnapshot().removed).toBe(true)
+    expect(session.projections.faceOf('workingDirectory').getSnapshot()).toBeUndefined()
+    notified.mockClear()
+    b.svc.handleSessionAdded({
+      agentAvailable: true, sessionId: id, updatedAt: 2, running: false, blank: false, cwd: '/project',
+      projections: { kind: 'sequenced', asOfSeq: 5, values: { workingDirectory: '/new' } },
+    })
+    await Promise.resolve()
+    expect(session.getSnapshot().removed).toBe(false)
+    expect(notified).toHaveBeenCalled()
+    expect(session.workingDirectory()).toBe('/new')
+    expect(session.executionWorkingDirectory()).toBe('/new')
+    notified.mockClear()
+    project('workingDirectoryHost', { id: 'build', cwd: '/remote-new' }, 6)
+    project('workingDirectory', '/changed', 7)
+    await Promise.resolve()
+    expect(notified).toHaveBeenCalled()
+    expect(session.workingDirectory()).toBe('/changed')
+    expect(session.executionWorkingDirectory()).toBe('/remote-new')
+    expect(listedWorkingDirectory(b.svc.list.getSnapshot(), id)).toBe('/changed')
+    unsubscribe()
+  })
+
+  it('deletes the emptied projections of a removed Session when its last reference is released', async ({ bench }) => {
+    const b = bench()
+    const id = sid('s1')
+    await feedList(b, [{ id, projections: { workingDirectory: '/checkout' } }])
+    const reference = b.svc.retain(id, { source: 'controllerOperation' })
+    await reference.ready
+    b.svc.handleSessionRemoved(id)
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().projectionsBySession[id]?.values).toEqual({})
+    reference.release()
+    expect(b.svc.list.getSnapshot().projectionsBySession[id]).toBeUndefined()
+  })
+
+  it('publishes format-status changes and preserves a newer update over an in-flight list', async ({ bench }) => {
+    const b = bench()
+    const historical = {
+      sessionId: sid('s1'), updatedAt: 1, running: false, blank: false, agentAvailable: false,
+      formatStatus: 'migration-required' as const,
+    }
+    b.mock.remote.session.list.mockResolvedValue(ok({ items: [historical] }))
+    await b.svc.refresh()
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[sid('s1')]?.formatStatus).toBe('migration-required')
+
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof b.mock.remote.session.list>>>()
+    b.unblock.push(() => { pending.resolve(ok({ items: [historical] })) })
+    b.mock.remote.session.list.mockReturnValueOnce(pending.promise)
+    const refreshing = b.svc.refresh()
+    b.svc.handleSessionAdded({ ...historical, formatStatus: 'current' })
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[sid('s1')]?.formatStatus).toBe('current')
+    pending.resolve(ok({ items: [historical] }))
+    await refreshing
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[sid('s1')]?.formatStatus).toBe('current')
+    expect(b.mock.remote.session.projections).not.toHaveBeenCalled()
+  })
+
   it('projects durable titles separately from cwd/id display fallbacks and parent links', async ({ bench }) => {
     const b = bench()
     b.svc.handleControlFrame({
-      type: 'projection', sessionId: sid('s1'), key: 'title', value: 'Durable title', seq: 2,
+      type: 'projection', sessionId: sid('s1'), changes: [{ key: 'title', val: 'Durable title' }], seq: 2,
     })
     await feedList(b, [
       { id: 's1', cwd: '/home/u/proj-a/' },
@@ -103,7 +250,7 @@ describe('list store projection', () => {
     expect(b.svc.list.getSnapshot().byId[sid('s1')]?.projectionValues?.agentPreset).toBe('standard')
 
     b.svc.handleControlFrame({
-      type: 'projection', sessionId: sid('s1'), key: 'agentPreset', value: 'minimal', seq: 1,
+      type: 'projection', sessionId: sid('s1'), changes: [{ key: 'agentPreset', val: 'minimal' }], seq: 1,
     })
     await Promise.resolve()
 
@@ -121,26 +268,26 @@ describe('list store projection', () => {
   })
 })
 
-describe('search', () => {
-  it('delegates transient content search without changing the list snapshot', async ({ bench }) => {
+describe('searchStream', () => {
+  it('streams transient content hits without changing the list snapshot', async ({ bench }) => {
     const b = bench()
     await feedList(b, [{ id: 's1' }])
     const before = b.svc.list.getSnapshot()
-    b.mock.remote.session.search.mockResolvedValue(ok({
-      items: [{ sessionId: sid('s1'), snippet: 'matching excerpt' }],
-      hasMore: false,
-    }))
-    const signal = new AbortController().signal
-    const call = vi.spyOn(b.mock.rpc, 'call')
-
-    await expect(b.svc.search('needle', signal)).resolves.toEqual({
-      ok: true,
-      value: {
-        items: [{ sessionId: 's1', snippet: 'matching excerpt' }],
-        hasMore: false,
-      },
+    const frames: SessionSearchFrame[] = [
+      { type: 'matches', items: [{ sessionId: sid('s1'), field: 'title', snippet: 'matching excerpt', highlights: [] }] },
+      { type: 'done', hasMore: false, available: true, complete: true },
+    ]
+    const requests: unknown[] = []
+    b.mock.stream('session/searchStream', ([request], stream) => {
+      requests.push(request)
+      for (const frame of frames) stream.push(frame)
+      stream.end()
     })
-    expect(call.mock.calls.find(([, endpoint]) => endpoint === 'session/search')?.[3]).toBe(signal)
+    const received: SessionSearchFrame[] = []
+    for await (const frame of b.svc.searchStream({ query: 'needle' }, new AbortController().signal)) received.push(frame)
+
+    expect(received).toEqual(frames)
+    expect(requests).toEqual([{ query: 'needle' }])
     expect(b.svc.list.getSnapshot()).toBe(before)
   })
 })
@@ -149,7 +296,7 @@ describe('scope tree', () => {
   it('opens a conversation from follow projections without a second projection request', async ({ bench }) => {
     const b = bench()
     b.mock.stream(FOLLOW, followScript(ok({
-      records: [], hasMore: false,
+      cursor: 0, records: [], hasMore: false,
       projections: { asOfSeq: 0, values: { subagentCatalog: [{
         id: sid('child'), createdAt: 1, mode: 'one-shot',
       }] } },
@@ -174,7 +321,7 @@ describe('scope tree', () => {
     await vi.waitFor(() => {
       expect(binding.session.getSnapshot().openState).toBe('open')
     })
-    const attemptId = LlmAttemptId('web-live-attempt')
+    const attemptId = brandString<LlmAttemptId>('web-live-attempt')
     const durableMessage = {
       type: 'event' as const,
       event: {
@@ -251,8 +398,8 @@ describe('scope tree', () => {
 
   it('replaces an active assistant baseline on reconnect without duplicate chunks', async ({ bench }) => {
     const b = bench()
-    const attemptId = LlmAttemptId('reconnect-attempt')
-    let records: never[] = []
+    const attemptId = brandString<LlmAttemptId>('reconnect-attempt')
+    let records: SessionHistoryRecord[] = []
     let assistantStreamBaseline: SessionAssistantStreamBaseline = {
       revision: 2,
       activeAttempt: {
@@ -262,7 +409,7 @@ describe('scope tree', () => {
       },
     }
     b.mock.stream(FOLLOW, followScript(
-      () => ok({ records, hasMore: false }),
+      () => ok({ cursor: records.at(-1)?.event.seq ?? -1, records, hasMore: false }),
       { assistantStream: () => assistantStreamBaseline },
     ))
     await feedList(b, [{ id: 's1' }])
@@ -298,7 +445,7 @@ describe('scope tree', () => {
 
   it('stages a post-opening assistant settlement behind its exact active attempt', async ({ bench }) => {
     const b = bench()
-    const attemptId = LlmAttemptId('reconnect-settlement-attempt')
+    const attemptId = brandString<LlmAttemptId>('reconnect-settlement-attempt')
     const priorMessage = {
       type: 'event' as const,
       event: {
@@ -336,6 +483,7 @@ describe('scope tree', () => {
       },
     }
     const history = ok({
+      cursor: priorMessage.event.seq,
       records: [priorMessage] as never[],
       hasMore: false,
     })
@@ -389,7 +537,7 @@ describe('scope tree', () => {
 
   it('replaces an invalid settlement with the authoritative post-end baseline', async ({ bench }) => {
     const b = bench()
-    const attemptId = LlmAttemptId('reconnect-end-index-attempt')
+    const attemptId = brandString<LlmAttemptId>('reconnect-end-index-attempt')
     const prior = {
       type: 'event' as const,
       event: { type: 'turn/start', seq: 0, time: 19, data: { turn: 1 } },
@@ -412,7 +560,7 @@ describe('scope tree', () => {
         surfaceOp: 'append' as const,
       },
     }
-    let records = [prior] as never[]
+    let records: SessionHistoryRecord[] = [prior]
     let assistantStreamBaseline: SessionAssistantStreamBaseline = {
       revision: 2,
       activeAttempt: {
@@ -425,7 +573,7 @@ describe('scope tree', () => {
       },
     }
     b.mock.stream(FOLLOW, followScript(
-      () => ok({ records, hasMore: false }),
+      () => ok({ cursor: records.at(-1)?.event.seq ?? -1, records, hasMore: false }),
       { assistantStream: () => assistantStreamBaseline },
     ))
     await feedList(b, [{ id: 's1' }])
@@ -530,7 +678,7 @@ describe('scope tree', () => {
 describe('Agent scope disposal lifecycle', () => {
   it('root disposal runs Agent scope effects', async ({ bench }) => {
     const b = bench()
-    const readiness = b.ctx.plugin(() => undefined)
+    const readiness = b.ctx.use(() => undefined)
     await readiness
     b.svc.handleSessionAdded({ agentAvailable: true,
       sessionId: sid('live'), updatedAt: 1, running: false, blank: true,
@@ -597,7 +745,7 @@ describe('Agent scope disposal lifecycle', () => {
         }),
       })
     })
-    const readiness = b.ctx.plugin(() => undefined)
+    const readiness = b.ctx.use(() => undefined)
     await readiness
     await feedList(b, [{ id: 's1' }])
     using _reference = b.svc.retain(sid('s1'), { source: 'controllerOperation' })
@@ -664,7 +812,7 @@ describe('Agent scope disposal lifecycle', () => {
         }),
       })
     })
-    const readiness = b.ctx.plugin(() => undefined)
+    const readiness = b.ctx.use(() => undefined)
     await readiness
     const sessionIds = Array.from({ length: 24 }, (_, index) => sid(`load-${String(index)}`))
     const retained = sessionIds.at(-1)
@@ -730,7 +878,7 @@ describe('catalog-addressed navigation', () => {
     const b = bench()
     await feedList(b, [{ id: 'root' }])
     b.mock.remote.session.projections.mockResolvedValue(ok({
-      asOfSeq: 0, values: { subagentCatalog: [{ id: sid('child'), createdAt: 1, mode: 'continuable', label: 'Child' }] },
+      kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ id: sid('child'), createdAt: 1, mode: 'continuable', label: 'Child' }] },
     }))
     await b.svc.refreshProjections(sid('root'))
     const address = b.svc.subagentAddress(sid('child'))!
@@ -758,10 +906,10 @@ describe('catalog-addressed navigation', () => {
     it(`loads an unretained one-shot child with projected title ${String(title)}`, async ({ bench }) => {
       const b = bench()
       if (title !== undefined) b.svc.handleControlFrame({
-        type: 'projection', sessionId: sid('one-shot'), key: 'title', value: title, seq: 2,
+        type: 'projection', sessionId: sid('one-shot'), changes: [{ key: 'title', val: title }], seq: 2,
       })
       b.mock.remote.session.projections.mockResolvedValue(ok({
-        asOfSeq: 0, values: { subagentCatalog: [{ id: sid('one-shot'), createdAt: 1, mode: 'one-shot' }] },
+        kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ id: sid('one-shot'), createdAt: 1, mode: 'one-shot' }] },
       }))
       await b.svc.refreshProjections(sid('root'))
       expect(b.svc.list.getSnapshot().byId[sid('one-shot')]?.displayTitle).toBe(title ?? 'one-shot')
@@ -780,16 +928,16 @@ describe('catalog-addressed navigation', () => {
     b.mock.remote.session.projections.mockImplementation((payload) => {
       const { sessionId } = payload as { sessionId: SessionId }
       if (sessionId === sid('root')) {
-        return Promise.resolve(ok({ asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
+        return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
           id: sid('child'), mode: 'continuable', label: 'Child',
         }] } }))
       }
       if (sessionId === sid('child')) {
-        return Promise.resolve(ok({ asOfSeq: 0, values: { title: 'Child session title', subagentCatalog: [{ createdAt: 1,
+        return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { title: 'Child session title', subagentCatalog: [{ createdAt: 1,
           id: sid('grandchild'), mode: 'continuable', label: 'Grandchild',
         }] } }))
       }
-      return Promise.resolve(ok({ asOfSeq: 0, values: { subagentCatalog: [] } }))
+      return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [] } }))
     })
     await feedList(b, [
       { id: 'root' },
@@ -819,16 +967,16 @@ describe('catalog-addressed navigation', () => {
     b.mock.remote.session.projections.mockImplementation((payload) => {
       const { sessionId } = payload as { sessionId: SessionId }
       if (sessionId === sid('root')) {
-        return Promise.resolve(ok({ asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
+        return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
           id: sid('child'), mode: 'continuable', label: 'Child',
         }] } }))
       }
       if (sessionId === sid('child')) {
-        return Promise.resolve(ok({ asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
+        return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [{ createdAt: 1,
           id: sid('grandchild'), mode: 'continuable', label: 'Grandchild',
         }] } }))
       }
-      return Promise.resolve(ok({ asOfSeq: 0, values: { subagentCatalog: [] } }))
+      return Promise.resolve(ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [] } }))
     })
     await feedList(b, [{ id: 'root' }])
     await b.svc.refreshProjections(sid('root'))
@@ -907,6 +1055,52 @@ describe('create', () => {
 })
 
 describe('fork', () => {
+  it.for([undefined, false, true])('forwards migration permission %s without opening the source', async (allowMigration, { bench }) => {
+    const b = bench()
+    b.mock.remote.session.fork.mockResolvedValueOnce(ok({ sessionId: sid('child') }))
+    const source = sid('source')
+    const permission = allowMigration === undefined ? {} : { allowMigration }
+
+    await expect(b.svc.fork({ sessionId: source, atSeq: 7, ...permission })).resolves.toBe(sid('child'))
+
+    expect(b.mock.remote.session.fork).toHaveBeenCalledExactlyOnceWith({ sessionId: source, atSeq: 7, ...permission })
+    expect(b.svc.binding(source)).toBeUndefined()
+    expect(b.mock.log.requests(FOLLOW)).toHaveLength(0)
+  })
+
+  it('reports a child published before Workspace attachment fails, then rejects', async ({ bench }) => {
+    const b = bench()
+    b.mock.remote.session.fork.mockResolvedValueOnce(err(new RemoteError(
+      'session/workspace-attach-failed', 'ledger unavailable', { sessionId: sid('child'), workspaceId: 'ws' },
+    )))
+    const onCreated = vi.fn<(childId: SessionId) => void>()
+
+    const failure = await b.svc.fork({ sessionId: sid('source'), onCreated }).catch((error: unknown) => error)
+
+    expect(failure).toBeInstanceOf(SessionForkError)
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith(sid('child'))
+    expect(b.svc.list.getSnapshot().byId[sid('child')]).toMatchObject({ id: 'child' })
+  })
+
+  it('preserves the Host migration refusal without creating or opening a Session', async ({ bench }) => {
+    const b = bench()
+    const source = sid('source')
+    const error = new RemoteError('session/migration-required', 'migration required', { sessionId: source })
+    const onCreated = vi.fn<(childId: SessionId) => void>()
+    b.mock.remote.session.fork.mockResolvedValueOnce(err(error))
+
+    const failure = await b.svc.fork({ sessionId: source, allowMigration: false, onCreated })
+      .catch((cause: unknown) => cause)
+
+    expect(failure).toBeInstanceOf(SessionForkError)
+    expect(failure).toMatchObject({ sourceSessionId: source, rpcError: error })
+    expect(b.mock.remote.session.fork).toHaveBeenCalledExactlyOnceWith({ sessionId: source, allowMigration: false })
+    expect(onCreated).not.toHaveBeenCalled()
+    expect(b.mock.remote.session.rename).not.toHaveBeenCalled()
+    expect(b.svc.list.getSnapshot().ids).toEqual([])
+    expect(b.mock.log.requests(FOLLOW)).toHaveLength(0)
+  })
+
   it('propagates a failed fork without creating or retaining a child', async ({ bench }) => {
     const b = bench()
     const error = new RemoteError('session/not-found', 'source missing', { sessionId: sid('source') })
@@ -926,7 +1120,7 @@ describe('fork', () => {
   ] as const)('increments the durable title %j after the child is published', async ([sourceTitle, childTitle], { bench }) => {
     const b = bench()
     b.svc.handleControlFrame({
-      type: 'projection', sessionId: sid('source'), key: 'title', value: sourceTitle, seq: 2,
+      type: 'projection', sessionId: sid('source'), changes: [{ key: 'title', val: sourceTitle }], seq: 2,
     })
     await feedList(b, [{ id: 'source', cwd: '/work' }])
     b.mock.remote.session.fork.mockResolvedValue(ok({ sessionId: sid('child') }))
@@ -945,11 +1139,34 @@ describe('fork', () => {
     expect(b.svc.binding(sid('child'))).toBeUndefined()
     expect(b.svc.retainInfo(sid('child')).getSnapshot().referenceCount).toBe(0)
     await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[sid('child')]).not.toHaveProperty('parentId')
     expect(b.svc.list.getSnapshot().byId[sid('child')]).toMatchObject({
       title: childTitle,
       displayTitle: childTitle,
-      parentId: 'source',
     })
+  })
+
+  it('gives repeated forks distinct titles past numbers listed sessions use', async ({ bench }) => {
+    const b = bench()
+    for (const [id, value] of [['source', 'Roadmap'], ['sibling', 'Roadmap (2)']] as const) {
+      b.svc.handleControlFrame({ type: 'projection', sessionId: sid(id), changes: [{ key: 'title', val: value }], seq: 2 })
+    }
+    await feedList(b, [{ id: 'source' }, { id: 'sibling' }])
+    b.mock.remote.session.rename.mockImplementation((payload) => {
+      const { title } = payload as { title: string }
+      return Promise.resolve(ok({ title, seq: 3 }))
+    })
+
+    for (const child of ['child-1', 'child-2']) {
+      b.mock.remote.session.fork.mockResolvedValueOnce(ok({ sessionId: sid(child) }))
+      await b.svc.fork({ sessionId: sid('source'), increaseTitle: true })
+    }
+
+    expect(b.mock.remote.session.rename.mock.calls).toEqual([
+      [{ sessionId: 'child-1', title: 'Roadmap (1)' }],
+      [{ sessionId: 'child-2', title: 'Roadmap (3)' }],
+    ])
+    expect(b.svc.list.getSnapshot().byId[sid('child-2')]?.title).toBe('Roadmap (3)')
   })
 
   it('sends the exact boundary seq verbatim: callers pass real event seqs', async ({ bench }) => {
@@ -977,7 +1194,7 @@ describe('fork', () => {
   it('rejects child rename failure while preserving its catalog row without retaining the child', async ({ bench }) => {
     const b = bench()
     b.svc.handleControlFrame({
-      type: 'projection', sessionId: sid('source'), key: 'title', value: 'Roadmap', seq: 2,
+      type: 'projection', sessionId: sid('source'), changes: [{ key: 'title', val: 'Roadmap' }], seq: 2,
     })
     await feedList(b, [{ id: 'source' }])
     b.mock.remote.session.fork.mockResolvedValue(ok({ sessionId: sid('child') }))

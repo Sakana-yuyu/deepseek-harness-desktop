@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 import type {
   ComposerAttachment, ComposerAttachmentsOwnerProps, ComposerAttachmentsProps,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -74,7 +75,10 @@ function fileDraft(id: string, name = `${id}.pdf`): ComposerAttachment {
   }
 }
 
-function props(overrides: Partial<ComposerAttachmentsOwnerProps> = {}): ComposerAttachmentsProps {
+/** The renderer's portal into this test document, as a mounted Slot receives it. */
+const Portal = createDocumentPortal(document)
+
+function props(overrides: Partial<ComposerAttachmentsOwnerProps> = {}): Parameters<typeof ComposerAttachments>[0] {
   return {
     attachments: [],
     canAcceptDrop: true,
@@ -82,9 +86,12 @@ function props(overrides: Partial<ComposerAttachmentsOwnerProps> = {}): Composer
     onRemoveAttachment: () => {},
     uploads: {},
     onRetryFile: () => {},
+    uploadFailureText: (reason: string) => `refused:${reason}`,
     t,
     ...overrides,
-  } as unknown as ComposerAttachmentsProps
+    readFileDrag: () => undefined,
+    useDocumentPortal: () => Portal,
+  }
 }
 
 describe('ComposerAttachments', () => {
@@ -112,6 +119,86 @@ describe('ComposerAttachments', () => {
     expect(fireEvent.drop(document.body, { dataTransfer })).toBe(false)
     expect(onAddFiles).toHaveBeenCalledWith([image], new Set())
     expect(view.queryByRole('status')).toBeNull()
+  })
+
+  it.each([true, false])('keeps modal file drops local when composer acceptance is %s', (canAcceptDrop) => {
+    const onAddFiles = vi.fn()
+    const onLocalDrop = vi.fn()
+    const view = render(<>
+      <ComposerAttachments {...props({ canAcceptDrop, onAddFiles })} />
+      <div role="dialog" aria-modal="true" onDragOver={(event) => {
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'copy'
+      }} onDrop={(event) => {
+        event.preventDefault()
+        onLocalDrop([...event.dataTransfer.files])
+      }}><div data-testid="local-drop" /></div>
+    </>)
+    const image = attachment('modal').file
+    const dataTransfer = { types: ['Files'], files: [image], items: [], dropEffect: 'none' }
+    const target = view.getByTestId('local-drop')
+    expect(fireEvent.dragEnter(target, { dataTransfer })).toBe(false)
+    expect(view.queryByRole('status')).toBeNull()
+    expect(fireEvent.dragOver(target, { dataTransfer })).toBe(false)
+    expect(dataTransfer.dropEffect).toBe('copy')
+    expect(fireEvent.drop(target, { dataTransfer })).toBe(false)
+    expect(onLocalDrop).toHaveBeenCalledExactlyOnceWith([image])
+    expect(onAddFiles).not.toHaveBeenCalled()
+    expect(view.queryByRole('status')).toBeNull()
+  })
+
+  it.each(['inside', 'outside'])('rejects unclaimed file drags %s an open modal without browser navigation', (location) => {
+    const onAddFiles = vi.fn()
+    const view = render(<>
+      <ComposerAttachments {...props({ onAddFiles })} />
+      <div role="dialog" aria-modal="true" data-testid="modal" />
+    </>)
+    const dataTransfer = { types: ['Files'], files: [attachment('unclaimed').file], items: [], dropEffect: 'copy' }
+    const target = location === 'inside' ? view.getByTestId('modal') : document.body
+    expect(fireEvent.dragEnter(target, { dataTransfer })).toBe(false)
+    expect(fireEvent.dragOver(target, { dataTransfer })).toBe(false)
+    expect(dataTransfer.dropEffect).toBe('none')
+    expect(fireEvent.drop(target, { dataTransfer })).toBe(false)
+    expect(view.queryByRole('status')).toBeNull()
+    expect(onAddFiles).not.toHaveBeenCalled()
+  })
+
+  it.each(['dragenter', 'dragover', 'dragleave', 'drop'])('resets an old file drag on modal %s and resumes after close', (type) => {
+    const onAddFiles = vi.fn()
+    const initial = props({ onAddFiles })
+    const view = render(<><ComposerAttachments {...initial} /></>)
+    const dataTransfer = { types: ['Files'], files: [attachment('resumed').file], items: [], dropEffect: 'copy' }
+    fireEvent.dragEnter(document.body, { dataTransfer })
+    fireEvent.dragEnter(document.body, { dataTransfer })
+    expect(view.getByRole('status')).toBeTruthy()
+    view.rerender(<><ComposerAttachments {...initial} /><div role="dialog" aria-modal="true" /></>)
+    const event = new Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
+    fireEvent(document.body, event)
+    expect(view.queryByRole('status')).toBeNull()
+    expect(onAddFiles).not.toHaveBeenCalled()
+    view.rerender(<><ComposerAttachments {...initial} /></>)
+    fireEvent.dragEnter(document.body, { dataTransfer })
+    expect(view.getByRole('status')).toBeTruthy()
+    fireEvent.dragLeave(document.body, { dataTransfer, clientX: 5, clientY: 5 })
+    expect(view.queryByRole('status')).toBeNull()
+    fireEvent.drop(document.body, { dataTransfer })
+    expect(onAddFiles).toHaveBeenCalledExactlyOnceWith(dataTransfer.files, new Set())
+  })
+
+  it('keeps external drops available beside a nonmodal dialog', () => {
+    const onAddFiles = vi.fn()
+    const view = render(<>
+      <ComposerAttachments {...props({ onAddFiles })} />
+      <div role="dialog" aria-modal="false" />
+    </>)
+    const dataTransfer = { types: ['Files'], files: [attachment('nonmodal').file], items: [], dropEffect: 'none' }
+    fireEvent.dragEnter(document.body, { dataTransfer })
+    expect(view.getByRole('status')).toBeTruthy()
+    fireEvent.dragOver(document.body, { dataTransfer })
+    expect(dataTransfer.dropEffect).toBe('copy')
+    fireEvent.drop(document.body, { dataTransfer })
+    expect(onAddFiles).toHaveBeenCalledExactlyOnceWith(dataTransfer.files, new Set())
   })
 
   it('reports dropped directories from the entry API beside the dropped files', () => {
@@ -229,6 +316,77 @@ describe('ComposerAttachments', () => {
   })
 })
 
+describe('ComposerAttachments image uploads', () => {
+  it('shows image upload progress, retries a failed image, and explains one the Host refused', () => {
+    const onRetryFile = vi.fn()
+    const view = render(<ComposerAttachments {...props({
+      attachments: [
+        attachment('measured'), attachment('streaming'), attachment('failed'), attachment('refused'), attachment('ready'),
+      ],
+      uploads: {
+        measured: { status: 'uploading', loaded: 1, total: 2 },
+        streaming: { status: 'uploading', loaded: 3 },
+        failed: { status: 'error', message: 'boom' },
+        refused: { status: 'error', message: 'too wide', reason: 'IMAGE_DIMENSION_TOO_LARGE' },
+        ready: { status: 'ready', receiptId: 'receipt-ready' as never },
+      },
+      onRetryFile,
+    })} />)
+    expect(view.container.querySelector('[style="width: 50%;"]')).toBeTruthy()
+    expect(view.getAllByTitle('查看原图').map(button => button.getAttribute('aria-busy')))
+      .toEqual(['true', 'true', 'false'])
+    fireEvent.click(view.getByRole('button', { name: '重试上传 failed.png' }))
+    expect(onRetryFile).toHaveBeenCalledWith('failed')
+    // A refusal names its reason and offers neither retry nor preview; removal stays available.
+    fireEvent.click(view.getByRole('button', { name: 'refused:IMAGE_DIMENSION_TOO_LARGE' }))
+    expect(onRetryFile).toHaveBeenCalledTimes(1)
+    expect(view.queryByRole('button', { name: '重试上传 refused.png' })).toBeNull()
+    expect(view.getByRole('button', { name: '移除图片 refused.png' })).toBeTruthy()
+    expect(view.queryByRole('dialog', { name: '原图预览' })).toBeNull()
+  })
+
+  it('explains a failed image on hover and pins a refusal on tap', () => {
+    vi.useFakeTimers()
+    try {
+      const view = render(<ComposerAttachments {...props({
+        attachments: [attachment('failed'), attachment('refused')],
+        uploads: {
+          failed: { status: 'error', message: 'boom' },
+          refused: { status: 'error', message: 'too wide', reason: 'IMAGE_DIMENSION_TOO_LARGE' },
+        },
+      })} />)
+      // The stubbed ResizeObserver never measures, so the bubble mounts unplaced and hidden.
+      const bubble = () => view.queryByRole('tooltip', { hidden: true })
+      const retry = view.getByRole('button', { name: '重试上传 failed.png' })
+      fireEvent.pointerEnter(retry)
+      expect(bubble()).toBeNull()
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(bubble()?.textContent).toBe('上传失败，点击重试')
+      fireEvent.pointerLeave(retry)
+      expect(bubble()).toBeNull()
+
+      const refused = view.getByRole('button', { name: 'refused:IMAGE_DIMENSION_TOO_LARGE' })
+      fireEvent.click(refused)
+      expect(bubble()?.textContent).toBe('refused:IMAGE_DIMENSION_TOO_LARGE')
+      expect(refused.getAttribute('aria-describedby')).toBe(bubble()?.id)
+      fireEvent.pointerLeave(refused)
+      expect(bubble()?.textContent).toBe('refused:IMAGE_DIMENSION_TOO_LARGE')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('names an image without a file name in its preview, retry, and remove controls', () => {
+    const view = render(<ComposerAttachments {...props({
+      attachments: [attachment('pasted', ''), attachment('shown', '')],
+      uploads: { pasted: { status: 'error', message: 'boom' } },
+    })} />)
+    expect(view.getByRole('button', { name: '重试上传 待发送图片' })).toBeTruthy()
+    expect(view.getAllByRole('button', { name: '移除图片 待发送图片' })).toHaveLength(2)
+    expect(view.getByAltText('待发送图片')).toBeTruthy()
+  })
+})
+
 describe('ComposerAttachments file drafts', () => {
   it('renders uploading, ready, and failed cards with remove and retry affordances', () => {
     const onRemoveAttachment = vi.fn()
@@ -305,4 +463,29 @@ describe('ComposerAttachments file drafts', () => {
     })} />)
     expect(view.getByTitle('.env').textContent).toContain('ENV 3B')
   })
+})
+
+it('accepts internal file tokens only inside the composer without the full-page overlay', () => {
+  const file = new File([Uint8Array.of(1, 2)], 'original.pdf', { type: 'application/pdf' })
+  const onAddFiles = vi.fn()
+  const view = render(<div data-composer-card data-testid="composer"><ComposerAttachments {...props({ onAddFiles })}
+    readFileDrag={transfer => transfer.getData('application/x-dsh-file') === 'token' ? file : undefined} /></div>)
+  const data = new Map([['application/x-dsh-file', 'token']])
+  const transfer = {
+    types: ['application/x-dsh-file'], items: [], files: [],
+    getData: (key: string) => data.get(key) ?? '',
+  }
+  fireEvent.dragEnter(document.body, { dataTransfer: transfer })
+  fireEvent.dragOver(document.body, { dataTransfer: transfer })
+  fireEvent.drop(document.body, { dataTransfer: transfer })
+  expect(onAddFiles).not.toHaveBeenCalled()
+  const target = view.getByTestId('composer')
+  fireEvent.dragEnter(target, { dataTransfer: transfer })
+  fireEvent.dragOver(target, { dataTransfer: transfer })
+  expect(view.queryByText('文件或图片拖动到此处即可添加')).toBeNull()
+  fireEvent.drop(target, { dataTransfer: transfer })
+  expect(onAddFiles).toHaveBeenCalledExactlyOnceWith([file], new Set())
+  data.set('application/x-dsh-file', 'foreign')
+  fireEvent.drop(target, { dataTransfer: transfer })
+  expect(onAddFiles).toHaveBeenCalledOnce()
 })

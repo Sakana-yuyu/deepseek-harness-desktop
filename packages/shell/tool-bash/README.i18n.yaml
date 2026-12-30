@@ -15,44 +15,53 @@
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-tool-bash/use-this-package:
-  en: e20abe0ff6964f16
-  zh: 143d7c17499b2247
+  en: b38c1a304e18185c
+  zh: 05275ff8d127c9c0
 /deepseek-ai-dsh-tool-bash/use-this-package/minimal-configuration:
   en: 9a16909fc013c6e5
   zh: ba740dbce3cd2e93
 /deepseek-ai-dsh-tool-bash/use-this-package/running-a-command:
-  en: 92fd68a57eecc265
-  zh: 715f22986827b692
+  en: 1005c9f33b505fbc
+  zh: 878520f9278398ae
 /deepseek-ai-dsh-tool-bash/use-this-package/running-long-commands-in-the-background:
   en: a5eecea7bb7a75e8
   zh: fae7f08e0e11594e
 /deepseek-ai-dsh-tool-bash/use-this-package/foreground-commands-as-jobs:
-  en: 5eef538028ca60d6
-  zh: dc1c8ec24c81d2ca
+  en: 3da8441e282c995a
+  zh: cdaf247f1016425f
 /deepseek-ai-dsh-tool-bash/use-this-package/sandboxed-execution-and-escalation:
-  en: 472beeb895ca46cf
-  zh: ba110c9f62f7d5b8
+  en: 1019dcc6e496440d
+  zh: 58072e570275c842
+/deepseek-ai-dsh-tool-bash/use-this-package/running-on-a-remote-execution-host:
+  en: ef9171462a2d9744
+  zh: 57251ec7d23d90c2
+/deepseek-ai-dsh-tool-bash/use-this-package/remote-background-commands:
+  en: 1356a0157fddfee4
+  zh: 55f0f192d40b2538
+/deepseek-ai-dsh-tool-bash/use-this-package/remote-confinement:
+  en: 4a34b5700a320885
+  zh: 8a761cb4676ee793
 /deepseek-ai-dsh-tool-bash/use-this-package/what-can-go-wrong:
-  en: cc9a6cc87468d73a
-  zh: aaa94162ef9de2f0
+  en: 52c02853f32bf6f9
+  zh: 77355e3df066527b
 /deepseek-ai-dsh-tool-bash/understand-the-implementation:
-  en: 8d94a7381bca3fa9
-  zh: f4bd2866fff6fa8d
+  en: 165313776a851b51
+  zh: 828f48807036aff0
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/design-philosophy:
-  en: 9332353fda6ac7be
-  zh: 45c17e5e83478032
+  en: d48955a059276d4a
+  zh: f1372910a64afcc1
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/source-map:
-  en: 5fe11138a292e82d
-  zh: e3e94af07b90b5ba
+  en: 443196d4ee1a0242
+  zh: 537619839da82e91
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/request-resolution:
-  en: b03c1d84aa4b5cd4
-  zh: 111eba387b7082ae
+  en: 4ec549c109066c2b
+  zh: 5a6b2aba23f53bf1
 /deepseek-ai-dsh-tool-bash/understand-the-implementation/rendering-story:
   en: 167c045d6a6278cc
   zh: 3f17ee8d31e0bbad
 /deepseek-ai-dsh-tool-bash/further-exploration:
-  en: 4ef40f3c178804f1
-  zh: a7c2bfb9329568b8
+  en: 8617fda1c0e3c34e
+  zh: 45e7738d38568b33
 /deepseek-ai-dsh-tool-bash/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -87,8 +96,8 @@
   en: d83f1f25a3719c54
   zh: 445ca808e28dc936
 /deepseek-ai-dsh-tool-bash/model-experience/foreground-result/what-the-model-sees:
-  en: 1cf435133078b803
-  zh: 3e7eb766a62b7e77
+  en: 7b47526f920260ae
+  zh: ea88775016f72d9a
 /deepseek-ai-dsh-tool-bash/model-experience/foreground-result/token-effect:
   en: b2018adbda15b8a7
   zh: 79521073a45c7f80
@@ -99,8 +108,8 @@
   en: 38ce70c1818a5694
   zh: ed3ad10f12ed1b8e
 /deepseek-ai-dsh-tool-bash/model-experience/background-job-context-and-results/what-the-model-sees:
-  en: b2586ae30256dda7
-  zh: 03000224da9a68d1
+  en: a6c97bde7a028d06
+  zh: ef33527ba8153555
 /deepseek-ai-dsh-tool-bash/model-experience/background-job-context-and-results/token-effect:
   en: 3a0d2d43640158d6
   zh: 45ae711aedaa1d41
@@ -111,8 +120,8 @@
   en: 2d4f2c8605eccab3
   zh: 67f1f0218f73c6bf
 /deepseek-ai-dsh-tool-bash/model-experience/tool-errors/what-the-model-sees:
-  en: d6d7068e23fc1b93
-  zh: 515e8aa586415179
+  en: fdce6112c41ca0c3
+  zh: 77f539ff6bb160a4
 /deepseek-ai-dsh-tool-bash/model-experience/tool-errors/token-effect:
   en: a3a78ef476ec5e56
   zh: dd2c8ad0f69e8ff1
@@ -120,8 +129,8 @@
   en: f5d5f97a153f7c70
   zh: 31911b4f3506d6c8
 /deepseek-ai-dsh-tool-bash/known-limitations-and-deferred-work:
-  en: ccf18075dcff3d1f
-  zh: 3f4cf9e14465f3d8
+  en: 8fde3d04d93d92a9
+  zh: 1dc7109a0adde7e9
 /deepseek-ai-dsh-tool-bash/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

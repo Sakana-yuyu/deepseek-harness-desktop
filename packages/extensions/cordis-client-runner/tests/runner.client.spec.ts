@@ -5,13 +5,14 @@
  * run orchestration reports to the host), Plugin Run convergence against live
  * state, per-Plugin serialization, the three-step teardown, and each failing stage.
  *
- * The loader is stood in by real `ctx.plugin` fibers: entry creation must run the
+ * The loader is stood in by real `ctx.use` fibers: entry creation must run the
  * guarded surface as a genuine plugin, or neither activation gating nor the
  * disposal cascade under test would be real.
  */
 /* oxlint-disable typescript/no-unsafe-assignment -- Vitest asymmetric matchers are typed as any. */
 
 import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Loader } from '@deepseek-ai/cordis-plugin-loader'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type {
@@ -23,13 +24,13 @@ import { DYNAMIC_CLIENT_REDIRECTS } from '../src/client/evaluator.ts'
 import { DynamicCordisPackageRunner } from '../src/client/runtime.ts'
 import type { DynamicCordisClientHalf, DynamicCordisRenderFailure } from '../src/client/runtime.ts'
 
-const PLUGIN = 'dyn-1' as CordisDynamicPluginId
-const PACKAGE = 'pkg-1' as CordisDynamicPackageId
-const RUN = 'run-1' as CordisDynamicPluginRunId
+const PLUGIN = brandString<CordisDynamicPluginId>('dyn-1')
+const PACKAGE = brandString<CordisDynamicPackageId>('pkg-1')
+const RUN = brandString<CordisDynamicPluginRunId>('run-1')
 const AGENT = 's-1' as SessionId
 
 function runId(value: number): CordisDynamicPluginRunId {
-  return `run-${value}` as CordisDynamicPluginRunId
+  return brandString<CordisDynamicPluginRunId>(`run-${value}`)
 }
 
 /** One browser half as the host hands it over. */
@@ -82,7 +83,7 @@ function seated<T>(fiber: T): T {
 
 async function boot(): Promise<Bench> {
   const ctx = new Context()
-  await ctx.plugin(SlotRegistry)
+  await ctx.use(SlotRegistry)
   const invalidated: string[] = []
   const removed: string[] = []
   const created: string[] = []
@@ -99,7 +100,7 @@ async function boot(): Promise<Bench> {
       const factory = factories.get(options.name)
       if (factory === undefined) throw new Error(`no factory for ${options.name}`)
       const entryId = `entry-${++next}`
-      fibers.set(entryId, { fiber: seated(ctx.plugin(factory() as Parameters<Context['plugin']>[0])) })
+      fibers.set(entryId, { fiber: seated(ctx.use(factory() as Parameters<Context['use']>[0])) })
       return Promise.resolve(entryId)
     },
     resolve: (entryId: string) => fibers.get(entryId) ?? { fiber: undefined },

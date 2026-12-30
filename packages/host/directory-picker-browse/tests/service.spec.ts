@@ -24,14 +24,14 @@ beforeAll(async () => {
   await symlink(join(root, 'gone'), join(root, 'broken'), 'junction')
   try {
     await symlink(join(root, 'notes.txt'), join(root, 'file-link'))
-  } catch {
+  } catch (_fileSymlinkDenied) {
     // Windows denies unprivileged file symlinks; the file-link row only
     // feeds the POSIX lanes' coverage of the symlink-to-file arm, and every
     // assertion below expects it to be filtered out anyway.
   }
 
   const ctx = new Context()
-  const fiber = ctx.plugin(BrowseDirectoryPicker)
+  const fiber = ctx.use(BrowseDirectoryPicker)
   await fiber.await()
   const picked = ctx.get('directoryPicker')!.capability()
   if (picked.kind !== 'browse') throw new Error('browse backend must advertise the browse capability')
@@ -59,7 +59,7 @@ describe('BrowseDirectoryPicker', () => {
 
   it('cuts a level at maxEntries keeping the name-sorted head, and flags the cut', async () => {
     const ctx = new Context()
-    const fiber = ctx.plugin(BrowseDirectoryPicker, { maxEntries: 1 })
+    const fiber = ctx.use(BrowseDirectoryPicker, { maxEntries: 1 })
     await fiber.await()
     const bounded = ctx.get('directoryPicker')!.capability()
     if (bounded.kind !== 'browse') throw new Error('browse backend must advertise the browse capability')

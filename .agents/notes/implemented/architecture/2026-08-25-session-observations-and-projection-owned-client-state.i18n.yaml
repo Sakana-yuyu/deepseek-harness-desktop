@@ -15,44 +15,44 @@
   en: 480284ae1a6ce210
   zh: d42c72ada9f019f8
 /agent-note-session-observations-and-projection-owned-client-state/decision/observation-is-the-point-read-unit:
-  en: fac92f8547482a49
-  zh: 60240c47fbe4611f
+  en: 5912940fff7276cd
+  zh: 036879ef74cad609
 /agent-note-session-observations-and-projection-owned-client-state/decision/source-resolution-and-lifetime:
-  en: e550ae9892474276
-  zh: fb6a2d9e91ebd4d9
+  en: 7b5cac4872040d3c
+  zh: 93f1850bd19ca07c
 /agent-note-session-observations-and-projection-owned-client-state/decision/projection-execution-boundary:
-  en: 148de86941b90f41
-  zh: c065a8e96e28b9d7
+  en: 4afa28e7638da5bf
+  zh: 0d91e0372cb08cde
 /agent-note-session-observations-and-projection-owned-client-state/decision/read-audiences:
-  en: 888f62659f4d868d
-  zh: e74491e8c85046ee
+  en: 6943d8216e97029c
+  zh: 66022059d56826b9
 /agent-note-session-observations-and-projection-owned-client-state/decision/replayable-client-facts-are-projection-owned:
   en: efded09f0cd30a8e
   zh: 5e16580a39ff3359
 /agent-note-session-observations-and-projection-owned-client-state/decision/client-merge-rules:
-  en: fb8740be674e4708
-  zh: 7dc0c89558f51792
+  en: 5a2b1f7b164f1925
+  zh: 8c07f2417acb1869
 /agent-note-session-observations-and-projection-owned-client-state/decision/domain-applications:
-  en: 4dcae9e00148b11e
-  zh: acfd1b6831cf50fe
+  en: b8f97a47fcbbbf43
+  zh: fbac4198db2ae0e8
 /agent-note-session-observations-and-projection-owned-client-state/decision/failure-and-readiness-boundaries:
   en: 0f90a8bccedf9e71
   zh: 8452dfdf0af00fb3
 /agent-note-session-observations-and-projection-owned-client-state/decision/ownership-matrix:
-  en: 4f25ea5ac5b18fb3
-  zh: 30af4b15936fc455
+  en: c5a6ce57e5676b2f
+  zh: f186f9d17dc017e1
 /agent-note-session-observations-and-projection-owned-client-state/decision/extension-rules:
   en: 110ca8005f618ad1
   zh: 8f3e83d59334b278
 /agent-note-session-observations-and-projection-owned-client-state/decision/relationship-to-existing-decisions:
-  en: 8d699dfc22ab5c5f
-  zh: 8dcd9fc6bd1594db
+  en: e93b2759868acfce
+  zh: 7a802d7e703bb66c
 /agent-note-session-observations-and-projection-owned-client-state/verification:
-  en: df17217023668428
-  zh: 88f7da4deffc6bf9
+  en: 29f364d1031b7d85
+  zh: 2b193ceb52fb0406
 /agent-note-session-observations-and-projection-owned-client-state/alternatives-considered:
-  en: a25138b4298cda16
-  zh: 92799a9bd8867d47
+  en: 90574351058d5d8c
+  zh: 6aa514cf47495ed2
 /agent-note-session-observations-and-projection-owned-client-state/consequences:
   en: e1f8bd8fa68de603
   zh: 5afcd06f2611bc1e

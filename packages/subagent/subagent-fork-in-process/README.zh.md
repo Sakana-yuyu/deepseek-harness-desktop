@@ -1,5 +1,5 @@
 ---
-description: "面向用户与维护者的进程内 fork subagent 后端说明，用于选择、配置或排查以父级已完成轮次作初始内容的子 agent（智能体）。"
+description: "如何向进程内子 agent（智能体）委派任务，让它继承父级对话中已完成的步骤。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-subagent-fork-in-process` 是一个进程内 subagent 后端：它以父级已完成的对话轮次作为每个子 agent 的初始内容——子 agent 能看到所有已完成轮次，但看不到进行中的轮次，因此后续工作可以在对话基础上继续，而无需重复提供对话内容。委派工具以 `fork` 提供方名称找到它，其行为与 spawn 后端一致，唯一差异是会话初始内容。当子任务延续当前对话时选择它；当子 agent 必须独立运行时选择 spawn。初始内容是 fork 时的一次性快照：此后父级记录的任何内容都不会到达子 agent。
+用 `fork` 提供方委派任务时，子 agent 会继承父级历史，包括本轮先前步骤的结果。子 agent 看不到正在执行的步骤，因此请在任务中写明该步骤新增的指令。任务无需对话历史时，选择 `spawn`。
 
 ## 目录
 
@@ -29,11 +29,14 @@ kind: "package-reference"
 
 ### 何时选择
 
-当子 agent 需要对话的已完成轮次时——后续分析、审查、延续——选择 fork。当子 agent 应全新开始时选择 spawn；当子 agent 不能共享本进程时选择进程外后端。初始内容只传递对话历史：子 agent 仍获得全新的工具作用域，且不继承父级的任何权限。
+后续分析、审查等工作需要对话上下文时，选择 fork。子 agent 有独立的工具作用域。如果子 agent 必须在本进程外运行，选择进程外后端。
 
+<a id="seed-boundary"></a>
 ### 初始内容边界
 
-初始内容止于父级最后一个已完成的轮次。subagent 启动时，父级当前的工具调用轮次仍在进行，因此该进行中的轮次绝不会被包含；在第一个已完成轮次之前，初始内容为空，子 agent 的行为与全新 spawn 相同。
+一个步骤包含它的新输入、一次模型请求及该请求的工具调用。父级先查询文件，在下一步委派任务时，子 agent 能看到查询结果。子 agent 继承委派步骤开始前父级的全部事件，包括步骤之间完成的工作，例如上下文压缩（context compaction）。它看不到该步骤的新输入、父级的回复和其中的任何工具调用。在一轮的第一步委派时，子 agent 只能看到以往轮次的对话。
+
+插件在步骤外调用 `startActivation()` 时，子 agent 继承父级截至调用时已记录的全部事件，包括空闲时的变更、首步开始前的事件和步骤之间的工作。父级日志为空时，子 agent 从空历史开始。
 
 ### 最小配置
 
@@ -55,7 +58,7 @@ kind: "package-reference"
 
 ### 一次 fork 委派会做什么
 
-一次工具调用启动一个以已完成轮次为初始内容的子 agent，并等待其结果：子 agent 能看到截至父级最后一个已完成轮次的对话，在自有会话中工作，父级只接收其最终输出——取消、拒绝、token 上限截断或启动被拒时则收到出错的工具结果。初始内容在启动时只捕获一次；此后的父级轮次绝不会到达子 agent。
+一次工具调用创建后台子 agent 并立即返回其名称。子级在自己的会话中工作，父级通过完成通知收到其最终答案。子级也可以通过 `send_message` 发送消息。被拒绝的启动不会留下已发布的子 agent；工作流等程序调用方可以直接等待 activation 的结果。
 
 -----
 
@@ -69,22 +72,25 @@ kind: "package-reference"
 
 ### 设计理念
 
-与 spawn 的差异只有一处，且以数据表达：后端计算父级日志的已配平已完成轮次前缀，并把它作为子 agent 的会话初始内容交给共享进程内驱动器。由于实际序号等于数组下标，前缀始终是自序号零开始的合法初始内容；驱动器记录其长度，使结果读取器不会把作为初始内容的父级消息误认为子 agent 输出。
+管理器在受理委派时同步读取 `turnBoundaryOf(parent.session)`。如果父级正在执行某个步骤，切点就在该步骤的 `step/start` 之前，否则就在日志末尾。两种情况都无需扫描日志。父级后续的事件不会改变切点。
 
 ### 源码地图
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 提供方注册：前缀计算、`Config` schema、能力声明 |
-| — | 不发布运行时不变式伴生入口；本包没有独立事件序列或可变数据关系，相关约定在所属 seam 强制执行。 |
+| [`src/index.ts`](src/index.ts) | 提供方注册：`Config` schema、能力与上下文声明 |
 
 ### 运行流程
 
-`start` 时，从父级事件日志中截取截至最后一个 `turn/end` 的前缀；共享驱动器随后以该初始内容创建子 agent，应用相同的 persona、工具过滤器与结构化输出设置，驱动一项任务，读取子 agent 自身的最终输出，并执行 dispose（资源释放）以等待所有工作完全停稳。该提供方声明 `agentOptions`，以及与 spawn 相同的输出、深度、过滤与 persona 能力。`prepareContinuable` 在创建时只捕获一次前缀，因为该前缀会成为子 agent 自身持久保存的 transcript（文本记录）的一部分。
+管理器把 `parent.session.readonlyView().fork(childId, { at, meta, signal })` 的结果交给 `agents.createFromData(data, options)`。日志为空时，管理器调用 `agents.create`。Session Data 在继承的前缀之后以 `forked` 结束尚未闭合的轮次。子 agent 继承已记录预设下的 `turn/start` 时，该预设随之锁定，即使首步尚未开始。服务拒绝显式指定 `agentPreset`，允许覆盖模型和限制深度。
+
+继承的日志中可能包含排队输入。`session/end-seed` 标记会丢弃父级已取走但尚未交给步骤的输入，初始化时再清空子级的队列副本。这些输入只由父级处理。
+
+管理器在继承的事件之后写入委派时获取的权限设置，覆盖日志中对应的旧设置。
 
 ### 生命周期绑定
 
-base 组合包与 ACP（Agent Client Protocol）/headless 示例在委派工具上把本提供方绑定为 `backgroundMode: one-shot`，CLI（命令行界面）预设则选择 `continuable`。两者都保留继承的请求前缀：父级与子级获得定义和顺序相同的消息工具，可继续子级的父级 ID 与返回指导位于继承历史之后的初始用户任务中（见[保持 fork 缓存的 Agent Note](../../../.agents/notes/implemented/architecture/2026-08-10-fork-children-stay-one-shot.zh.md)）。
+委派工具以后台 activation 创建子级，并返回子级名称。父级与子级共享相同的消息工具定义及顺序；身份运行时上下文中的父级名称和初始任务中的返回指导都位于继承历史之后。工作流以调用方收集模式等待结果，不向父级发送完成通知。
 
 </details>
 
@@ -93,14 +99,12 @@ base 组合包与 ACP（Agent Client Protocol）/headless 示例在委派工具�
 <a id="further-exploration"></a>
 ## 进一步探索
 
-当包级约定不够用时阅读以下页面；它们从共享 subagent 模型进入兄弟后端，以及一次性绑定的设计证据。
+当包级约定不够用时阅读以下页面；它们从共享 subagent 模型进入兄弟后端、委派工具与配置目录。
 
 - [Subagent 子系统](../../../docs/subsystems/subagent.zh.md)——启动请求、结果、提供方约定与进程内深度和初始内容。
-- [dsh-subagent-in-process-driver](../subagent-in-process-driver/README.zh.md)——本后端调用的共享运行驱动器。
 - [dsh-subagent-spawn-in-process](../subagent-spawn-in-process/README.zh.md)——全新子级的兄弟后端。
 - [dsh-tool-subagent](../tool-subagent/README.zh.md)——指向该提供方的面向模型委派工具。
 - [生成配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-subagent-fork-in-process)——每个受支持配置字段及其源声明。
-- [fork 保持 one-shot](../../../.agents/notes/implemented/architecture/2026-08-10-fork-children-stay-one-shot.zh.md)——随附组合为何把 fork 绑定为 one-shot。
 
 -----
 
@@ -111,21 +115,21 @@ base 组合包与 ACP（Agent Client Protocol）/headless 示例在委派工具�
 
 #### 模型看到什么
 
-子 agent 先接收由父级已配平的已完成轮次构成的前缀，再逐字接收新的任务内容。配置的 persona 会在子 agent 的全新作用域中遮蔽提示词文本；工具限制会过滤其全局协议 schema、可执行工具查找与 PTC mode SDK 绑定，但不影响独立指导内容。父级的工具视图与权限不会被继承；可选的结构化输出请求会添加仅属于子 agent 的约定；父级当前进行中的轮次会被排除。
+子 agent 的模型先收到继承的历史，再收到 `Agent <parent name> sent a message: ` 和原样传递的任务内容。父级的预设版本提供角色设定和工具。父级 agent 的局部限制不会复制到子级。
 
 #### Token 影响
 
-fork 会把保留的已完成历史复制到子 agent 的请求中，子 agent 随后独立累积自己的 token。persona 会改变重复提示词的成本；过滤会改变 schema 或生成 SDK 的成本；首轮 fork 没有继承历史。
+只要父级已完成一个步骤，即使在首轮委派，子 agent 的请求也会包含保留的历史。此后子 agent 独立累积 token。
 
 #### KV Cache 影响
 
-在提供方与模型相同的前提下，子 agent 可以复用继承的逐字节相同前缀。persona、工具过滤、生成 SDK 或路由变化可能在继承历史之前使复用失效；后续子 agent 历史仅追加。可继续消息不会增加子级专属的系统提示词区段或工具 schema；父级 ID 与返回指导在初始用户任务中位于继承历史之后（见[保持 fork 缓存的 Agent Note](../../../.agents/notes/implemented/architecture/2026-08-10-fork-children-stay-one-shot.zh.md)）。
+在提供方与模型相同的前提下，子 agent 可以复用继承的逐字节相同前缀。生成的 SDK 差异、路由变化，或冷恢复时的历史 descriptor 覆盖，可能在继承历史之前使复用失效；后续子 agent 历史仅追加。可继续消息不会增加子级专属的系统提示词区段或工具 schema；父级 ID 与返回指导在初始委派任务中位于继承历史之后。
 
 ### 父级工具结果（间接）
 
 #### 模型看到什么
 
-父级只通过 `dsh-tool-subagent` 接收子 agent 自身的最终输出，不接收继承的前缀或中间工作。
+父级通过 `dsh-tool-subagent` 先收到子级名称，随后收到包含最终答案的完成通知。子级自行编写的消息通过 `send_message` 到达；继承的前缀与内部工作保留在子会话中。
 
 #### Token 影响
 
@@ -142,9 +146,9 @@ fork 会把保留的已完成历史复制到子 agent 的请求中，子 agent �
 
 这些限制说明何时选择该后端是错误的；它们是当前包约束。
 
-- **初始内容是一次性快照**——子 agent 只能看到 fork 时父级已完成的轮次，看不到父级此后记录的任何内容；不会实时共享上下文。
-- **fork 生命周期策略因组合而异**——base 组合包与 ACP/headless 示例使用一次性 fork，CLI 预设使用可继续 fork。两者都因父级与子级的消息定义逐字节相同而让继承前缀保持可复用；显式 persona、工具过滤、生成 SDK 或路由变化仍可破坏相等性。理由见[保持 fork 缓存的 Agent Note](../../../.agents/notes/implemented/architecture/2026-08-10-fork-children-stay-one-shot.zh.md)。
-- **随附 fork 工具不公开子级 LLM（大语言模型）路由选择**——它们继承父级提供方与模型，使复制的历史仍有资格复用 KV Cache。在某项改动能保留复用或公开有界重算成本前，路由选择保持禁用；[模型选择路由 Agent Note](../../../.agents/notes/implemented/feature/2026-08-18-model-selected-subagent-routes.zh.md)说明这项限制。
+- **一次性快照**——父级后续的事件不会通过 fork 传给子 agent。
+- **前缀复用取决于请求输入是否匹配**——父级与子级的消息定义都逐字节相同；生成的 SDK 差异、路由变化或恢复的历史覆盖仍可破坏相等性。
+- **随附 fork 工具不公开子级 LLM（大语言模型）路由选择**——它们继承父级提供方与模型，使复制的历史仍有资格复用 KV Cache。在某项改动能保留复用或公开有界重算成本前，路由选择保持禁用。
 
 <a id="dev-note"></a>
 ### 开发备注

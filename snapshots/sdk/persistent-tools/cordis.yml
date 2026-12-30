@@ -68,6 +68,10 @@
   name: '@deepseek-ai/dsh-tool-skill'
   disabled: true
 
+- id: upstream-skills
+  name: '@deepseek-ai/dsh-upstream-skills'
+  disabled: true
+
 - id: tool-jobs
   name: '@deepseek-ai/dsh-tool-jobs'
   disabled: true
@@ -84,20 +88,12 @@
   name: '@deepseek-ai/dsh-tool-subagent-control'
   disabled: true
 
-- id: tool-subagent-list-agents
-  name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
-  disabled: true
-
 - id: tool-subagent
   name: '@deepseek-ai/dsh-tool-subagent'
   disabled: true
 
 - id: tool-subagent-fork
   name: '@deepseek-ai/dsh-tool-subagent'
-  disabled: true
-
-- id: tool-workflow
-  name: '@deepseek-ai/dsh-tool-workflow'
   disabled: true
 
 - id: tool-todo
@@ -108,16 +104,15 @@
   name: '@deepseek-ai/dsh-tool-goal'
   disabled: true
 
-- id: tool-ralph
-  name: '@deepseek-ai/dsh-tool-ralph'
-  disabled: true
-
 - id: tool-web
   name: '@deepseek-ai/dsh-tool-web'
   disabled: true
 
 - id: plan-mode
   name: '@deepseek-ai/dsh-plan-mode'
+  disabled: true
+
+- id: progress-updates
   disabled: true
 
 - id: system-prompt

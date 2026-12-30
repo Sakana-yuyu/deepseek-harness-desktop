@@ -3,13 +3,13 @@
  * so these read the declarations that make every flow row (tool calls, think,
  * commands) follow the Settings font-size preference: title size on the axis
  * variable, row/leading geometry on the shared px delta, and the leading
- * glyph override that scales registered icons while exempting StateDot.
+ * glyph override that scales registered icons.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
-const css = readFileSync(fileURLToPath(new URL('../src/DisclosureRow.module.css', import.meta.url)), 'utf8')
+const css = readFileSync(fileURLToPath(new URL('../src/client/DisclosureRow.module.css', import.meta.url)), 'utf8')
 const declarationText = css.replace(/\/\*[\s\S]*?\*\//g, ' ')
 
 function declarations(selector: string): string[] {
@@ -36,12 +36,35 @@ describe('DisclosureRow.module.css font-size axis', () => {
     ]))
   })
 
-  it('scales leading glyphs via the svg edge but exempts StateDot', () => {
-    // StateDot marks itself with data-state; the :not filter keeps the status
-    // mark at its fixed figma size while text-furniture icons follow the text.
-    expect(declarations('.leading svg:not([data-state])')).toEqual(expect.arrayContaining([
+  it('ends the title row at its content when the header has an accessory', () => {
+    expect(declarations('.header[data-has-accessory] .row')).toEqual(['flex: 0 1 auto'])
+  })
+
+  it('extends the title row beneath the header content over the blank part of a header line that toggles it', () => {
+    // A pseudo-element of the row is part of the row for :hover and click targeting, so every row hover rule applies.
+    expect(declarations('.header[data-blank-expands]')).toEqual(['position: relative', 'isolation: isolate'])
+    expect(declarations('.header[data-blank-expands] > .row')).toEqual(['position: static'])
+    expect(declarations('.header[data-blank-expands] > .row::after')).toEqual([
+      "content: ''", 'position: absolute', 'inset: 0', 'z-index: -1',
+    ])
+  })
+
+  it('scales leading glyphs via the svg edge', () => {
+    expect(declarations('.leading svg')).toEqual(expect.arrayContaining([
       'width: calc(14px + var(--dsh-content-font-delta, 0px))',
       'height: calc(14px + var(--dsh-content-font-delta, 0px))',
     ]))
+  })
+
+  it('allows selection of the row label and summary while excluding header accessories', () => {
+    expect(declarations('.header')).toEqual(expect.arrayContaining([
+      '-webkit-user-select: none',
+      'user-select: none',
+    ]))
+    expect(declarations('.row')).toEqual(expect.arrayContaining([
+      '-webkit-user-select: text',
+      'user-select: text',
+    ]))
+    expect(declarations('.root')).not.toContain('user-select: none')
   })
 })

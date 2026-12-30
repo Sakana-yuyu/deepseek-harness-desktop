@@ -2,4 +2,7 @@
 - button "Line wrap" [pressed]
 - button "Read the file again"
 - button "Show file location"
-- text: alpha
+- button "Show file tree"
+- button "Find in file"
+- button "Copy"
+- textbox "Code"

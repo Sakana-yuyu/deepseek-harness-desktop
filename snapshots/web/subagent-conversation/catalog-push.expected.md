@@ -1,1 +1,11 @@
-- button "2 subagents"
+- list:
+  - listitem:
+    - button "completed · continuable event-sourcing researcher {{age}}":
+      - img "completed · continuable"
+      - text: event-sourcing researcher {{age}}
+    - button "Open event-sourcing researcher in sidebar"
+  - listitem:
+    - button "not running · one-shot event-sourcing reviewer":
+      - img "not running · one-shot"
+      - text: event-sourcing reviewer
+    - button "Open event-sourcing reviewer in sidebar"

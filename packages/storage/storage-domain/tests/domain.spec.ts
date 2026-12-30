@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import Storage, { storageBackendServiceKey } from '@deepseek-ai/dsh-storage'
+import Storage, { StorageError, storageBackendServiceKey } from '@deepseek-ai/dsh-storage'
+import type { KvUnit, StorageBackend } from '@deepseek-ai/dsh-storage'
 import { apply, defineDomain, descriptorOf, DomainFacility, domainTable } from '../src/index.ts'
 import type { Config } from '../src/index.ts'
 import type { DomainChanged } from '../src/events.ts'
@@ -25,15 +26,13 @@ const bareSpec = defineDomain({
   tables: { rows: domainTable<string, Item>(itemSchema) },
 })
 
-/** Boot a context with the storage hub, one memory backend, and a facility over it. */
-async function harness(options?: { pool?: MemoryMediaPool; config?: Partial<Config> }) {
+/** Boot a context with the storage hub, one KV backend, and a facility over it. */
+async function harness(options?: { pool?: MemoryMediaPool; config?: Partial<Config>; backend?: StorageBackend }) {
   const ctx = new Context()
-  await ctx.plugin(Storage)
-  const backend = new MemoryStorageBackend(options?.pool)
+  await ctx.use(Storage)
+  const backend = options?.backend ?? new MemoryStorageBackend(options?.pool)
   ctx.storage.backend.register('memory', backend)
   const facility = new DomainFacility(ctx, { backend: 'memory', routes: {}, ...options?.config })
-  // Mounted, not just constructed: the package invariant resolves the form
-  // through ctx.storage to cross-check every domain/changed emission.
   ctx.storage.mount('domain', facility)
   const changes: DomainChanged[] = []
   ctx.on('domain/changed', (change) => { changes.push(change) })
@@ -117,8 +116,7 @@ describe('DomainFacility.open', () => {
 
   it('falls back to the default backend when no route table is configured', async () => {
     // A second, unmounted facility whose config omits `routes` entirely
-    // (exactOptionalPropertyTypes forbids an explicit undefined). Opening
-    // emits no events, so the mounted facility's invariant never consults it.
+    // (exactOptionalPropertyTypes forbids an explicit undefined).
     const { ctx } = await harness()
     const routeless = new DomainFacility(ctx, { backend: 'memory' })
     await expect(routeless.open(bareSpec)).resolves.toBeDefined()
@@ -134,6 +132,7 @@ describe('DomainFacility.open', () => {
           loadAll: async () => ({ tables: {}, global: null }),
           putRecord: async () => {},
           deleteRecord: async () => {},
+          deleteRecords: async () => {},
           setGlobal: async () => {},
           close: async () => {},
         }),
@@ -205,12 +204,12 @@ describe('DomainFacility.open', () => {
 describe('plugin apply', () => {
   it('uses only the default backend when routes are omitted', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const backend = new MemoryStorageBackend()
     ctx.storage.backend.register('memory', backend)
     const disposeBackend = ctx.provide(storageBackendServiceKey('memory'), backend)
 
-    const fiber = await ctx.plugin({
+    const fiber = await ctx.use({
       name: 'storage-domain-routeless-test',
       inject: ['storage'],
       apply: (domainCtx: Context) => apply(domainCtx, { backend: 'memory' }),
@@ -224,9 +223,9 @@ describe('plugin apply', () => {
 
   it('waits for routed backends, then mounts one lifecycle-bound service and form', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const DomainPlugin = await import('../src/index.ts')
-    const fiber = await ctx.plugin(DomainPlugin, { backend: 'memory' })
+    const fiber = await ctx.use(DomainPlugin, { backend: 'memory' })
     expect(ctx.get('storageDomain')).toBeUndefined()
     expect(() => ctx.storage.form('domain')).toThrow(/not mounted/)
 
@@ -278,6 +277,75 @@ describe('KvTable writes', () => {
     await expect(table.delete('a')).resolves.toBe(false)
   })
 
+  it('deleteMany removes the existing keys in one write slot and reports the count', async () => {
+    const { facility, changes } = await harness()
+    const domain = await facility.open(spec)
+    const table = domain.table('items')
+    await table.put('a', { label: 'x', count: 1 })
+    await table.put('b', { label: 'y', count: 2 })
+    await table.put('c', { label: 'z', count: 3 })
+    const seen = changes.length
+    await expect(table.deleteMany(['a', 'c', 'missing', 'a'])).resolves.toBe(2)
+    expect([...table.entries()]).toEqual([['b', { label: 'y', count: 2 }]])
+    expect(changes.slice(seen)).toEqual([
+      { domain: 'demo', table: 'items', key: 'a', operation: 'deleted' },
+      { domain: 'demo', table: 'items', key: 'c', operation: 'deleted' },
+    ])
+    // A batch without existing keys is a no-op: no backend write and no event.
+    await expect(table.deleteMany(['ghost'])).resolves.toBe(0)
+    expect(changes).toHaveLength(seen + 2)
+  })
+
+  it('applies the whole batch to memory before announcing it', async () => {
+    const { ctx, facility } = await harness()
+    const domain = await facility.open(spec)
+    const table = domain.table('items')
+    await table.put('a', { label: 'x', count: 1 })
+    await table.put('b', { label: 'y', count: 2 })
+    const observed: string[][] = []
+    ctx.on('domain/changed', () => { observed.push([...table.keys()].sort()) })
+    await table.deleteMany(['a', 'b'])
+    // Every listener run sees the committed batch state, not a prefix of it.
+    expect(observed).toEqual([[], []])
+  })
+
+  it('calls the backend batch primitive exactly once per deleteMany', async () => {
+    const inner = new MemoryStorageBackend()
+    let batches = 0
+    let singles = 0
+    const counting: StorageBackend = {
+      close: () => inner.close(),
+      kv: {
+        open: async (descriptor) => {
+          const kv = inner.kv
+          if (kv === undefined) throw new Error('memory backend is missing its kv facet')
+          const unit = await kv.open(descriptor)
+          return {
+            loadAll: () => unit.loadAll(),
+            putRecord: (table, key, value) => unit.putRecord(table, key, value),
+            deleteRecord: async (table, key) => {
+              singles += 1
+              return unit.deleteRecord(table, key)
+            },
+            deleteRecords: async (table, keys) => {
+              batches += 1
+              return unit.deleteRecords(table, keys)
+            },
+            setGlobal: value => unit.setGlobal(value),
+            close: () => unit.close(),
+          }
+        },
+      },
+    }
+    const { facility } = await harness({ backend: counting })
+    const table = (await facility.open(spec)).table('items')
+    await table.put('a', { label: 'x', count: 1 })
+    await table.put('b', { label: 'y', count: 2 })
+    await expect(table.deleteMany(['a', 'b', 'missing'])).resolves.toBe(2)
+    expect(batches).toBe(1)
+    expect(singles).toBe(0)
+  })
+
   it('emits domain/changed per durable write, in order, with tombstones and global marker', async () => {
     const { facility, changes } = await harness()
     const domain = await facility.open(spec)
@@ -318,6 +386,71 @@ describe('durability failure', () => {
     // The chain survives rejections: the next write lands cleanly with no residue.
     await table.update('a', c => ({ ...c, count: c.count + 1 }))
     expect(table.get('a')).toEqual({ label: 'x', count: 2 })
+  })
+
+  it('leaves every record in place when a batch delete fails durability', async () => {
+    const pool = new MemoryMediaPool()
+    const { facility, changes } = await harness({ pool })
+    const table = (await facility.open(spec)).table('items')
+    await table.put('a', { label: 'x', count: 1 })
+    await table.put('b', { label: 'y', count: 2 })
+    const seen = changes.length
+
+    pool.failNextWrites = 1
+    await expect(table.deleteMany(['a', 'b'])).rejects.toThrow(/injected/)
+
+    expect([...table.entries()]).toEqual([
+      ['a', { label: 'x', count: 1 }],
+      ['b', { label: 'y', count: 2 }],
+    ])
+    expect(pool.media.get('demo')!.tables.get('items')!.get('b')).toEqual({ label: 'y', count: 2 })
+    expect(changes).toHaveLength(seen)
+
+    // The write chain keeps serving after a rejected batch.
+    await table.put('c', { label: 'z', count: 3 })
+    expect(table.get('c')).toEqual({ label: 'z', count: 3 })
+  })
+
+  it('quarantines the domain after a batch reports unknown-state', async () => {
+    const inner = new MemoryStorageBackend()
+    const poisoned: StorageBackend = {
+      close: () => inner.close(),
+      kv: {
+        open: async (descriptor) => {
+          const kv = inner.kv
+          if (kv === undefined) throw new Error('memory backend is missing its kv facet')
+          const unit: KvUnit = await kv.open(descriptor)
+          return {
+            loadAll: () => unit.loadAll(),
+            putRecord: (table, key, value) => unit.putRecord(table, key, value),
+            deleteRecord: (table, key) => unit.deleteRecord(table, key),
+            deleteRecords: () => Promise.reject(new StorageError('unknown-state', 'unknown-state injected by the test')),
+            setGlobal: value => unit.setGlobal(value),
+            close: () => unit.close(),
+          }
+        },
+      },
+    }
+    const { facility } = await harness({ backend: poisoned })
+    const domain = await facility.open(spec)
+    const table = domain.table('items')
+    await table.put('a', { label: 'x', count: 1 })
+
+    // A later job queued before the failure surfaces is rejected too.
+    const failing = table.deleteMany(['a'])
+    const queued = table.put('b', { label: 'y', count: 2 })
+    await expect(failing).rejects.toMatchObject({ code: 'unknown-state' })
+    await expect(queued).rejects.toMatchObject({ code: 'unknown-state' })
+    // Synchronous reads and later chain jobs see the quarantined domain.
+    expect(() => table.get('a')).toThrow(/unknown-state/)
+    expect(() => [...table.keys()]).toThrow(/unknown-state/)
+    expect(() => table.size).toThrow(/unknown-state/)
+    await expect(table.deleteMany(['missing'])).rejects.toMatchObject({ code: 'unknown-state' })
+    await expect(table.put('c', { label: 'z', count: 3 })).rejects.toMatchObject({ code: 'unknown-state' })
+    await expect(domain.global.set({ theme: 'dark' })).rejects.toMatchObject({ code: 'unknown-state' })
+    expect(() => domain.global.get()).toThrow(/unknown-state/)
+    // Releasing the domain stays possible.
+    await expect(domain.close()).resolves.toBeUndefined()
   })
 
   it('keeps serving initial when the first global set fails durability', async () => {
@@ -376,12 +509,12 @@ describe('close and lifecycle', () => {
 
   it('facility unmount closes domains the consumer never closed', async () => {
     const ctx = new Context()
-    await ctx.plugin(Storage)
+    await ctx.use(Storage)
     const backend = new MemoryStorageBackend()
     ctx.storage.backend.register('memory', backend)
     ctx.provide(storageBackendServiceKey('memory'), backend)
     const DomainPlugin = await import('../src/index.ts')
-    const fiber = await ctx.plugin(DomainPlugin, { backend: 'memory' })
+    const fiber = await ctx.use(DomainPlugin, { backend: 'memory' })
     const domain = await ctx.storageDomain.open(bareSpec)
     const table = domain.table('rows')
     await table.put('a', { label: 'x', count: 1 })
@@ -395,10 +528,14 @@ describe('close and lifecycle', () => {
     const { ctx, facility, changes } = await harness({ pool })
     const domain = await facility.open(spec)
     const table = domain.table('items')
+    const warn = vi.spyOn(ctx.logger, 'warn')
     ctx.on('domain/changed', () => {
       throw new Error('hostile observer')
     })
     await expect(table.put('a', { label: 'x', count: 1 })).resolves.toBeUndefined()
+    // The warning names the listener failure inside the AggregateError that
+    // emit() throws, not just the fixed aggregate message.
+    expect(warn).toHaveBeenCalledWith('domain \'demo\': domain/changed listener failed: AggregateError: one or more listeners of event "domain/changed" failed [Error: hostile observer]')
     // Commit survived intact on both planes, and well-behaved listeners
     // (registered before the thrower) still observed the event.
     expect(table.get('a')).toEqual({ label: 'x', count: 1 })

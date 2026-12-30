@@ -18,23 +18,26 @@
   en: bd48e96d14122170
   zh: f8a06e7246b55a6f
 /deepseek-ai-dsh-session-persistence/use-this-package/choosing-a-backend:
-  en: 170892270261aae0
-  zh: 7daf1edd4f764409
+  en: 5d6697e1514600a8
+  zh: b17602b37282166b
 /deepseek-ai-dsh-session-persistence/use-this-package/what-the-service-provides:
-  en: c10b9c7d9bad305c
-  zh: 0e9c391e9df37da6
+  en: 317bf22c4d6fe306
+  zh: 0b28eecd9c9bfcb2
 /deepseek-ai-dsh-session-persistence/use-this-package/ownership-and-visibility:
   en: 16d4abbb05a67360
   zh: fc91863169570795
+/deepseek-ai-dsh-session-persistence/use-this-package/deleting-a-session:
+  en: 8c72eced8465bbc7
+  zh: 248e8299fed3335c
 /deepseek-ai-dsh-session-persistence/use-this-package/the-live-write-path-and-shutdown-drain:
-  en: 282c5bc8a391159f
-  zh: 96682e345ef301f6
+  en: cd0d42cfbe2155a7
+  zh: 7c51406b71360be5
 /deepseek-ai-dsh-session-persistence/use-this-package/resuming-and-crash-recovery:
   en: 08b09dce0bcf47c8
   zh: b6c5926d6e440a7b
 /deepseek-ai-dsh-session-persistence/use-this-package/failures-and-recovery:
-  en: 6d8beec038b1121a
-  zh: 1f02952eb2a0b386
+  en: 3b536d66137e8f2a
+  zh: e1f0fbbad61f515e
 /deepseek-ai-dsh-session-persistence/understand-the-implementation:
   en: 9e303bd09a71fef1
   zh: 1f631925081ae101
@@ -45,8 +48,8 @@
   en: a3b5e0e6747f5ab4
   zh: fcbcc16c04e15edb
 /deepseek-ai-dsh-session-persistence/understand-the-implementation/source-map:
-  en: 3868942fde28ff0a
-  zh: 865208afd7d04b49
+  en: 206eaa18456c97ff
+  zh: 40afc55b378ec11b
 /deepseek-ai-dsh-session-persistence/understand-the-implementation/the-write-path-at-a-glance:
   en: c920cf9262f4a563
   zh: 0f8e3ff17e39c861
@@ -54,8 +57,8 @@
   en: b93ec8187f7f86b0
   zh: 578aa5c6cadafd5a
 /deepseek-ai-dsh-session-persistence/further-exploration:
-  en: eae3982f64497a9c
-  zh: bfca52edcaeff828
+  en: 26f7ac91b3c5ec19
+  zh: 0b7558909c767780
 /deepseek-ai-dsh-session-persistence/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -72,8 +75,8 @@
   en: 70a8139de5fd1cec
   zh: 66dfba4b93e63c55
 /deepseek-ai-dsh-session-persistence/known-limitations-and-deferred-work:
-  en: 97296c31399996e4
-  zh: 86a5c1e771415e99
+  en: 8edac1bc87f82e2f
+  zh: 3c1d50702673a128
 /deepseek-ai-dsh-session-persistence/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

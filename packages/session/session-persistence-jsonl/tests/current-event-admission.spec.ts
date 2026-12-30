@@ -1,13 +1,14 @@
 import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { SESSION_FORMAT_VERSION, type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { generationLogPath, scanLog } from '../src/format.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
-const id = SessionId('current-admission')
+const id = brandString<SessionId>('current-admission')
 const header = { type: 'session', version: SESSION_FORMAT_VERSION, id, createdAt: 1000, isSeeded: false, delegationDepth: 0 }
 const start = { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } }
 const prefix = [header, start].map(row => JSON.stringify(row)).join('\n') + '\n'
@@ -28,7 +29,7 @@ describe('current event admission at EOF', () => {
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-current-admission-'))
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
 
   afterEach(async () => {
@@ -45,6 +46,29 @@ describe('current event admission at EOF', () => {
     await writeFile(path, bytes)
     return path
   }
+
+  it('preserves recorded workflow members and their outcomes across a write open', async () => {
+    const fixture = new URL('../../../../snapshots/session/workflow-run/session.v4.jsonl', import.meta.url)
+    const rows = (await readFile(fixture, 'utf8')).trim().split('\n')
+      .map(line => JSON.parse(line) as { type: string; data: unknown })
+      .filter(row => row.type.startsWith('tool-workflow/'))
+      .map((row, index) => ({ ...row, seq: index + 1, time: index + 2 }))
+    expect(rows.map(row => row.type)).toEqual([
+      'tool-workflow/run-start', 'tool-workflow/agent-start', 'tool-workflow/agent-end', 'tool-workflow/run-end',
+    ])
+    const bytes = Buffer.from(prefix + rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    const path = await store(bytes)
+    const writer = await ctx.sessionPersistence.open(id, 'write')
+    try {
+      expect((await writer.read()).events).toEqual([start, ...rows])
+      await writer.append([{
+        type: 'turn/end', seq: SessionSeq(rows.length + 1), time: rows.length + 2, data: { turn: 1, reason: { kind: 'completed' } },
+      }])
+    } finally {
+      await writer.close()
+    }
+    expect((await readFile(path)).subarray(0, bytes.length)).toEqual(bytes)
+  })
 
   it.each([{ surfaceOp: 'append' }, { sourceEventSeqs: [] }])('refuses unknown required metadata %j without truncating a provider append', async (metadata) => {
     const event = { type: 'future/required', seq: 0, time: 1, data: {}, ...metadata }

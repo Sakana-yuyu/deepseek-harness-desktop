@@ -14,7 +14,7 @@ import {
   launchWebScaffold, watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
 import {
-  ZH_BROWSER_LOCALE, connectFreshWorkspaceZh, saveFailureShot, writeComposerDraft,
+  ZH_BROWSER_LOCALE, assertWarningDialogLayout, connectFreshWorkspaceZh, saveFailureShot, writeComposerDraft,
 } from './support.ts'
 
 import { AUTO_REVIEW_FIXTURE, captureAutoReviewState } from './auto-review-fixture.ts'
@@ -64,7 +64,7 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     const currentMenu = page.getByRole('menu')
     await currentMenu.waitFor({ timeout: 10_000 })
     expect(await currentMenu.getByRole('menuitem').allTextContents())
-      .toEqual(['仅可查看', '工作区内修改', '完全权限', 'Auto reviewEXP'])
+      .toEqual(['仅可查看', '工作区内修改', '完全权限', '自动EXP'])
     await captureAutoReviewState(page, 'experimental-current-session-picker')
     const currentSnapshot = await captureStableAria(page, '[role="menu"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(CURRENT_SESSION_PICKER_EXPECTED, currentSnapshot, MODE)
@@ -77,14 +77,17 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     expect(currentMenuBox!.width).toBeGreaterThan(currentTriggerBox!.width)
     expect(Math.abs(currentTriggerBox!.y - currentMenuBox!.y - currentMenuBox!.height - 4)).toBeLessThan(1)
 
-    await currentMenu.getByRole('menuitem', { name: 'Auto review EXP' }).click()
-    const autoDialog = page.getByRole('dialog', { name: '确认启用 Auto review（实验）？' })
+    await currentMenu.getByRole('menuitem', { name: '自动 EXP' }).click()
+    const autoDialog = page.getByRole('dialog', { name: '确认启用自动权限（实验）？' })
     await autoDialog.waitFor({ timeout: 10_000 })
-    const autoEnable = autoDialog.getByRole('button', { name: '启用 Auto review' })
+    const autoEnable = autoDialog.getByRole('button', { name: '启用自动模式' })
     expect(await autoEnable.isDisabled()).toBe(true)
-    expect(await autoDialog.getByText(/不使用沙箱/).count()).toBe(1)
-    expect(await autoDialog.getByText(/误放行或误拒绝/).count()).toBe(1)
-    expect(await autoDialog.getByText(/额外 token/).count()).toBe(1)
+    expect(await autoDialog.getByRole('button', { name: '前往设置' }).isEnabled()).toBe(true)
+    expect(await autoDialog.getByText(/独立的模型审查并自动拦截危险操作/).count()).toBe(1)
+    expect(await autoDialog.getByText(/30%–40% 的 token 花销/).count()).toBe(1)
+    expect(await autoDialog.getByText(/自动审查并非万无一失/).count()).toBe(1)
+    expect(await autoDialog.getByText('审查模型：', { exact: true }).count()).toBe(1)
+    expect(await autoDialog.getByText('与对话相同', { exact: true }).count()).toBe(1)
     expect(await autoDialog.evaluate(node => node.parentElement?.parentElement === document.body)).toBe(true)
     await captureAutoReviewState(page, 'experimental-confirmation')
     const confirmationSnapshot = await captureStableAria(page, '[role="dialog"]', scaffold.workspaceCwd)
@@ -105,7 +108,7 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     await slashPicker.waitFor({ timeout: 10_000 })
     const slashRows = slashPicker.getByRole('option')
     expect(await slashRows.count()).toBe(4)
-    expect(await slashPicker.getByRole('option', { name: 'Auto review EXP' }).count()).toBe(1)
+    expect(await slashPicker.getByRole('option', { name: '自动 EXP' }).count()).toBe(1)
     await captureAutoReviewState(page, 'experimental-slash-picker')
     const slashSnapshot = await captureStableAria(page, '[aria-label="/permission 选项"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(SLASH_PICKER_EXPECTED, slashSnapshot, MODE)
@@ -115,18 +118,20 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     expect(slashPickerBox).not.toBeNull()
     expect(composerBox).not.toBeNull()
     expect(slashPickerBox!.width).toBeGreaterThanOrEqual(220)
-    expect(composerBox!.width - slashPickerBox!.width).toBeGreaterThan(1)
+    expect(slashPickerBox!.width).toBeCloseTo(composerBox!.width)
+    expect(slashPickerBox!.x).toBeCloseTo(composerBox!.x)
     expect(Math.abs(composerBox!.y - slashPickerBox!.y - slashPickerBox!.height - 4)).toBeLessThan(1)
 
-    await slashPicker.getByRole('option', { name: 'Auto review EXP' }).click()
-    const slashDialog = page.getByRole('dialog', { name: '确认启用 Auto review（实验）？' })
+    await slashPicker.getByRole('option', { name: '自动 EXP' }).click()
+    const slashDialog = page.getByRole('dialog', { name: '确认启用自动权限（实验）？' })
     await slashDialog.waitFor({ timeout: 10_000 })
     expect(await slashDialog.count()).toBe(1)
     expect(await slashPicker.count()).toBe(0)
+    expect(await slashDialog.getByRole('button', { name: '前往设置' }).count()).toBe(1)
     await slashDialog.getByRole('checkbox', { name: '我已了解这些风险，并愿意继续' }).check()
-    await slashDialog.getByRole('button', { name: '启用 Auto review' }).click()
+    await slashDialog.getByRole('button', { name: '启用自动模式' }).click()
     await expect.poll(() => access.getAttribute('aria-label'), { timeout: 10_000 })
-      .toBe('访问模式，当前：Auto review EXP')
+      .toBe('访问模式，当前：自动')
     expect(await slashDialog.count()).toBe(0)
     expect(await input.textContent()).toBe('')
     await captureAutoReviewState(page, 'experimental-current-session')
@@ -153,6 +158,7 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     await page.getByRole('menuitem', { name: '完全权限' }).click()
     const dialog = page.getByRole('dialog', { name: '确认启用完全权限？' })
     await dialog.waitFor({ timeout: 10_000 })
+    await assertWarningDialogLayout(dialog)
     const enable = dialog.getByRole('button', { name: '启用完全权限' })
     expect(await enable.isDisabled()).toBe(true)
 
@@ -162,7 +168,18 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     const snapshot = await captureStableAria(page, '[role="dialog"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(UI_EXPECTED, snapshot, MODE)
 
-    await dialog.getByRole('checkbox', { name: '我已了解风险，并愿意继续' }).check()
+    const acknowledgement = dialog.getByRole('checkbox', { name: '我已了解风险，并愿意继续' })
+    expect(await acknowledgement.evaluate((input) => {
+      const label = input.closest('label')!
+      const textStyle = getComputedStyle(label)
+      const inputStyle = getComputedStyle(input)
+      return {
+        focused: document.activeElement === input,
+        fontSize: textStyle.fontSize, lineHeight: textStyle.lineHeight, weight: textStyle.fontWeight,
+        gap: textStyle.gap, width: inputStyle.width, height: inputStyle.height,
+      }
+    })).toEqual({ focused: true, fontSize: '14px', lineHeight: '20px', weight: '400', gap: '6px', width: '14px', height: '14px' })
+    await dialog.getByText('我已了解风险，并愿意继续', { exact: true }).click()
     expect(await enable.isEnabled()).toBe(true)
     await enable.click()
     await expect.poll(() => access.getAttribute('aria-label'), { timeout: 10_000 })
@@ -187,12 +204,18 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     expect(menuBox.width).toBeLessThanOrEqual(360)
     expect(menuBox.x).toBeGreaterThanOrEqual(0)
     expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(420)
-    for (const name of ['仅可查看', '工作区内修改', '完全权限', 'Auto review']) {
+    for (const name of ['仅可查看', '工作区内修改', '完全权限', '自动']) {
       expect(await menu.getByText(name, { exact: true }).evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
     }
     await page.keyboard.press('Escape')
 
     const input = page.locator('[data-composer-input]').first()
+    await writeComposerDraft(page, input, '/permission auto')
+    await input.press('Enter')
+    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：自动')
+    expect(await access.getByText('自动', { exact: true }).isVisible()).toBe(false)
+    expect(await access.getByText('EXP', { exact: true }).count()).toBe(0)
+    expect(await access.getAttribute('title')).toBe('无沙箱运行，操作执行前由模型自动判断是否危险。')
     await writeComposerDraft(page, input, '/permission')
     await input.press('Escape')
     await input.press('Enter')
@@ -205,10 +228,13 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     expect(slashBox.x + slashBox.width).toBeLessThanOrEqual(420)
     expect(await slash.evaluate(node => getComputedStyle(node).minWidth)).toBe('min(220px, 100%)')
     expect(await slash.evaluate(node => getComputedStyle(node).maxWidth)).toBe('100%')
-    for (const name of ['仅可查看', '工作区内修改', '完全权限', 'Auto review']) {
+    for (const name of ['仅可查看', '工作区内修改', '完全权限', '自动']) {
       expect(await slash.getByText(name, { exact: true }).evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
     }
     await page.keyboard.press('Escape')
+    await writeComposerDraft(page, input, '/permission danger-full-access')
+    await input.press('Enter')
+    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：完全权限')
     expect(tripwire.pageErrors).toEqual([])
   })
 
@@ -218,7 +244,7 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     const access = page.locator('button[aria-label^="访问模式"]').first()
     await writeComposerDraft(page, input, '/permission auto')
     await input.press('Enter')
-    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：Auto review EXP')
+    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：自动')
     expect(await page.getByRole('dialog').count()).toBe(0)
     await writeComposerDraft(page, input, '/permission')
     await input.press('Escape')
@@ -230,13 +256,14 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     if (entry === undefined) throw new Error('experimental Auto integration is absent')
     await entry.update({ disabled: true })
     await scaffold.ctx.loader.await()
-    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：完全权限')
+    // Live removal migrates the Auto Session to Workspace write.
+    await expect.poll(() => access.getAttribute('aria-label')).toBe('访问模式，当前：工作区内修改')
     await expect.poll(() => slash.count()).toBe(0)
     expect(await input.textContent()).toBe('/permission')
     await input.press('Enter')
     await slash.waitFor()
     expect(await slash.getByRole('option').count()).toBe(3)
-    expect(await slash.getByText('Auto review', { exact: true }).count()).toBe(0)
+    expect(await slash.getByText('自动', { exact: true }).count()).toBe(0)
     await page.keyboard.press('Escape')
     await access.click()
     await expect.poll(() => page.getByRole('menuitem').allTextContents())
@@ -247,8 +274,8 @@ describe('web e2e: experimental Auto and Full access confirmation', () => {
     await scaffold.ctx.loader.await()
     await access.click()
     await expect.poll(() => page.getByRole('menuitem').allTextContents())
-      .toEqual(['仅可查看', '工作区内修改', '完全权限', 'Auto reviewEXP'])
-    expect(await access.getAttribute('aria-label')).toBe('访问模式，当前：完全权限')
+      .toEqual(['仅可查看', '工作区内修改', '完全权限', '自动EXP'])
+    expect(await access.getAttribute('aria-label')).toBe('访问模式，当前：工作区内修改')
     await captureAutoReviewState(page, 'reinstalled-current-session-picker')
     await page.keyboard.press('Escape')
     await writeComposerDraft(page, input, '/permission')
@@ -301,7 +328,7 @@ describe('web e2e: default permission choices', () => {
     const slash = page.locator('[aria-label="/permission 选项"]')
     await slash.waitFor()
     expect(await slash.getByRole('option').count()).toBe(3)
-    expect(await slash.getByText('Auto review', { exact: true }).count()).toBe(0)
+    expect(await slash.getByText('自动', { exact: true }).count()).toBe(0)
     await captureAutoReviewState(page, 'default-slash-picker')
   })
 })

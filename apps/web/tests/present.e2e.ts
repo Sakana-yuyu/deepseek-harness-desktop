@@ -14,7 +14,7 @@ import {
   compareOrRefreshGolden, fixtureUserPrompts, launchWebScaffold, recordFixture,
   watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { connectFreshWorkspace, expandTurnProcesses, newEnglishPage, scrollIntoView } from './support.ts'
+import { connectFreshWorkspace, expandProgramCalls, expandTurnProcesses, newEnglishPage, scrollIntoView } from './support.ts'
 
 const DIR = fileURLToPath(new URL('../../../snapshots/web/present', import.meta.url))
 const FIXTURE = join(DIR, 'session.v3.jsonl')
@@ -57,15 +57,16 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
       openInAppEnvironment: createLaunchEnvironmentSnapshot([{ source: 'process', values: { SSH_CONNECTION: '10.0.0.2 55000 10.0.0.9 22' } }]),
       extraOverlayPath: fileURLToPath(new URL('./present.overlay.yml', import.meta.url)),
       agentPresets: { default: 'ptc' }, compareReplaySession: true,
-      ...(MODE === 'record' ? {} : { replayFixture: FIXTURE }),
+      // The recorded UI includes decode throughput from an incremental stream.
+      ...(MODE === 'record' ? {} : { replayFixture: FIXTURE, paceMs: 15 }),
     })
     // File associations belong to the desktop rather than the recorded Session.
-    const controller = scaffold.ctx.get('sessionController')
-    if (controller === undefined) throw new Error('present requires Session Controller')
-    const nativeQuery: unknown = Reflect.get(controller, 'fileApplications')
+    const desktop = scaffold.ctx.get('desktopFiles')
+    if (desktop === undefined) throw new Error('present requires desktop file actions')
+    const nativeQuery: unknown = Reflect.get(desktop, 'fileApplications')
     if (typeof nativeQuery !== 'function') throw new Error('present requires native association discovery')
-    Reflect.set(controller, 'fileApplications', async () => [{ id: 'test-editor', name: 'Test Editor', default: true, icon: null }])
-    scaffold.ctx.effect(() => () => { Reflect.set(controller, 'fileApplications', nativeQuery) }, 'present: native association fixture')
+    Reflect.set(desktop, 'fileApplications', async () => [{ id: 'test-editor', name: 'Test Editor', default: true, icon: null }])
+    scaffold.ctx.effect(() => () => { Reflect.set(desktop, 'fileApplications', nativeQuery) }, 'present: native association fixture')
     disposeApproval = scaffold.ctx.on('approval/request', () => Promise.resolve('allowed-once'), { prepend: true })
     scaffold.ctx.on('session/event', (_session, event) => { events.push(event) })
     browser = await chromium.launch()
@@ -105,12 +106,12 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
     await page.getByText(/^PRESENT_DONE\.?$/).waitFor({ timeout: 30_000 })
     await assertFinalWorkspaceSnapshot(DIR, cwd)
     expect(events.filter(event => event.type === 'deliverables/presented').flatMap(event => event.data.files.map(file => file.path)))
-      .toEqual(['report.txt', '说明.txt'])
+      .toEqual([join(cwd, 'report.txt'), join(cwd, '说明.txt')])
     for (const event of events) {
       if (event.type === 'deliverables/presented') {
         expect(event.data.files).toEqual([
-          { path: 'report.txt', description: 'delivered report' },
-          { path: '说明.txt', description: 'delivered note' },
+          { path: join(cwd, 'report.txt'), description: 'delivered report' },
+          { path: join(cwd, '说明.txt'), description: 'delivered note' },
         ])
       }
     }
@@ -147,11 +148,11 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
       const beforePreview = (await opened()).length
       const column = page.locator('[data-rightbar-col]')
       for (const [name, content] of [['report.txt', 'EDITED_REPORT'], ['说明.txt', 'EDITED_NOTE']] as const) {
-        const mention = page.locator('code').getByRole('button', { name: `Open ${name} in sidebar`, exact: true })
+        const mention = page.locator('code').getByRole('button', { name: `Open ${join(cwd, name)} in sidebar`, exact: true })
         await mention.click()
         const preview = column.locator('[data-document-preview]')
         await expect.poll(() => preview.getAttribute('data-textpreview-url'))
-          .toBe(`dsh-resource://file/session/${sessionId}/${encodeURIComponent(name)}`)
+          .toBe(`dsh-resource://file/session/${sessionId}/${join(cwd, name).split('/').map(encodeURIComponent).join('/')}`)
         await preview.getByText(content, { exact: true }).waitFor()
         await mention.click()
         expect(await column.locator('[data-dockkit-tab]').filter({ hasText: name }).count()).toBe(1)
@@ -164,6 +165,8 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
       const revealResponse = page.waitForResponse(response => response.url().includes('action=reveal') && response.request().method() === 'POST')
       await page.getByRole('menuitem', { name: 'Show file location', exact: true }).click()
       expect((await revealResponse).status()).toBe(204)
+      await page.waitForFunction(() => document.querySelector('[data-presented-files-row] button:disabled') === null)
+      expect(await page.getByRole('alert').count()).toBe(0)
       await expect.poll(opened).toHaveLength(beforeReveal + 1)
       expect((await opened()).at(-1)).toEqual({ action: 'reveal', content: null, path: await realpath(process.platform === 'darwin' ? join(cwd, 'report.txt') : cwd) })
       for (const [name, bytes] of [['report.txt', 'EDITED_REPORT\n'], ['说明.txt', 'EDITED_NOTE\n']] as const) {
@@ -172,6 +175,8 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
         await row.locator('[data-presented-file]').filter({ hasText: name }).getByRole('button', { name: 'Open in Test Editor', exact: true }).click()
         expect((await response).status()).toBe(204)
         await page.waitForFunction(() => document.querySelector('[data-presented-files-row] button:disabled') === null)
+        expect(await page.getByRole('alert').count()).toBe(0)
+        expect(await row.locator('[data-presented-file] [role="status"]').count()).toBe(0)
         expect(await opened()).toHaveLength(count + 1)
         expect((await opened()).at(-1)).toEqual({ action: 'open', path: await realpath(join(cwd, name)), content: bytes })
       }
@@ -187,8 +192,8 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
       .filter(event => event.type === 'deliverables/presented')
     expect(declarations).toHaveLength(1)
     expect(declarations[0]!.data.files).toEqual([
-      { path: 'report.txt', description: 'delivered report' },
-      { path: '说明.txt', description: 'delivered note' },
+      { path: join(cwd, 'report.txt'), description: 'delivered report' },
+      { path: join(cwd, '说明.txt'), description: 'delivered note' },
     ])
     expect(exported).not.toContain('EDITED_REPORT')
     if (MODE !== 'record') {
@@ -196,6 +201,7 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
       const aria = await captureExpandedTurnProcessAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
       await compareOrRefreshGolden(join(DIR, 'ui.expected.md'), aria, MODE)
       await expandTurnProcesses(page)
+      await expandProgramCalls(page)
       const failed = page.locator('[data-tool="present"][data-state="error"]')
       const delivered = page.locator('[data-tool="present"][data-state="ok"]')
       expect(await failed.count()).toBe(1)
@@ -292,5 +298,65 @@ fs.appendFileSync(${JSON.stringify(openLog)}, JSON.stringify({ path, action, con
     expect(downloads).toEqual([])
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
+  })
+
+  it('announces mobile native opens and reveals on another device, and reports a deleted file', async () => {
+    const context = await browser.newContext({
+      storageState: await page.context().storageState(),
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Version/18.6 Mobile/15E148 Safari/604.1',
+      viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'en-US', timezoneId: 'Asia/Shanghai',
+    })
+    try {
+      const phone = await context.newPage()
+      const consoleWatch = watchConsole(phone)
+      const phoneDownloads: string[] = []
+      phone.on('download', (download) => { phoneDownloads.push(download.suggestedFilename()) })
+      await phone.goto(page.url(), { waitUntil: 'load' })
+      await phone.getByText(/^PRESENT_DONE\.?$/).waitFor({ timeout: 30_000 })
+      const card = phone.locator('[data-presented-file]').filter({ hasText: '说明.txt' })
+      const open = card.getByRole('button', { name: 'Open in Test Editor', exact: true })
+      await open.waitFor()
+      const notices: string[] = []
+      const beforeOpen = (await opened()).length
+      const openResponse = phone.waitForResponse(response => response.url().includes('/api/present.open?') && response.request().method() === 'POST')
+      await open.tap()
+      expect((await openResponse).status()).toBe(204)
+      const success = phone.getByRole('alert').filter({ hasText: 'Opened on another device' })
+      await success.waitFor()
+      notices.push(`## Open\n\n${await success.ariaSnapshot()}`)
+      await expect.poll(opened).toHaveLength(beforeOpen + 1)
+      expect((await opened()).at(-1)).toEqual({ action: 'open', path: await realpath(join(cwd, '说明.txt')), content: 'EDITED_NOTE\n' })
+      expect(await card.locator('[role="status"]').count()).toBe(0)
+      const bounds = await success.boundingBox()
+      expect(bounds).not.toBeNull()
+      expect(bounds!.x).toBeGreaterThanOrEqual(0)
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390)
+
+      await card.getByRole('button', { name: 'More ways to open', exact: true }).tap()
+      const revealResponse = phone.waitForResponse(response => response.url().includes('action=reveal') && response.request().method() === 'POST')
+      await phone.getByRole('menuitem', { name: 'Show file location', exact: true }).tap()
+      expect((await revealResponse).status()).toBe(204)
+      const revealed = phone.getByRole('alert').filter({ hasText: 'File location shown on another device' })
+      await revealed.waitFor()
+      notices.push(`## Show file location\n\n${await revealed.ariaSnapshot()}`)
+      await expect.poll(opened).toHaveLength(beforeOpen + 2)
+      expect((await opened()).at(-1)).toEqual({ action: 'reveal', content: null, path: await realpath(process.platform === 'darwin' ? join(cwd, '说明.txt') : cwd) })
+
+      await unlink(join(cwd, '说明.txt'))
+      const missingResponse = phone.waitForResponse(response => response.url().includes('/api/present.open?') && response.request().method() === 'POST')
+      await open.tap()
+      expect((await missingResponse).status()).toBe(404)
+      const failure = phone.getByRole('alert').filter({ hasText: 'Could not open. Try again.' })
+      await failure.waitFor()
+      notices.push(`## Missing file\n\n${await failure.ariaSnapshot()}`)
+      await card.getByText('Could not open. Click to retry.', { exact: true }).waitFor()
+      expect(await opened()).toHaveLength(beforeOpen + 2)
+      expect(phoneDownloads).toEqual([])
+      await compareOrRefreshGolden(join(DIR, 'mobile-open.expected.md'), notices.join('\n\n'), MODE)
+      expect(consoleWatch.pageErrors).toEqual([])
+      expect(consoleWatch.warnings).toEqual([])
+    } finally {
+      await context.close()
+    }
   })
 })

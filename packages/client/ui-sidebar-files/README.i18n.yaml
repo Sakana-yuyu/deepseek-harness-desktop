@@ -3,32 +3,41 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-sidebar-files/README.md
 /:
-  en: d6514e0d092a210b
-  zh: 9980cb0f4fc6f903
+  en: d7dbdeee1744fac0
+  zh: 35dc07a9e797f855
 /deepseek-ai-dsh-client-ui-sidebar-files:
   en: ae5625c23b3a864f
   zh: 20cf48a229e806bf
 /deepseek-ai-dsh-client-ui-sidebar-files/summary:
-  en: 1605ae92aee5c231
-  zh: ad519ddb9e338892
+  en: 46067f0415ea2e76
+  zh: f0b48804ad460a05
 /deepseek-ai-dsh-client-ui-sidebar-files/table-of-contents:
-  en: 9411fb4809692e09
-  zh: dd13990d39c5be7f
+  en: 81cb6e051699a7b4
+  zh: 566d0278acae69fa
 /deepseek-ai-dsh-client-ui-sidebar-files/what-it-registers:
-  en: a13aadd9b0294870
-  zh: d30dc67f177f6c2d
+  en: dd9c30c842ce9248
+  zh: 6394cc491c26cac4
+/deepseek-ai-dsh-client-ui-sidebar-files/the-navigator:
+  en: 0e7c3b75f35f2ffc
+  zh: 9a15c58dc35f7cc6
 /deepseek-ai-dsh-client-ui-sidebar-files/the-tree:
-  en: a0ae0b1f223b3df1
-  zh: 8ddc325519bd75b2
+  en: 3a1001b4fda79160
+  zh: ff51b07ca1112574
+/deepseek-ai-dsh-client-ui-sidebar-files/search:
+  en: fe964bf291d46508
+  zh: 019e91b2413bca95
+/deepseek-ai-dsh-client-ui-sidebar-files/reusable-tree-factory:
+  en: 118bcc539f3f7ab2
+  zh: ec7feb4feb195d8b
 /deepseek-ai-dsh-client-ui-sidebar-files/model-experience:
   en: a18a43f6842f1371
   zh: 69f2a2b35f06dfc7
 /deepseek-ai-dsh-client-ui-sidebar-files/model-experience/kv-cache-effect:
-  en: 5a6febb45089991a
-  zh: b17ed755fd098b83
+  en: 39debadcc6cefd24
+  zh: cc212c8377851a91
 /deepseek-ai-dsh-client-ui-sidebar-files/known-limitations-and-deferred-work:
-  en: c0e1831d8975186c
-  zh: 332aac8738458bb0
+  en: 512748ddab435d31
+  zh: bb8f6039a547be34
 /deepseek-ai-dsh-client-ui-sidebar-files/known-limitations-and-deferred-work/dev-note:
-  en: 3e8f2f242d43973b
-  zh: fb919fb393d51b20
+  en: 753149828a165920
+  zh: a4daff5bb946b14e

@@ -5,15 +5,15 @@
  * contract (double install / not installed / non-root key), store instance
  * resolution and lifecycle on the ledger axis, and the entry-unload cascade.
  */
-import { Context } from '@deepseek-ai/cordis'
+import { Context, FiberError } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
 import type { FC } from 'react'
-import { StaleAuthorizationError } from '@deepseek-ai/dsh-client-ui-slots'
-import type { ScopedStandardSourceBinding, SlotRendererHost } from '@deepseek-ai/dsh-client-ui-slots'
+import { StaleAuthorizationError } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { ScopedStandardSourceBinding, SlotRendererHost } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SlotRegistry } from '../src/client/registry.ts'
 
 // Test-only slot keys (merged so the typed entries/spec faces accept them).
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     't.host': { kind: 'single'; scope: 'root' }
     't.maybe': { kind: 'single'; scope: 'session-maybe' }
@@ -45,7 +45,7 @@ interface Bench {
 
 async function boot(): Promise<Bench> {
   const ctx = new Context()
-  const fiber = ctx.plugin(SlotRegistry)
+  const fiber = ctx.use(SlotRegistry)
   await fiber
   // Service accessor (ctx.get reads the reflect store, which Service-class
   // plugins do not write; the accessor is the product path).
@@ -245,6 +245,44 @@ describe('Factory definition ledger', () => {
   })
 })
 
+describe('registering package', () => {
+  it('assigns Factory definitions to the Loader package, not the nested plugin name', async () => {
+    const b = await boot()
+    const host = captureHost(b)
+    let parent!: Context, nested!: Context
+    const owner = b.ctx.use({ inject: ['slots'], apply(ctx: Context) {
+      parent = ctx
+      ctx.use({ name: 'local-factory-helper', inject: ['slots'], apply(child: Context) { nested = child } })
+    } })
+    await owner.await()
+    Object.assign(parent.fiber, { entry: { options: { name: '@acme/tree' } } })
+    const childSlots: ErasedService = nested.slots
+    childSlots.registerFactory({ name: 't.tree', scope: 'root' }, C)
+    b.erased.registerFactory({ name: 't.anonymous', scope: 'root' }, C)
+    expect(host.factoryOf('t.tree')?.module).toBe('@acme/tree')
+    expect(host.factoryOf('t.anonymous')?.module).toBeUndefined()
+    await owner.dispose()
+    expect(host.factoryOf('t.tree')).toBeUndefined()
+  })
+
+  it('stamps the nearest Loader entry name, walking up through nested plugins, and nothing outside an entry', async () => {
+    const b = await boot()
+    b.erased.register({ name: 'root', children: { 't.rows': { kind: 'list', scope: 'root' } } }, C)
+    let outer: Context | undefined, inner: Context | undefined
+    await b.ctx.use({ inject: ['slots'], apply: (ctx: Context) => {
+      outer = ctx
+      ctx.use({ inject: ['slots'], apply: (child: Context) => { inner = child } })
+    } })
+    Object.assign(outer!.fiber, { entry: { options: { name: '@acme/dsh-rows' } } })
+    inner!.slots.register({ name: 't.rows', id: 'nested' }, C)
+    outer!.slots.register({ name: 't.rows', id: 'outer' }, C)
+    b.erased.register({ name: 't.rows', id: 'root' }, C)
+    expect(b.svc.entries('t.rows').map(entry => [entry.options.id, entry.module])).toEqual([
+      ['nested', '@acme/dsh-rows'], ['outer', '@acme/dsh-rows'], ['root', undefined],
+    ])
+  })
+})
+
 describe("built-in 'root'", () => {
   it('is declared at construction: spec readable, occupancy open, no plugin needed', async () => {
     const bench = await boot()
@@ -373,7 +411,7 @@ describe('declaration injection', () => {
     active.erased.register({
       name: 'root', children: { 't.host': { kind: 'single', scope: 'root' } },
     }, C)
-    const activeFiber = active.ctx.plugin({
+    const activeFiber = active.ctx.use({
       name: 'active-injection',
       inject: ['slots'],
       apply: (ctx: Context) => { ctx.slots.inject('t.host', () => ctx.slots.register({ name: 't.host' }, C)) },
@@ -385,7 +423,7 @@ describe('declaration injection', () => {
 
     const waiting = await boot()
     const setup = vi.fn(() => waiting.erased.register({ name: 't.host' }, C))
-    const waitingFiber = waiting.ctx.plugin({
+    const waitingFiber = waiting.ctx.use({
       name: 'waiting-injection',
       inject: ['slots'],
       apply: (ctx: Context) => { ctx.slots.inject('t.host', setup) },
@@ -447,6 +485,34 @@ describe('declaration injection', () => {
     }
   })
 
+  it('ignores lifecycle FiberError failures but reports unbranded lookalikes', async () => {
+    const bench = await boot()
+    const failures: unknown[] = []
+    const onLoud = (error: unknown): void => { failures.push(error) }
+    process.on('uncaughtException', onLoud)
+    try {
+      const lifecycle = vi.fn(() => { throw new FiberError('NOT_LIVE') })
+      const lookalike = vi.fn(() => {
+        throw Object.assign(new Error('unrelated lifecycle code'), { code: 'NOT_LIVE' })
+      })
+      bench.erased.inject('t.host', lifecycle)
+      bench.erased.inject('t.rows', lookalike)
+      bench.erased.register({
+        name: 'root',
+        children: {
+          't.host': { kind: 'single', scope: 'root' },
+          't.rows': { kind: 'list', scope: 'root' },
+        },
+      }, C)
+      await vi.waitFor(() => { expect(failures).toHaveLength(1) })
+      expect(lifecycle).toHaveBeenCalledOnce()
+      expect(lookalike).toHaveBeenCalledOnce()
+      expect(failures[0]).toMatchObject({ message: 'unrelated lifecycle code', code: 'NOT_LIVE' })
+    } finally {
+      process.off('uncaughtException', onLoud)
+    }
+  })
+
   it('skips a stopped controller retained by the current declaration snapshot', async () => {
     const bench = await boot()
     let stopLater = (): void => {}
@@ -496,7 +562,7 @@ describe('declaration injection', () => {
     let release = (): void => {}
     const blocked = new Promise<void>((resolve) => { release = resolve })
     const pauseUnload = vi.fn(async () => { await blocked })
-    const contributor = bench.ctx.plugin({
+    const contributor = bench.ctx.use({
       name: 'unloading-injection',
       inject: ['slots'],
       apply: (ctx: Context) => {
@@ -522,7 +588,7 @@ describe('declaration injection', () => {
     }, C)
     const componentA = (): null => null
     const componentB = (): null => null
-    const mount = (name: string, component: FC<object>) => bench.ctx.plugin({
+    const mount = (name: string, component: FC<object>) => bench.ctx.use({
       name,
       inject: ['slots'],
       apply: (ctx: Context) => { ctx.slots.inject('t.host', () => ctx.slots.register({ name: 't.host' }, component)) },
@@ -660,7 +726,7 @@ describe('host face', () => {
     }
     const changed = vi.fn()
     host.scopeRevision.subscribe(changed)
-    const owner = bench.ctx.plugin({
+    const owner = bench.ctx.use({
       name: 'session-scope-owner',
       inject: ['slots'],
       apply: (ctx: Context) => { ctx.slots.installScope('session', adapter) },
@@ -906,7 +972,7 @@ describe('entry-unload cascade', () => {
     bench.erased.register({
       name: 'root', children: { 't.host': { kind: 'single', scope: 'root' } },
     }, C)
-    const fiber = bench.ctx.plugin({
+    const fiber = bench.ctx.use({
       name: 'occupant',
       inject: ['slots'],
       apply: (pluginCtx: Context) => {

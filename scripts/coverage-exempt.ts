@@ -29,7 +29,7 @@ export const COVERAGE_EXEMPT_ENV = 'DSH_COVERAGE_EXEMPT_HEAVY'
 export const coverageExemptHeavySuites: readonly CoverageExemptSuite[] = [
   // Typert src is threshold-excluded; compiler analysis runs uninstrumented.
   // The generator's tools-catalog registry and
-  // tool-cordis imports are fully covered by those packages' own tests.
+  // cordis-host-runner imports are fully covered by those packages' own tests.
   {
     filter: 'packages/typert/',
     exclude: 'packages/typert/*/tests/**',
@@ -48,6 +48,11 @@ export const coverageExemptHeavySuites: readonly CoverageExemptSuite[] = [
   { filter: 'scripts/install-lefthook.spec.ts', exclude: 'scripts/install-lefthook.spec.ts' },
   { filter: 'scripts/oxlint-contract.spec.ts', exclude: 'scripts/oxlint-contract.spec.ts' },
   { filter: 'scripts/change-scope.spec.ts', exclude: 'scripts/change-scope.spec.ts' },
+  // Repository compiler scans measure scripts/ sources only. The epoch-header
+  // suite also calls the v3-to-v4 admission guard, covered by its package tests.
+  { filter: 'scripts/persistence-schema.spec.ts', exclude: 'scripts/persistence-schema.spec.ts' },
+  { filter: 'scripts/persistence-epoch-header.spec.ts', exclude: 'scripts/persistence-epoch-header.spec.ts' },
+  { filter: 'scripts/gen-client-catalog.spec.ts', exclude: 'scripts/gen-client-catalog.spec.ts' },
   // Built-artifact proof. Packer/runtime src is threshold-excluded, and the
   // suite self-skips on unbuilt checkouts; the serial-windows complete
   // reference still starts this uninstrumented gate after its build gate, so

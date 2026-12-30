@@ -13,7 +13,7 @@ afterEach(async () => {
   contexts.clear()
 })
 
-/** Mount the client half over a captured `remote.job` namespace and a real Gateway stream carrier. */
+/** Mount the client half over a captured `remote:job` namespace and a real Gateway stream carrier. */
 async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCalls: unknown[]; killCalls: unknown[] }> {
   const ctx = new Context()
   contexts.add(ctx)
@@ -21,6 +21,8 @@ async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCal
   const rowsCalls: unknown[] = []
   const killCalls: unknown[] = []
   const connection: ConnectionHandle = {
+    interactions: 'answer',
+    openWebSocket: () => { throw new Error('unexpected WebSocket') },
     isLoopback: true,
     generation: { getSnapshot: () => ({ id: 1, host: { home: '/home/fixture' } }), subscribe: () => () => {} },
     state: { getSnapshot: () => 'connected' as const, subscribe: () => () => {} },
@@ -48,8 +50,8 @@ async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCal
     $stream: <Item>(options: RemoteStreamOptions<Item>) => new RemoteStream(connection, options),
     job,
   })
-  ctx.reflect.provide('remote.job', job)
-  await ctx.plugin(JobClient)
+  ctx.reflect.provide('remote:job', job)
+  await ctx.use(JobClient)
   return { ctx, observeCalls, rowsCalls, killCalls }
 }
 
@@ -59,7 +61,7 @@ async function flush(): Promise<void> {
 
 describe('Job Controller Client apply', () => {
   it('declares the Remote services it binds', () => {
-    expect(JobClient.inject).toEqual(['remote', 'remote.job'])
+    expect(JobClient.inject).toEqual(['remote', 'remote:job'])
   })
 
   it('installs ctx.jobs over the captured job namespace', async () => {

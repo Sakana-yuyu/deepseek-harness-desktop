@@ -11,7 +11,8 @@ import { escalationHintMarker, sandboxDenialMarker } from '@deepseek-ai/dsh-sand
 /** Append the truncation notice (with the full-output spill path) to a stream's text. */
 function streamText(output: CollectedOutput): string {
   if (!output.truncated) return output.text
-  return `${output.text}\n[output truncated; full output: ${output.spillPath ?? '(unavailable)'}]`
+  const notice = `[output truncated; full output: ${output.spillPath ?? '(unavailable)'}]`
+  return output.text.length === 0 ? notice : `${output.text}\n${notice}`
 }
 
 /**
@@ -69,7 +70,7 @@ export function renderResult(
  * Shape a foreground call that stopped waiting into the text the model sees:
  * the output captured so far (one consuming registry read taken at that
  * point, so `job_output` continues exactly after it), then the still-running
- * marker and the job hand-off guidance.
+ * marker. The `tool:jobs` system-prompt section explains how to follow up.
  * @param promoted - the promoted result value: the job id, the wait that
  *   expired, and the output so far.
  * @returns the model-facing text for a promoted call.
@@ -78,9 +79,7 @@ export function renderPromoted(promoted: { jobId: string; timeoutMs: number; out
   const body = promoted.output.length > 0
     ? promoted.output.endsWith('\n') ? promoted.output : `${promoted.output}\n`
     : ''
-  return `${body}[still running after ${promoted.timeoutMs}ms; moved to background job ${promoted.jobId}]\n`
-    + 'The command keeps running in the background. You will be notified when it finishes; '
-    + 'read newer output with job_output, stop it with job_kill.'
+  return `${body}[still running after ${promoted.timeoutMs}ms; moved to background job ${promoted.jobId}]`
 }
 
 /**

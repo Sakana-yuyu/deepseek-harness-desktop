@@ -1,21 +1,33 @@
-import { describe, expect, it, vi } from 'vitest'
+import { executeToolFixture, executeModelToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import * as PtcToolRegistry from '@deepseek-ai/dsh-tool-registry-ptc'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { createUnpublishedSession, MemorySessionDataService, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { RUN_CODE_NAME, defineContentToolFixture } from '@deepseek-ai/dsh-tools'
-import { Session, SessionId, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
-import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
+import ToolRuntime, { RUN_CODE_NAME } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import type { ToolExecutionToken, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { type SessionId, SESSION_FORMAT_VERSION, type SessionEvent, type UserMessage } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session-store'
+import AgentRegistry, { agentEvents, type Agent, type SessionStartSource } from '@deepseek-ai/dsh-agent'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import UserQuestionService, {
   UserQuestionError, type AskUserQuestionAnswer, type AskUserQuestionRequest,
 } from '@deepseek-ai/dsh-user-questions'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
-import { PtcRuntime, type PtcRunRequest, type PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
+import { PtcInspectableValue, PtcRuntime, type PtcRunRequest, type PtcRunResult } from '@deepseek-ai/dsh-ptc-runtime'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop'
 import PlanModeController, { EXIT_PLAN_MODE, planProjectionDefinition, resolveConfig } from '../src/index.ts'
 import type { PlanModeConfig } from '../src/index.ts'
 import type { PlanUnitState } from '../src/types.ts'
+
+const testToolSignal = new AbortController().signal
 
 const TEST_PLAN_SECTION = 'Test plan mode instructions.'
 const PLAN_CONFIG = { section: TEST_PLAN_SECTION } satisfies PlanModeConfig
@@ -39,40 +51,51 @@ function registerQuestionAnswerer(ctx: Context, answerer: QuestionAnswerer): () 
 async function agentWithSession(
   ctx: Context,
   id = 'agent-1',
-  { active, owner }: { active?: boolean; owner?: Agent } = {},
+  { active, owner, logged = active === undefined ? [] : [active], source = 'startup' }: {
+    active?: boolean
+    owner?: Agent
+    /** Plan states logged before creation, as a resumed or forked log carries them; defaults to `active`. */
+    logged?: readonly boolean[]
+    source?: SessionStartSource
+  } = {},
 ): Promise<Agent & { session: Session }> {
   // A live store session when a store is mounted (the command executor logs
   // lifecycle events through it); bare otherwise (fold/tool-only benches).
-  const session = Session.create(SessionId(id))
+  const session = await createUnpublishedSession(ctx, {
+    id: brandString<SessionId>(id), ...owner === undefined ? {} : {
+      header: { version: SESSION_FORMAT_VERSION, id: brandString<SessionId>(id), createdAt: 0, isSeeded: false, origin: 'subagent', parentSession: owner.id },
+    },
+  })
   const agent = {
-    id: SessionId(id),
+    id: brandString<SessionId>(id),
     session,
     options: {},
     inject(message: UserMessage) {
       session.append('user/message', message, { surfaceOp: 'append' })
     },
-  } as unknown as Agent & { session: Session }
+  } as Agent & { session: Session }
   let scoped!: Context
-  await ctx.plugin(Object.assign((inner: Context) => { scoped = createScope(inner, agent).ctx }, {
+  await ctx.use(Object.assign((inner: Context) => { scoped = createScope(inner, agent).ctx }, {
     inject: ['tools'],
   }))
   ;(agent as { ctx?: Context }).ctx = scoped
   // Seeded plan state lands before the creation announcement, matching resume.
-  if (active !== undefined) session.append('plan/mode', { active })
+  for (const value of logged) session.append('plan/mode', { active: value })
   // The loop publishes through the live registry when it is composed; narrow
   // fold-only benches retain the direct lifecycle event used before it exists.
   const agents = ctx.get('agents')
   if (agents === undefined) {
-    await ctx.serial('agent/created', { agent, source: 'startup' })
+    await ctx.serial('agent/created', { agent, source })
   } else {
-    agents.enter(agent, owner)
-    await agents.announce(agent, 'startup')
+    agents.enter(agent)
+    await agents.announce(agent, source)
   }
   return agent
 }
 
-function assembleFor(ctx: Context, agent: Agent) {
-  return ctx.systemPrompt.assemble({ agent, scope: agent })
+/** Capture the Agent's declared entries and assemble its prompt, as the agent loop does for a step. */
+async function assembleFor(ctx: Context, agent: Agent) {
+  return ctx.systemPrompt.assemble({ agent, scope: agent, toolStep: ToolStep.capture(ctx.tools, agent) })
 }
 
 function foldPlanMode(events: readonly SessionEvent[], end = events.length): boolean {
@@ -87,16 +110,18 @@ function foldPlanMode(events: readonly SessionEvent[], end = events.length): boo
 }
 
 async function mountProjectionSeam(ctx: Context): Promise<void> {
-  await ctx.plugin(SessionProjectionRegistry)
-  ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
 }
 
 async function setup(config: PlanModeConfig = PLAN_CONFIG): Promise<Context> {
   const ctx = new Context()
   await mountProjectionSeam(ctx)
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(PlanModeController, config)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(PlanModeController, config)
   return ctx
 }
 
@@ -112,7 +137,7 @@ async function boundary(ctx: Context, agent: Agent & { session: Session }, type:
   const signal = new AbortController().signal
   const decision = await events.waterfall(
     'agent/pre-step',
-    { messages: [message], turn: 1, step: 1, signal },
+    { modelSelection: { provider: 'mock', model: 'mock' }, messages: [message], turn: 1, step: 1, signal },
     () => Promise.resolve({ kind: 'enter' as const, messages: [message] }),
   )
   if (decision.kind === 'enter') {
@@ -158,20 +183,18 @@ function registerNamedTools(ctx: Context, names: string[]): void {
   }
 }
 
-/** Assert the mapped PTC mode SDK includes the stable plan exit binding and test tools. */
+/** Assert the mapped PTC mode SDK includes the active plan exit binding and test tools. */
 function expectPlanPtcSdkBindings(sdk: string): void {
-  expect(sdk).toContain('interface ToolArgsMap {')
-  expect(sdk).toContain('read: Record<string, JsonValue>;')
-  expect(sdk).toContain('write: Record<string, JsonValue>;')
-  expect(sdk).toContain('interface ToolOutputMap {')
-  expect(sdk).toContain('exit_plan_mode: {\n    approved: true;\n  };')
-  expect(sdk).toContain('[K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;')
+  expect(sdk).toContain('tools.read: (args: Record<string, JsonValue>) => Promise<')
+  expect(sdk).toContain('tools.write: (args: Record<string, JsonValue>) => Promise<')
+  expect(sdk).toContain('tools.exit_plan_mode: (args: {')
+  expect(sdk).toContain('=> Promise<{\n  approved: boolean;\n}>')
 }
 
 let callCounter = 0
 function execute(ctx: Context, name: string, agent?: Agent) {
-  return ctx.tools.execute({
-    callId: ToolCallId(`call-${++callCounter}`),
+  return executeToolFixture(ctx, {
+    callId: brandString<ToolCallId>(`call-${++callCounter}`),
     name,
     arguments: {},
     signal: new AbortController().signal,
@@ -202,9 +225,17 @@ describe('resolveConfig', () => {
   })
 })
 
+
+async function memoryContext(): Promise<Context> {
+  const ctx = new Context()
+  await ctx.use(MemorySessionDataService)
+  onTestFinished(() => ctx.fiber.dispose())
+  return ctx
+}
+
 describe('foldPlanMode', () => {
-  it('folds an empty log to inactive and takes the last plan/mode otherwise', () => {
-    const session = Session.create(SessionId('fold'))
+  it('folds an empty log to inactive and takes the last plan/mode otherwise', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('fold') })
     expect(foldPlanMode(session.snapshotEvents())).toBe(false)
     session.append('plan/mode', { active: true })
     session.append('plan/mode', { active: false })
@@ -212,8 +243,8 @@ describe('foldPlanMode', () => {
     expect(foldPlanMode(session.snapshotEvents())).toBe(true)
   })
 
-  it('folds a prefix when `end` is given', () => {
-    const session = Session.create(SessionId('fold-prefix'))
+  it('folds a prefix when `end` is given', async () => {
+    const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('fold-prefix') })
     session.append('plan/mode', { active: true })
     session.append('plan/mode', { active: false })
     expect(foldPlanMode(session.snapshotEvents(), 1)).toBe(true)
@@ -224,29 +255,11 @@ describe('foldPlanMode', () => {
 describe('ctx.planMode: get/set', () => {
   it('does not activate without the required projection registry', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(PlanModeController, PLAN_CONFIG)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(PlanModeController, PLAN_CONFIG)
     expect(ctx.get('planMode')).toBeUndefined()
-  })
-
-  it('fails when the required plan projection key is absent', async () => {
-    const ctx = await setup()
-    const agent = await agentWithSession(ctx, 'missing-plan-projection')
-    vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(undefined)
-    expect(() => ctx.planMode.get(agent)).toThrow('plan-mode requires the plan session projection')
-  })
-
-  it('registers plan state directly but requires turnBoundary state', async () => {
-    const ctx = new Context()
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    const agent = await agentWithSession(ctx, 'missing-plan-projection-keys')
-    const planMode = new PlanModeController(ctx, PLAN_CONFIG)
-    await new Promise(resolve => setImmediate(resolve))
-    expect(planMode.get(agent)).toEqual({ active: false })
-    expect(() => planMode.set(agent, true)).toThrow('plan-mode requires the turnBoundary session projection')
   })
 
   it('reads the folded state', async () => {
@@ -303,12 +316,18 @@ describe('ctx.planMode: get/set', () => {
     expect(ctx.planMode.get(agent)).toEqual({ active: false })
   })
 
-  it('a between-turns commit narrates when the last header told the model otherwise', async () => {
+  it('narrates every between-turns transition without request headers', async () => {
     const ctx = await setup()
     const agent = await agentWithSession(ctx, 'agent-idle-narrate')
-    header(agent.session)
     ctx.planMode.set(agent, true)
-    expect(noticeTexts(agent.session)).toEqual(['The user switched this session to plan mode.'])
+    ctx.planMode.set(agent, false)
+    ctx.planMode.set(agent, true)
+    expect(ctx.planMode.set(agent, true)).toBe('noop')
+    expect(noticeTexts(agent.session)).toEqual([
+      'The user switched this session to plan mode.',
+      'The user switched this session back to the default mode.',
+      'The user switched this session to plan mode.',
+    ])
   })
 })
 
@@ -334,10 +353,11 @@ describe('the boundary flush', () => {
 
   it('removes the pre-step flush when the plugin fiber is disposed', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
     await mountProjectionSeam(ctx)
-    const fiber = await ctx.plugin(PlanModeController, PLAN_CONFIG)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const fiber = await ctx.use(PlanModeController, PLAN_CONFIG)
     const agent = await agentWithSession(ctx)
     openTurn(agent.session)
     ctx.planMode.set(agent, true)
@@ -366,18 +386,19 @@ describe('the boundary flush', () => {
     expect(noticeTexts(agent.session)).toEqual([])
   })
 
-  it('narrates nothing before the first request header (the section is the state statement)', async () => {
+  it('narrates a committed user selection before the first request header', async () => {
     const ctx = await setup()
     const agent = await agentWithSession(ctx)
+    openTurn(agent.session)
     ctx.planMode.set(agent, true)
     await boundary(ctx, agent, 'pre-step')
-    expect(noticeTexts(agent.session)).toEqual([])
+    expect(noticeTexts(agent.session)).toEqual(['The user switched this session to plan mode.'])
   })
 
-  it('narrates once when the flushed mode differs from what the last header told the model', async () => {
+  it('narrates a pending transition only once', async () => {
     const ctx = await setup()
     const agent = await agentWithSession(ctx)
-    header(agent.session)
+    openTurn(agent.session)
     ctx.planMode.set(agent, true)
     await boundary(ctx, agent, 'step-start')
     expect(noticeTexts(agent.session)).toEqual(['The user switched this session to plan mode.'])
@@ -395,16 +416,21 @@ describe('the boundary flush', () => {
     expect(noticeTexts(agent.session)).toEqual(['The user switched this session back to the default mode.'])
   })
 
-  it('stays silent when the header already reflects the flushed mode', async () => {
+  it('narrates re-entry even when the last request header was in plan mode', async () => {
     const ctx = await setup()
     const agent = await agentWithSession(ctx)
     agent.session.append('plan/mode', { active: true })
     header(agent.session)
-    agent.session.append('plan/mode', { active: false })
+    openTurn(agent.session)
+    ctx.planMode.set(agent, false)
+    await boundary(ctx, agent, 'step-start')
     ctx.planMode.set(agent, true)
     await boundary(ctx, agent, 'step-start')
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
-    expect(noticeTexts(agent.session)).toEqual([])
+    expect(noticeTexts(agent.session)).toEqual([
+      'The user switched this session back to the default mode.',
+      'The user switched this session to plan mode.',
+    ])
   })
 
 
@@ -453,18 +479,23 @@ describe('the boundary flush', () => {
 })
 
 describe('the soft layer', () => {
-  it('keeps the tool schemas identical across default and plan mode', async () => {
+  it('adds the exit schema with the first plan guidance and keeps it after leaving plan mode', async () => {
     const ctx = await setup()
     registerNamedTools(ctx, ['read', 'write'])
     const agent = await agentWithSession(ctx)
     const defaultAssembly = await assembleFor(ctx, agent)
-    expect(defaultAssembly.tools.map(tool => tool.name)).toEqual([EXIT_PLAN_MODE, 'read', 'write'])
+    expect(defaultAssembly.tools.map(tool => tool.name)).toEqual(['read', 'write'])
     expect(defaultAssembly.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
 
-    agent.session.append('plan/mode', { active: true })
+    expect(ctx.planMode.set(agent, true)).toBe('committed')
     const planAssembly = await assembleFor(ctx, agent)
-    expect(planAssembly.tools).toEqual(defaultAssembly.tools)
-    expect(planAssembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(TEST_PLAN_SECTION)
+    expect(planAssembly.tools.map(tool => tool.name)).toEqual([EXIT_PLAN_MODE, 'read', 'write'])
+    expect(planAssembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(`The following instructions apply only while plan mode is active.\n\n${TEST_PLAN_SECTION}`)
+
+    expect(ctx.planMode.set(agent, false)).toBe('committed')
+    const leftAssembly = await assembleFor(ctx, agent)
+    expect(leftAssembly.tools).toEqual(planAssembly.tools)
+    expect(leftAssembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(planAssembly.sections.find(section => section.name === 'plan:policy')?.text)
   })
 
   it('leaves an agent-less assembly untouched', async () => {
@@ -473,6 +504,7 @@ describe('the soft layer', () => {
     const assembly = await ctx.systemPrompt.assemble()
     expect(assembly.tools.map(tool => tool.name)).toEqual([EXIT_PLAN_MODE, 'read'])
     expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
+    expect(assembly.sections.find(section => section.name === 'plan:status')?.text).toBe('')
   })
 
   it('keeps the full toolset in plan mode and renders the configured mode section', async () => {
@@ -481,28 +513,18 @@ describe('the soft layer', () => {
     const agent = await agentWithSession(ctx, 'agent-1', { active: true })
     const assembly = await assembleFor(ctx, agent)
     expect(assembly.tools.map(tool => tool.name).sort()).toEqual([EXIT_PLAN_MODE, 'read', 'todo_write', 'write'])
-    expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(TEST_PLAN_SECTION)
+    expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(`The following instructions apply only while plan mode is active.\n\n${TEST_PLAN_SECTION}`)
   })
 
-  it('leaves foreign assemble additions alone (no assemble-layer filtering)', async () => {
-    // Plan guidance does not filter the registry or later assembly additions.
-    const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await mountProjectionSeam(ctx)
-    ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const final = await next()
-      final.tools = [...final.tools, { name: 'added-later', description: 'added after next()', parameters: {} }]
-      return final
-    })
-    await ctx.plugin(PlanModeController, PLAN_CONFIG)
-    registerNamedTools(ctx, ['read'])
+  it('keeps independently registered tools available across plan changes', async () => {
+    const ctx = await setup()
+    registerNamedTools(ctx, ['read', 'added-later'])
     const planning = await agentWithSession(ctx, 'planning', { active: true })
     expect((await assembleFor(ctx, planning)).tools.map(tool => tool.name))
-      .toEqual(['exit_plan_mode', 'read', 'added-later'])
+      .toEqual(['added-later', 'exit_plan_mode', 'read'])
     const defaulted = await agentWithSession(ctx, 'defaulted')
     expect((await assembleFor(ctx, defaulted)).tools.map(tool => tool.name))
-      .toEqual(['exit_plan_mode', 'read', 'added-later'])
+      .toEqual(['added-later', 'read'])
   })
 
   it('keeps run_code the only wire tool in plan mode under the registry PTC mode; the SDK gains the exit binding', async () => {
@@ -513,14 +535,15 @@ describe('the soft layer', () => {
 
       readonly language = 'typescript'
       readonly isolation = 'fake'
-      run(_request: PtcRunRequest): Promise<PtcRunResult> { return Promise.resolve({ logs: [] }) }
+      run(_request: PtcRunRequest): Promise<PtcRunResult> { return Promise.resolve({ output: [] }) }
     }
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime, { mode: 'ptc' })
-    await ctx.plugin(FakeRuntime)
     await mountProjectionSeam(ctx)
-    await ctx.plugin(PlanModeController, PLAN_CONFIG)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(PtcToolRegistry)
+    await ctx.use(FakeRuntime)
+    await ctx.use(PlanModeController, PLAN_CONFIG)
     registerNamedTools(ctx, ['read', 'write'])
     const agent = await agentWithSession(ctx, 'agent-1', { active: true })
     const assembly = await assembleFor(ctx, agent)
@@ -531,62 +554,43 @@ describe('the soft layer', () => {
     expectPlanPtcSdkBindings(sdk)
   })
 
-  it('keeps native wire schemas and the SDK in step under mode both', async () => {
+  it('includes the PTC exit binding from the first plan-mode entry', async () => {
     class FakeRuntime extends PtcRuntime {
       resolve(request: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest): import('@deepseek-ai/dsh-ptc-runtime').PtcRunSpec { return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 } }
 
       readonly language = 'typescript'
       readonly isolation = 'fake'
-      run(_request: PtcRunRequest): Promise<PtcRunResult> { return Promise.resolve({ logs: [] }) }
-    }
-    const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime, { mode: 'both' })
-    await ctx.plugin(FakeRuntime)
-    await mountProjectionSeam(ctx)
-    await ctx.plugin(PlanModeController, PLAN_CONFIG)
-    registerNamedTools(ctx, ['read', 'write'])
-    const agent = await agentWithSession(ctx, 'agent-1', { active: true })
-    const assembly = await assembleFor(ctx, agent)
-    // The stable registry contribution reaches both model interfaces: the exit tool
-    // is present on the wire AND in the SDK alongside the untouched toolset.
-    expect(assembly.tools.map(tool => tool.name).sort()).toEqual(['exit_plan_mode', 'read', 'run_code', 'write'])
-    const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expectPlanPtcSdkBindings(sdk)
-  })
-
-  it('keeps the PTC mode SDK byte-identical across mode switches', async () => {
-    class FakeRuntime extends PtcRuntime {
-      resolve(request: import('@deepseek-ai/dsh-ptc-runtime').PtcRunRequest): import('@deepseek-ai/dsh-ptc-runtime').PtcRunSpec { return { ...request, cwd: request.cwd ?? process.cwd(), timeoutMs: request.timeoutMs ?? 120_000 } }
-
-      readonly language = 'typescript'
-      readonly isolation = 'fake'
-      run(_request: PtcRunRequest): Promise<PtcRunResult> { return Promise.resolve({ logs: [] }) }
+      run(_request: PtcRunRequest): Promise<PtcRunResult> { return Promise.resolve({ output: [] }) }
     }
     const withPlanMode = new Context()
-    await withPlanMode.plugin(SystemPrompt)
-    await withPlanMode.plugin(ToolRuntime, { mode: 'ptc' })
-    await withPlanMode.plugin(FakeRuntime)
     await mountProjectionSeam(withPlanMode)
-    await withPlanMode.plugin(PlanModeController, PLAN_CONFIG)
+    await withPlanMode.use(SystemPrompt)
+    await withPlanMode.use(ToolRuntime)
+    await withPlanMode.use(PtcToolRegistry)
+    await withPlanMode.use(FakeRuntime)
+    await withPlanMode.use(PlanModeController, PLAN_CONFIG)
     registerNamedTools(withPlanMode, ['read', 'write'])
     const agent = await agentWithSession(withPlanMode)
     const defaultSdk = (await assembleFor(withPlanMode, agent)).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expectPlanPtcSdkBindings(defaultSdk)
-    agent.session.append('plan/mode', { active: true })
+    expect(defaultSdk).not.toContain('exit_plan_mode:')
+    expect(withPlanMode.planMode.set(agent, true)).toBe('committed')
     const planSdk = (await assembleFor(withPlanMode, agent)).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
-    expect(planSdk).toBe(defaultSdk)
+    expectPlanPtcSdkBindings(planSdk)
+    expect(withPlanMode.planMode.set(agent, false)).toBe('committed')
+    const leftSdk = (await assembleFor(withPlanMode, agent)).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    expect(leftSdk).toBe(planSdk)
 
-    // Loading the plan-mode plugin deliberately adds one stable binding compared
-    // with a deployment that does not compose plan mode at all.
     const bare = new Context()
-    await bare.plugin(SystemPrompt)
-    await bare.plugin(ToolRuntime, { mode: 'ptc' })
-    await bare.plugin(FakeRuntime)
+    await bare.use(PersistedSessionDataService)
+    await bare.use(SessionProjectionRegistry)
+    await bare.use(SystemPrompt)
+    await bare.use(ToolRuntime)
+    await bare.use(PtcToolRegistry)
+    await bare.use(FakeRuntime)
     registerNamedTools(bare, ['read', 'write'])
-    const bareSdk = (await bare.systemPrompt.assemble({ agent })).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
+    const bareSdk = (await assembleFor(bare, agent)).sections.find(section => section.name === 'tools:sdk')?.text ?? ''
     expect(bareSdk).not.toContain('exit_plan_mode:')
-    expect(defaultSdk).not.toBe(bareSdk)
+    expect(defaultSdk).toBe(bareSdk)
   })
 })
 
@@ -618,7 +622,7 @@ describe('/plan', () => {
     expect(bare.get('commands')).toBeUndefined()
 
     const ctx = await setup()
-    await ctx.plugin(CommandRuntime)
+    await ctx.use(CommandRuntime)
     // The `ctx.inject` child mounts asynchronously once `commands` resolves.
     await new Promise(resolve => setImmediate(resolve))
     const plainAgent = await agentWithSession(ctx, 'plain-plan-command')
@@ -660,7 +664,7 @@ describe('/plan', () => {
 
   it('leaves active plan mode, cancels a pending entry, and treats inactive exit as idempotent', async () => {
     const ctx = await setup()
-    await ctx.plugin(CommandRuntime)
+    await ctx.use(CommandRuntime)
     await new Promise(resolve => setImmediate(resolve))
     const signal = new AbortController().signal
 
@@ -698,7 +702,7 @@ describe('/plan', () => {
 
   it('idle sessions get the immediate-commit copy on both /plan and /plan off', async () => {
     const ctx = await setup()
-    await ctx.plugin(CommandRuntime)
+    await ctx.use(CommandRuntime)
     await new Promise(resolve => setImmediate(resolve))
     const signal = new AbortController().signal
     const agent = await agentWithSession(ctx, 'idle-plan-command')
@@ -712,7 +716,7 @@ describe('/plan', () => {
 
   it('steers mixed attachments with or without text and refuses them on /plan off', async () => {
     const ctx = await setup()
-    await ctx.plugin(CommandRuntime)
+    await ctx.use(CommandRuntime)
     await new Promise(resolve => setImmediate(resolve))
     let saved = 0
     const saveImage = (input: { mediaType: string }) => {
@@ -794,11 +798,12 @@ describe('/plan', () => {
 
   it('removes the contributed command when the plan-mode plugin is disposed', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(CommandRuntime)
     await mountProjectionSeam(ctx)
-    const fiber = await ctx.plugin(PlanModeController, PLAN_CONFIG)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(CommandRuntime)
+    const fiber = await ctx.use(PlanModeController, PLAN_CONFIG)
     await new Promise(resolve => setImmediate(resolve))
     const agent = await agentWithSession(ctx)
     expect(ctx.commands.list(agent).map(command => command.name)).toEqual(['plan'])
@@ -812,8 +817,7 @@ describe('/plan', () => {
 describe('exit_plan_mode', () => {
   async function setupWithReview(answer?: { selected: string[]; custom?: string }) {
     const ctx = await setup()
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(UserQuestionService)
+    await ctx.use(UserQuestionService)
     const asked: AskUserQuestionRequest[] = []
     if (answer !== undefined) {
       registerQuestionAnswerer(ctx, {
@@ -827,39 +831,139 @@ describe('exit_plan_mode', () => {
     return { ctx, agent, asked }
   }
 
-  function callExit(ctx: Context, agent: Agent | undefined, plan = '# The plan\n\ndo things') {
-    return ctx.tools.execute({
-      callId: ToolCallId(`call-exit-${++callCounter}`),
+  async function callExit(ctx: Context, agent: Agent, plan = '# The plan\n\ndo things') {
+    return executeToolFixture(ctx, {
+      agent,
+      toolStep: ToolStep.capture(ctx.tools, agent),
+      callId: brandString<ToolCallId>(`call-exit-${++callCounter}`),
       name: EXIT_PLAN_MODE,
       arguments: { plan },
       signal: new AbortController().signal,
-      ...agent ? { agent } : {},
     })
   }
 
   it('registers the tool with one required plan argument', async () => {
     const ctx = await setup()
-    const schema = ctx.tools.schemas().find(entry => entry.name === EXIT_PLAN_MODE)
+    const schema = ctx.tools.getAll().find(entry => entry.name === EXIT_PLAN_MODE)
     const parameters = schema?.parameters as { required?: string[]; properties?: Record<string, unknown> }
     expect(schema?.description).toMatch(/^Use only in plan mode\./)
     expect(Object.keys(parameters.properties ?? {})).toEqual(['plan'])
     expect(parameters.required).toEqual(['plan'])
   })
 
-  it('rejects an agent-less call', async () => {
+  it('rejects an Agent-less direct batch, whose unscoped view lists the exit tool', async () => {
     const ctx = await setup()
-    const result = await callExit(ctx, undefined)
+    const result = await executeModelToolFixture(ctx, {
+      callId: brandString<ToolCallId>(`call-exit-${++callCounter}`),
+      name: EXIT_PLAN_MODE,
+      arguments: { plan: '# The plan' },
+      signal: testToolSignal,
+    })
     expect(result.isError).toBe(true)
-    expect(result.content).toEqual([{ type: 'text', text: 'Error: exit_plan_mode requires a calling agent (no session to switch)' }])
+    expect(result.content).toEqual([{ type: 'text', text: `Error: ${EXIT_PLAN_MODE} requires a calling agent` }])
+    expect(result.error?.info).toEqual({ name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' })
   })
 
-  it('rejects a call outside plan mode while remaining advertised', async () => {
+  it('omits and rejects the exit tool before the Session enters plan mode', async () => {
     const ctx = await setup()
     const agent = await agentWithSession(ctx)
-    expect(ctx.tools.schemas().map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).not.toContain(EXIT_PLAN_MODE)
+    const result = await callExit(ctx, agent)
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([{ type: 'text', text: 'Error: unknown tool "exit_plan_mode"' }])
+  })
+
+  it('rejects a direct execution without a calling Agent', async () => {
+    const ctx = await setup()
+    const exit = ctx.tools.get(EXIT_PLAN_MODE)
+    expect(exit).toBeDefined()
+    expect(exit?.host).toBe('independent')
+    const exec: ToolRunContext = {
+      callId: brandString<ToolCallId>('direct-exit'), rootCallId: brandString<ToolCallId>('direct-exit'), name: EXIT_PLAN_MODE,
+      arguments: { plan: '# P' }, token: Symbol('direct-exit') as ToolExecutionToken, signal: testToolSignal,
+      deferContext() {}, concludeTurn() {},
+    }
+    await expect(exit?.execute({ plan: '# P' }, exec)).rejects.toMatchObject({
+      name: 'ToolContextUnavailableError',
+      code: 'TOOL_CONTEXT_UNAVAILABLE',
+      message: `${EXIT_PLAN_MODE} requires a calling agent`,
+    })
+  })
+
+  it('keeps the exit tool after leaving plan mode and rejects a call outside it', async () => {
+    const ctx = await setup()
+    const agent = await agentWithSession(ctx, 'left-plan', { active: true })
+    agent.session.append('plan/mode', { active: false })
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: exit_plan_mode is only available in plan mode' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_NOT_ACTIVE' })
+  })
+
+  it('admits the exit tool for a selected entry but rejects a call before the entry is logged', async () => {
+    const ctx = await setup()
+    const agent = await agentWithSession(ctx)
+    openTurn(agent.session)
+    ctx.planMode.set(agent, true)
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    const result = await callExit(ctx, agent)
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([{ type: 'text', text: 'Error: exit_plan_mode is only available in plan mode' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_NOT_ACTIVE' })
+  })
+
+  it('withdraws the exit tool when /plan off cancels a pending first entry', async () => {
+    const ctx = await setup()
+    const agent = await agentWithSession(ctx)
+    openTurn(agent.session)
+    expect(ctx.planMode.set(agent, true)).toBe('queued')
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    expect(ctx.planMode.set(agent, false)).toBe('cancelled')
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).not.toContain(EXIT_PLAN_MODE)
+    const result = await callExit(ctx, agent)
+    expect(result.content).toEqual([{ type: 'text', text: 'Error: unknown tool "exit_plan_mode"' }])
+  })
+
+  it('withdraws a pending first entry cancelled between turns', async () => {
+    const ctx = await setup()
+    const agent = await agentWithSession(ctx)
+    openTurn(agent.session)
+    expect(ctx.planMode.set(agent, true)).toBe('queued')
+    closeTurn(agent.session)
+    expect(ctx.planMode.set(agent, false)).toBe('cancelled')
+    expect((await assembleFor(ctx, agent)).tools.map(tool => tool.name)).not.toContain(EXIT_PLAN_MODE)
+  })
+
+  it.each([
+    ['resume', 'resume'],
+    ['fork', 'startup'],
+  ] as const)('restores the exit tool from the logged entry on %s', async (_label, source) => {
+    const ctx = await setup()
+    const left = await agentWithSession(ctx, 'restored-left', { logged: [true, false], source })
+    const leftAssembly = await assembleFor(ctx, left)
+    expect(leftAssembly.tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    expect(leftAssembly.sections.find(section => section.name === 'plan:policy')?.text).toContain(TEST_PLAN_SECTION)
+    expect(leftAssembly.sections.find(section => section.name === 'plan:status')?.text).toBe('Plan mode is inactive. The plan-mode instructions no longer apply.')
+    const never = await agentWithSession(ctx, 'restored-never', { logged: [false], source })
+    expect((await assembleFor(ctx, never)).tools.map(tool => tool.name)).not.toContain(EXIT_PLAN_MODE)
+  })
+
+  it('offers the exit tool to Agents that exist when the service loads', async () => {
+    const ctx = new Context()
+    await mountProjectionSeam(ctx)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const planning = await agentWithSession(ctx, 'loaded-planning', { active: true })
+    const left = await agentWithSession(ctx, 'loaded-left', { logged: [true, false] })
+    const never = await agentWithSession(ctx, 'loaded-never')
+    await ctx.use(PlanModeController, PLAN_CONFIG)
+    const planningAssembly = await assembleFor(ctx, planning)
+    expect(planningAssembly.tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    expect(planningAssembly.sections.find(section => section.name === 'plan:policy')?.text).toBe(`The following instructions apply only while plan mode is active.\n\n${TEST_PLAN_SECTION}`)
+    expect((await assembleFor(ctx, left)).tools.map(tool => tool.name)).toContain(EXIT_PLAN_MODE)
+    expect((await assembleFor(ctx, never)).tools.map(tool => tool.name)).not.toContain(EXIT_PLAN_MODE)
   })
 
   it('rejects an empty or heading-less plan before asking the reviewer', async () => {
@@ -867,7 +971,8 @@ describe('exit_plan_mode', () => {
     for (const plan of ['', 'do things']) {
       const result = await callExit(ctx, agent, plan)
       expect(result.isError).toBe(true)
-      expect(result.content).toEqual([{ type: 'text', text: 'Error: exit_plan_mode requires a non-empty markdown plan starting with a # heading' }])
+      expect(result.content).toEqual([{ type: 'text', text: 'Error: invalid arguments: exit_plan_mode requires a non-empty markdown plan starting with a # heading' }])
+      expect(result.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
     }
     expect(asked).toHaveLength(0)
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
@@ -879,6 +984,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: no user-questions channel is available to review the plan; ask the user to switch the session mode instead' }])
+    expect(result.error?.info).toEqual({ name: 'ToolContextUnavailableError', code: 'TOOL_CONTEXT_UNAVAILABLE' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -890,10 +996,9 @@ describe('exit_plan_mode', () => {
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
-  it('rejects review from a runtime-owned agent with consumer-neutral guidance', async () => {
+  it('rejects review from a subagent with consumer-neutral guidance', async () => {
     const ctx = await setup()
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(UserQuestionService)
+    await ctx.use(UserQuestionService)
     const ask = vi.fn(async () => ({ answers: [{ id: 'plan-review', selected: ['Approve'] }] }))
     registerQuestionAnswerer(ctx, { ask })
     const root = await agentWithSession(ctx, 'review-root')
@@ -939,17 +1044,19 @@ describe('exit_plan_mode', () => {
       async run(request: PtcRunRequest): Promise<PtcRunResult> {
         const exit = request.bindings[0]?.functions[EXIT_PLAN_MODE]
         if (exit === undefined) throw new Error('missing exit_plan_mode binding')
-        return { logs: [], value: await exit({ plan }) }
+        const resolved = await exit({ plan })
+        return { output: [], value: resolved instanceof PtcInspectableValue ? resolved.value : resolved }
       }
     }
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime, { mode: 'ptc' })
-    await ctx.plugin(ExitRuntime)
     await mountProjectionSeam(ctx)
-    await ctx.plugin(PlanModeController, PLAN_CONFIG)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(UserQuestionService)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(PtcToolRegistry)
+    await ctx.use(ExitRuntime)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PlanModeController, PLAN_CONFIG)
+    await ctx.use(UserQuestionService)
     const asked: AskUserQuestionRequest[] = []
     registerQuestionAnswerer(ctx, {
       ask: (request) => {
@@ -959,8 +1066,9 @@ describe('exit_plan_mode', () => {
     })
     const agent = await agentWithSession(ctx, 'ptc-exit', { active: true })
 
-    const result = await ctx.tools.execute({
-      callId: ToolCallId(`call-exit-${++callCounter}`),
+    const result = await executeModelToolFixture(ctx, {
+      toolStep: ToolStep.capture(ctx.tools, agent),
+      callId: brandString<ToolCallId>(`call-exit-${++callCounter}`),
       name: RUN_CODE_NAME,
       arguments: { code: `return await tools.${EXIT_PLAN_MODE}({ plan: ${JSON.stringify(plan)} })`, description: 'Submit the plan for review' },
       signal: new AbortController().signal,
@@ -982,22 +1090,24 @@ describe('exit_plan_mode', () => {
     expect(ctx.planMode.get(agent)).toEqual({ active: true, pending: false })
   })
 
-  it('an approved exit projects the next assembly before the boundary and never removes the tool', async () => {
+  it('an approved exit removes the guidance from the next proposed assembly and keeps the tool', async () => {
     const { ctx, agent } = await setupWithReview({ selected: ['Approve'] })
     const approved = await callExit(ctx, agent)
     expect(approved.isError).toBe(false)
     // Calls of the SAME assistant response were requested under the existing
-    // plan-shaped header. Pending state shapes only the proposed next
-    // assembly; the accepted boundary then commits the matching durable fold.
+    // plan-shaped header. Pending state shapes the proposed next assembly;
+    // the accepted boundary then commits the matching durable fold. The tool
+    // stays declared because the Session has entered plan mode.
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
-    const assembly = await ctx.systemPrompt.assemble({ agent })
+    const assembly = await assembleFor(ctx, agent)
     expect(assembly.tools.some(tool => tool.name === EXIT_PLAN_MODE)).toBe(true)
-    expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
+    expect(assembly.sections.find(section => section.name === 'plan:policy')?.text).toContain('Test plan mode instructions.')
+    expect(assembly.sections.find(section => section.name === 'plan:status')?.text).toBe('Plan mode is inactive. The plan-mode instructions no longer apply.')
     await boundary(ctx, agent, 'step-start')
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(false)
-    const afterExit = await ctx.systemPrompt.assemble({ agent })
+    const afterExit = await assembleFor(ctx, agent)
     expect(afterExit.tools).toEqual(assembly.tools)
-    expect(afterExit.sections.find(section => section.name === 'plan:policy')?.text).toBe('')
+    expect(afterExit.sections.find(section => section.name === 'plan:policy')?.text).toContain(TEST_PLAN_SECTION)
   })
 
   it('the exit flush narrates nothing — the tool result is the narration', async () => {
@@ -1014,6 +1124,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; their feedback: consider the resume path' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1022,6 +1133,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; revise the plan and present it again.' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
   })
 
   it('a custom-text-only answer is feedback, never consent', async () => {
@@ -1029,6 +1141,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; their feedback: add tests first' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1037,6 +1150,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; revise the plan and present it again.' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1045,6 +1159,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; their feedback: change the tests' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1059,6 +1174,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; revise the plan and present it again.' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1068,6 +1184,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: The user chose to keep planning; revise the plan and present it again.' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVISION_REQUESTED' })
   })
 
   it('declares the plan-review presentation intent naming its approve option', async () => {
@@ -1080,7 +1197,7 @@ describe('exit_plan_mode', () => {
     expect(question?.options?.map(option => option.label)).toContain(question?.intent?.approve)
   })
 
-  it('reads a dismissed review as the user taking the turn back, not as a failure', async () => {
+  it('reads a dismissed review as the user taking the turn back: a turn-concluding success, not a failure', async () => {
     const { ctx, agent } = await setupWithReview()
     registerQuestionAnswerer(ctx, {
       ask: () => Promise.reject(Object.assign(
@@ -1089,8 +1206,9 @@ describe('exit_plan_mode', () => {
       )),
     })
     const result = await callExit(ctx, agent)
-    expect(result.isError).toBe(true)
-    expect(result.content).toEqual([{ type: 'text', text: 'Error: The user dismissed the plan review to speak instead; stay in plan mode, stop here, and wait for their message.' }])
+    expect(result.isError).toBe(false)
+    expect(result.concludesTurn).toBe(true)
+    expect(result.content).toEqual([{ type: 'text', text: 'The user dismissed the plan review to reply in their own words; plan mode remains active.' }])
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1109,8 +1227,9 @@ describe('exit_plan_mode', () => {
   it('forwards the execution abort signal to the review question', async () => {
     const { ctx, agent, asked } = await setupWithReview({ selected: ['Approve'] })
     const controller = new AbortController()
-    const result = await ctx.tools.execute({
-      callId: ToolCallId(`call-exit-${++callCounter}`),
+    const result = await executeToolFixture(ctx, {
+      toolStep: ToolStep.capture(ctx.tools, agent),
+      callId: brandString<ToolCallId>(`call-exit-${++callCounter}`),
       name: EXIT_PLAN_MODE,
       arguments: { plan: '# P' },
       agent,
@@ -1122,12 +1241,12 @@ describe('exit_plan_mode', () => {
 
   it('fails the call when the plugin is disposed while the review awaits (no phantom exit)', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
     await mountProjectionSeam(ctx)
-    const fiber = await ctx.plugin(PlanModeController, PLAN_CONFIG)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(UserQuestionService)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const fiber = await ctx.use(PlanModeController, PLAN_CONFIG)
+    await ctx.use(UserQuestionService)
     let answer!: (value: { answers: { id: string; selected: string[] }[] }) => void
     registerQuestionAnswerer(ctx, {
       ask: () => new Promise((resolve) => { answer = resolve }),
@@ -1143,6 +1262,7 @@ describe('exit_plan_mode', () => {
     const result = await pending
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: the plan-mode service was reloaded while the plan was under review; present the plan again' }])
+    expect(result.error?.info).toEqual({ name: 'PlanModeError', code: 'PLAN_REVIEW_INTERRUPTED' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1152,6 +1272,7 @@ describe('exit_plan_mode', () => {
     const result = await callExit(ctx, agent)
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: review aborted' }])
+    expect(result.error?.info).toEqual({ name: 'UserQuestionError', code: 'PROVIDER_ERROR' })
     expect(foldPlanMode(agent.session.snapshotEvents())).toBe(true)
   })
 
@@ -1185,24 +1306,37 @@ describe('exit_plan_mode', () => {
 })
 
 describe('HMR disposal', () => {
-  it('unregisters the service, listeners, prompt section, and stable exit tool with the plugin fiber', async () => {
+  it('unregisters the service, listeners, prompt section, and exit tool with the plugin fiber', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
     await mountProjectionSeam(ctx)
-    const fiber = await ctx.plugin(PlanModeController, PLAN_CONFIG)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    const fiber = await ctx.use(PlanModeController, PLAN_CONFIG)
     const agent = await agentWithSession(ctx, 'disposed-recovery')
     openTurn(agent.session)
     ctx.planMode.set(agent, true)
     expect(ctx.get('planMode')).toBeInstanceOf(PlanModeController)
     expect(ctx.tools.get(EXIT_PLAN_MODE)).toBeDefined()
-    expect((await ctx.systemPrompt.assemble()).sections.map(section => section.name)).toContain('plan:policy')
+    const admitted = await ctx.systemPrompt.assemble({ agent, session: agent.session })
+    expect(admitted.sections.map(section => section.name)).toContain('plan:policy')
+    for (const message of admittedMessages(admitted)) {
+      agent.session.append('system/message', { turn: 1, step: 1, message }, { surfaceOp: 'append' })
+    }
 
     await fiber.dispose()
     expect(ctx.get('planMode')).toBeUndefined()
     expect(ctx.tools.get(EXIT_PLAN_MODE)).toBeUndefined()
-    expect((await ctx.systemPrompt.assemble()).sections.map(section => section.name)).not.toContain('plan:policy')
+    expect((await ctx.systemPrompt.assemble()).sections.find(section => section.name === 'plan:policy')).toBeUndefined()
+    const retirement = await ctx.systemPrompt.assemble({ agent, session: agent.session })
+    expect(retirement.sections.find(section => section.name === 'plan:policy')).toMatchObject({ retire: true, text: 'Plan mode is no longer available. Its instructions no longer apply.' })
+    expect(admittedMessages(retirement).flatMap(message => message.source.sections ?? []))
+      .toContainEqual(expect.objectContaining({ name: 'plan:policy', state: 'retired' }))
     await boundary(ctx, agent, 'step-start')
     expect(agent.session.snapshotEvents().some(event => event.type === 'plan/mode')).toBe(false)
   })
 })
+
+function admittedMessages(assembly: import('@deepseek-ai/dsh-system-prompt').PromptAssembly) {
+  return assembly.systemUpdates(false).map(update => update.message)
+}

@@ -3,44 +3,44 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write packages/client/ui-subagent/README.md
 /:
-  en: ff1b1fbd0d7f629b
-  zh: c68a59640e73c0ce
+  en: 49ee66424b5c8618
+  zh: 4441c8abb6dc84d3
 /deepseek-ai-dsh-client-ui-subagent:
   en: 930db612ece65ad4
   zh: ad7e9d9afb4545ac
 /deepseek-ai-dsh-client-ui-subagent/summary:
-  en: 50f267d55833a683
-  zh: 89d6b827576baa8b
+  en: bf25f4c1e4529221
+  zh: f47270149bb0466f
 /deepseek-ai-dsh-client-ui-subagent/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-client-ui-subagent/use-this-package:
-  en: 06f6bac3153361f5
-  zh: e8b23941cbd16036
+  en: 28b08cd4d664acac
+  zh: 7ecaabb955fa83d9
 /deepseek-ai-dsh-client-ui-subagent/use-this-package/browsing-the-tree:
-  en: 3508631091820123
-  zh: ec7da9e5bedb22ba
+  en: 25ed2f9dcc3bfedd
+  zh: b7390b5e24bc7e77
 /deepseek-ai-dsh-client-ui-subagent/use-this-package/continuing-a-conversation:
-  en: 876e7152c8b9c4a6
-  zh: f89f5e2a812e8451
+  en: 9bfb3879425d2504
+  zh: 023dfa9f475afee8
 /deepseek-ai-dsh-client-ui-subagent/use-this-package/the-reference-source:
   en: 6a5f91b7dfcefafe
   zh: 2d11441952cfea53
 /deepseek-ai-dsh-client-ui-subagent/understand-the-implementation:
-  en: 8dc3c556cd57bdd8
-  zh: f5c86a690bba7f7d
+  en: c158f12dcaed87b7
+  zh: e5d315e7b1fb4fa9
 /deepseek-ai-dsh-client-ui-subagent/understand-the-implementation/catalog-derivation:
-  en: 5e1c83ef8eb26c52
-  zh: f5be8f1e78c74859
+  en: 185e4b7d349c34c0
+  zh: f57fb46b4c02ae18
 /deepseek-ai-dsh-client-ui-subagent/understand-the-implementation/duration-completion-and-tokens:
-  en: b817e9907392f59c
-  zh: e42feb97d572a989
+  en: 88ac879a43f1a8d7
+  zh: f62c7b02e3658507
 /deepseek-ai-dsh-client-ui-subagent/understand-the-implementation/composer-election:
-  en: 1c15af4dd7c0b791
-  zh: f789737ab4dd8cb2
+  en: b56cfe4a6bc89088
+  zh: c0d15e2b96df11ae
 /deepseek-ai-dsh-client-ui-subagent/further-exploration:
-  en: 3b9b3cb4ad8f65f6
-  zh: 63a2c10a4613cca1
+  en: d7a5a34fdcc42857
+  zh: d62e5f85593d8b43
 /deepseek-ai-dsh-client-ui-subagent/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -57,8 +57,8 @@
   en: de2762a99572475f
   zh: 9b41107ad14ebf8a
 /deepseek-ai-dsh-client-ui-subagent/known-limitations-and-deferred-work:
-  en: ee310ff3cd487639
-  zh: 23793aa1c28a23af
+  en: de28efa7934ae6aa
+  zh: 5f3f682c10c1ce4c
 /deepseek-ai-dsh-client-ui-subagent/known-limitations-and-deferred-work/dev-note:
-  en: 3dd148cecbb1a4df
-  zh: 626cc5ed9f65c72a
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

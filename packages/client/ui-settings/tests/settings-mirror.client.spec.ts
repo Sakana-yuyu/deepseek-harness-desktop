@@ -85,22 +85,16 @@ describe('SettingsDescribeMirror', () => {
     expect(describeCall).toHaveBeenCalledTimes(2)
   })
 
-  it('treats ensure as a no-op once ready', async () => {
+  it('reuses a ready view unless the caller requests a fresh Host answer', async () => {
     const describeCall = vi.fn().mockResolvedValue(described([view('theme', 1)]))
     const mirror = new SettingsDescribeMirror(ctxWith(describeCall))
     await mirror.ensure()
-    await mirror.ensure()
-    await mirror.ensure()
+    await mirror.ensure({})
+    await mirror.ensure({ refresh: false })
     expect(describeCall).toHaveBeenCalledTimes(1)
-  })
-
-  it('memory persistence is terminally unavailable and never touches the wire', async () => {
-    const describeCall = vi.fn()
-    const mirror = new SettingsDescribeMirror(ctxWith(describeCall), 'memory')
-    await mirror.ensure()
-    await mirror.load()
-    expect(mirror.getSnapshot()).toEqual({ status: 'unavailable', view: undefined, error: null })
-    expect(describeCall).not.toHaveBeenCalled()
+    describeCall.mockResolvedValueOnce(described([view('theme', 2)]))
+    await mirror.ensure({ refresh: true })
+    expect(mirror.namespace('theme')?.revision).toBe(2)
   })
 
   it('acceptView folds one write answer into the held view without a wire read', async () => {

@@ -1,5 +1,6 @@
 /** Full `globalThis.fetch` capture that publishes without delaying response delivery. */
 
+import { randomUUID } from 'node:crypto'
 import type { InspectorJsonValue } from '../../shared/json.ts'
 import type { InspectorPublisher } from '../../shared/bridge/publisher.ts'
 import { FETCH_TOPICS } from '../../shared/bridge/messages/network.ts'
@@ -14,6 +15,15 @@ export interface FetchCaptureOptions {
   readonly maxChunkBytes: number
 }
 
+/**
+ * Keeps each wrapper-created Request reachable while the caller's response body stream is reachable.
+ * Node's fetch forwards the caller's abort signal only while that Request is reachable. The capture
+ * clone shares one source with the caller's body stream and keeps that stream reachable while capture
+ * reads. Entries are set after `response.clone()`, which replaces `response.body`. The map is
+ * module-level so that responses obtained before `stop()` keep their Request reachable afterwards.
+ */
+const requestsByBody = new WeakMap<ReadableStream<Uint8Array>, Request>()
+
 interface CaptureOutcome {
   readonly capturedBytes: number
   readonly truncated: boolean
@@ -22,7 +32,10 @@ interface CaptureOutcome {
 
 /** Active global fetch wrapper. */
 export interface FetchObserver {
-  /** Restore the prior fetch implementation, cancel clone readers, and await their settlement. */
+  /**
+   * Restore the prior fetch implementation, cancel clone readers, and await their settlement.
+   * A reference to the wrapper retained by a caller publishes nothing afterwards and calls the prior implementation.
+   */
   stop(): Promise<void>
 }
 
@@ -45,6 +58,8 @@ export function installFetchObserver(
 
   const controller = new AbortController()
   const pending = new Set<Promise<void>>()
+  // The Worker retains records across observers of one source, so each observer numbers requests under its own id.
+  const observerId = randomUUID()
   let nextRequestId = 0
 
   const track = (promise: Promise<void>): void => {
@@ -56,8 +71,10 @@ export function installFetchObserver(
   }
 
   const observedFetch: typeof fetch = async (input, init) => {
+    // A caller that kept this wrapper past `stop()` reaches the original fetch unobserved.
+    if (controller.signal.aborted) return original.call(globalThis, input, init)
     const request = new Request(input, init)
-    const requestId = `fetch-${++nextRequestId}`
+    const requestId = `fetch-${observerId}-${++nextRequestId}`
     publisher.publish('fetch/start', {
       requestId,
       url: request.url,
@@ -135,6 +152,7 @@ export function installFetchObserver(
         responseCaptureError: renderError(error),
       })
     }
+    if (response.body !== null) requestsByBody.set(response.body, request)
     return response
   }
 

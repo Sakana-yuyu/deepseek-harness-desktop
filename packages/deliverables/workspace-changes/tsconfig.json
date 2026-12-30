@@ -21,6 +21,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../core/tools"
     },
     {
@@ -28,6 +31,15 @@
     },
     {
       "path": "../../util/home-paths"
+    },
+    {
+      "path": "../../fs/fs"
+    },
+    {
+      "path": "../../session/working-directory"
+    },
+    {
+      "path": "../../util/text-detection"
     }
   ]
 }

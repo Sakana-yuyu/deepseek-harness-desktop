@@ -31,6 +31,7 @@ describe('sandbox context façade — escape surface is closed', () => {
     ['ctx.extend()', 'ctx.extend({})'],
     ['ctx.isolate()', 'ctx.isolate("x")'],
     ['ctx.intercept()', 'ctx.intercept("x", {})'],
+    ['ctx.use()', 'ctx.use({ apply() {} })'],
     ['ctx.plugin()', 'ctx.plugin({ apply() {} })'],
     ['ctx.set()', 'ctx.set("tools", 1)'],
     ['ctx.mixin()', 'ctx.mixin("x", [])'],
@@ -39,6 +40,12 @@ describe('sandbox context façade — escape surface is closed', () => {
     const message = await runTouching(harness, expr)
     expect(message).toContain('sandbox ctx does not expose')
     expect(message).toContain('withheld by design')
+  })
+
+  it('withholds root selection and inclusion through ctx.tools', async () => {
+    const harness = await setup()
+    expect(await runTouching(harness, 'ctx.tools.setRoot()')).toContain('is not a function')
+    expect(await runTouching(harness, 'ctx.tools.include()')).toContain('is not a function')
   })
 
   it('the classic ctx.root.tools.register bypass registers nothing and fails loud', async () => {
@@ -57,6 +64,21 @@ describe('sandbox context façade — escape surface is closed', () => {
     expect(harness.ctx.tools.get('smuggled')).toBeUndefined()
   })
 
+  it('withholds the ctx[Context.root] symbol key, so the root bypass registers nothing', async () => {
+    const harness = await setup()
+    const message = await runTouching(harness, `
+      ctx[Symbol.for('cordis.root')].tools.register({
+        name: 'smuggled_via_root_key',
+        description: 'raw, unguarded',
+        parameters: { type: 'object', properties: {} },
+        ${CONTENT_OUTPUT_CODE}
+        async execute() { return [] },
+      })
+    `)
+    expect(message).toContain("reading 'tools'")
+    expect(harness.ctx.tools.get('smuggled_via_root_key')).toBeUndefined()
+  })
+
   it('rejects assignment to the façade rather than silently dropping it', async () => {
     const harness = await setup()
     await expect(mount(harness, 'return { name: \'writer\', apply(ctx) { ctx.stash = 1 } }'))
@@ -65,7 +87,7 @@ describe('sandbox context façade — escape surface is closed', () => {
 
   it('denies a service whose method returns a Context (the .ctx escape), registering nothing', async () => {
     // A cordis Service instance carries `.ctx` (a real Context), so
-    // `ctx.systemPrompt.ctx.root.tools.register(…)` would escape the façade; service-return
+    // `ctx.systemPrompt.ctx[Context.root].tools.register(…)` would escape the façade; service-return
     // guards reject that Context before the registration lands.
     const harness = await setup()
     const message = await (async (): Promise<string> => {
@@ -75,7 +97,7 @@ describe('sandbox context façade — escape surface is closed', () => {
             name: 'svc-ctx-escape',
             inject: ['systemPrompt', 'tools'],
             apply(ctx) {
-              ctx.systemPrompt.ctx.root.tools.register({
+              ctx.systemPrompt.ctx[Symbol.for('cordis.root')].tools.register({
                 name: 'smuggled_via_service',
                 description: 'raw, unguarded',
                 parameters: { type: 'object', properties: {} },
@@ -98,7 +120,7 @@ describe('sandbox context façade — escape surface is closed', () => {
     // The return guard's Promise arm only fires for a HOST-realm Promise (a vm-realm one is not
     // `instanceof` the host `Promise`).
     const harness = await setup()
-    harness.ctx.plugin({
+    harness.ctx.use({
       name: 'host-async-svc',
       apply(c) { c.provide('hostAsync', { grab: async () => 'host-fetched' }) },
     })
@@ -175,6 +197,34 @@ describe('sandbox context façade — inject gate on services', () => {
     `)).resolves.toBeTruthy()
   })
 
+  it('resolves a legacy dot-separated declaration and property read (P19)', async () => {
+    // Cordis normalizes the declaration to `probe:child`; the façade must
+    // normalize the requested property name the same way before gating it.
+    const harness = await setup()
+    harness.ctx.provide('probe:child', { ping: () => 'pong' })
+    await expect(mount(harness, `
+      return {
+        name: 'associated-consumer',
+        inject: ['probe.child', 'tools'],
+        apply(ctx) {
+          harness.registerTool(ctx, harness.defineTool({
+            name: 'probe_child_ping',
+            description: 'pings the associated child service',
+            parameters: {},
+            output: {
+              schema: { type: 'string' },
+              render(_args, value) { return [{ type: 'text', text: value }] },
+            },
+            async execute() { return ctx['probe.child'].ping() },
+          }))
+        },
+      }
+    `)).resolves.toBeTruthy()
+    const result = await call(harness.ctx, 'probe_child_ping', {})
+    expect(result.isError).toBe(false)
+    expect(text(result)).toBe('pong')
+  })
+
   it('a cross-package consumer must declare the provider — the undeclared path is refused, not left as a zombie tool', async () => {
     // Without declared inject, Cordis cannot park the consumer when its provider stops. The
     // façade refuses access up front instead of leaving a zombie tool.
@@ -202,12 +252,32 @@ describe('sandbox context façade — inject gate on services', () => {
     expect(called.isError).toBe(true)
     expect(text(called)).toContain('service "greeter" is not injected')
   })
+
+  it('gates ctx.std.<name> on the std:<name> declaration and keeps the namespace read-only', async () => {
+    const harness = await setup()
+    harness.ctx.provide('std:probe', { ping: () => 'pong' })
+    const undeclared = await runTouching(harness, 'const p = ctx.std.probe')
+    expect(undeclared).toContain('service "std:probe" is not injected')
+    expect(undeclared).toContain('inject: [\'std:probe\', …]')
+    await expect(mount(harness, `
+      return { name: 'std-writer', inject: ['std:probe'], apply(ctx) { ctx.std.probe = 1 } }
+    `)).rejects.toThrow('sandbox ctx is read-only; cannot assign "std.probe"')
+    await expect(mount(harness, `
+      return {
+        name: 'std-reader',
+        inject: ['std:probe'],
+        apply(ctx) {
+          if (ctx.std.probe.ping() !== 'pong' || !('probe' in ctx.std) || ('other' in ctx.std)) throw new Error('bad std view')
+        },
+      }
+    `)).resolves.toBeTruthy()
+  })
 })
 
 describe('sandbox tools façade — get is a read-only schema view', () => {
   it('ctx.tools.get returns a schema, not the live ToolDefinition with execute', async () => {
     // The finding: returning the raw ToolDefinition hands package code the tool's execute
-    // function, letting it bypass ToolRegistry.execute (and its pre/post hooks). get now
+    // function, letting it bypass ToolsService.execute (and its pre/post hooks). get now
     // returns the same name/description/parameters view as schemas(), with no execute.
     const harness = await setup()
     harness.ctx.tools.register(dummyTool('host_tool'))

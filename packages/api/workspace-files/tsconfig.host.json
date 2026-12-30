@@ -6,11 +6,17 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
+    "src/desktop-files.ts",
     "src/index.ts",
     "src/types.ts",
-    "src/changes.ts"
+    "src/changes.ts",
+    "src/descent.ts",
+    "src/search.ts",
+    "src/scope-auth.ts"
   ],
   "references": [
+    { "path": "../../session-query/session-query" },
+    { "path": "../../util/native-command" },
     {
       "path": "../../../vendor/cordis"
     },
@@ -19,6 +25,9 @@
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../fs/fs"
@@ -34,6 +43,24 @@
     },
     {
       "path": "../../util/deque"
+    },
+    {
+      "path": "../../session/session-projection"
+    },
+    {
+      "path": "../../session/working-directory"
+    },
+    {
+      "path": "../../util/ripgrep"
+    },
+    {
+      "path": "../../subprocess/subprocess"
+    },
+    {
+      "path": "../../fs/fs-exec-host"
+    },
+    {
+      "path": "../../experimental/exec-host"
     }
   ]
 }

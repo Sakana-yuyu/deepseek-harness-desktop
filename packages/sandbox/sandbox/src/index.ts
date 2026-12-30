@@ -6,11 +6,14 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 
 export {
+  ESCALATION_SCHEMA_FIELDS,
   ESCALATION_TARGETS,
+  SANDBOX_ESCALATION_ERROR_CODES,
+  SandboxEscalationError,
   WIDER_MODES,
   approveEscalation,
   escalationHintMarker,
@@ -18,19 +21,34 @@ export {
   sandboxPermissionsDescription,
   validateEscalationArgs,
 } from './escalation.ts'
-export type { EscalationApproval, EscalationApprover, EscalationOutcome, EscalationRequest } from './escalation.ts'
-export { canonicalPath, writableRoots } from './roots.ts'
+export type {
+  EscalationApproval,
+  EscalationApprover,
+  EscalationHost,
+  EscalationOutcome,
+  EscalationRequest,
+  EscalationSchemaFields,
+  SandboxEscalationErrorCode,
+} from './escalation.ts'
+export { canonicalPath, workspaceWritableRoots, writableRoots, SandboxInvalidRootError } from './roots.ts'
+export { remoteSandboxPolicy } from './remote-policy.ts'
 
 /**
  * File-effect policy for confined processes. `read-only` permits only required
- * sinks such as `/dev/null`; `workspace-write` also permits the workspace and a
- * backend-defined temp area; `danger-full-access` bypasses confinement. Network
+ * sinks such as `/dev/null`; `workspace-write` also permits the workspace,
+ * explicit extra roots where supported, and backend-defined temp areas; `danger-full-access` bypasses confinement. Network
  * and process visibility are outside this vocabulary.
  */
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
 
 /** A confining (non-`danger-full-access`) mode — the modes a {@link SandboxPolicy} can carry. */
 export type ConfinedSandboxMode = Exclude<SandboxMode, 'danger-full-access'>
+
+/** Every built-in confinement runner identity a provider can select. */
+export const SANDBOX_RUNNERS = ['bwrap', 'landlock', 'seatbelt', 'windows-acl'] as const
+
+/** Confinement runner a provider selects. */
+export type SandboxRunner = typeof SANDBOX_RUNNERS[number]
 
 /**
  * The complete file-effect policy resolved for one capability call. The root
@@ -42,6 +60,14 @@ export interface SandboxExecutionPolicy {
   mode: SandboxMode
   /** Absolute root directory `workspace-write` may write under. */
   workspaceRoot: string
+  /**
+   * Extra physical absolute directories `workspace-write` may also write under.
+   * Absence means none. The enforcing host rejects missing, non-directory, and
+   * symlinked entries on each call. Remote paths are checked on the remote host.
+   * Windows process confinement ignores these; harness filesystem operations honor them.
+   * These grant nothing under `read-only` or `danger-full-access`.
+   */
+  additionalWritableRoots?: readonly string[]
   /**
    * Opaque identity of the calling session (the branded `dsh-session`
    * SessionId). Backends key per-session state off it (e.g. windows-acl gives
@@ -58,6 +84,14 @@ export interface SandboxExecutionPolicy {
  * an absolute boundary must not treat it as `full`.
  */
 export type SandboxEnforcement = 'full' | 'partial'
+
+/** How completely one provider's selected backend enforces a confined policy. */
+export interface SandboxBackendDescription {
+  /** Selected runner identity. */
+  readonly runner: SandboxRunner
+  /** Enforcement completeness of the selected runner. */
+  readonly enforcement: SandboxEnforcement
+}
 
 /**
  * What one confined execution is allowed to touch — carried PER CALL, not
@@ -144,6 +178,38 @@ export class SandboxUnavailableError extends HarnessError {
   }
 }
 
+/**
+ * Every {@link SandboxPreparationError} code:
+ * - `SANDBOX_PREPARATION_FAILED` — the provider could not set up host state the confined process needs, such as a
+ *   Windows ACL grant or a private temp directory; `cause` holds the platform failure.
+ * - `SANDBOX_INVALID_TEMP_ROOT` — the host temp root lies inside the workspace, so a private temp directory would
+ *   inherit the workspace grant; move the temp root or the workspace.
+ */
+export const SANDBOX_PREPARATION_ERROR_CODES = ['SANDBOX_PREPARATION_FAILED', 'SANDBOX_INVALID_TEMP_ROOT'] as const
+
+/** One code from {@link SANDBOX_PREPARATION_ERROR_CODES}. */
+export type SandboxPreparationErrorCode = typeof SANDBOX_PREPARATION_ERROR_CODES[number]
+
+/**
+ * Thrown by {@link SandboxProvider.confine} when host preparation for an
+ * enforceable mode fails. The provider rolls back what it prepared before
+ * throwing, and the command never runs.
+ */
+export class SandboxPreparationError extends HarnessError {
+  override readonly code: SandboxPreparationErrorCode
+
+  /**
+   * @param message - names the preparation step and the safe next step.
+   * @param code - the failure class consumers route on.
+   * @param options - the platform failure, or an `AggregateError` with the cleanup failures, as `cause`.
+   */
+  constructor(message: string, code: SandboxPreparationErrorCode, options?: ErrorOptions) {
+    super(message, code, options)
+    this.name = 'SandboxPreparationError'
+    this.code = code
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     sandbox: SandboxProvider
@@ -175,6 +241,19 @@ export abstract class SandboxProvider extends Service {
    *   the selected backend achieves for it.
    */
   abstract confine(argv: readonly string[], policy: SandboxPolicy, signal?: AbortSignal): Promise<ConfinedArgv>
+
+  /**
+   * Report a backend already selected or deterministically known without probing.
+   * Reporting consumers use this fact; it wraps no argv, prepares no state, and starts no probe.
+   * @param signal - checks cancellation before returning the current description.
+   * @returns the selected runner and enforcement, or `undefined` until selection is known.
+   */
+  describe(signal?: AbortSignal): Promise<SandboxBackendDescription | undefined> {
+    return Promise.resolve().then(() => {
+      signal?.throwIfAborted()
+      return undefined
+    })
+  }
 }
 
 export default SandboxProvider

@@ -1,0 +1,49 @@
+- dialog "设置":
+  - text: 设置
+  - navigation:
+    - button "通用设置"
+    - button "模型"
+    - button "会话模式"
+    - button "远程连接"
+  - button "打开配置文件"
+  - button "关闭"
+  - heading "模型" [level=2]
+  - paragraph: 填入各提供商的 API 密钥即可使用其模型。
+  - list:
+    - listitem:
+      - text: minimax-cn
+      - img "API 密钥已配置"
+      - button "编辑 minimax-cn": 编辑
+      - button "删除 minimax-cn": 删除
+    - listitem:
+      - text: Acme 网关 acme-gateway 自定义
+      - button "删除 Acme 网关 (acme-gateway)": 删除
+      - text: API 密钥
+      - textbox "API 密钥":
+        - /placeholder: 输入 API 密钥
+      - region "模型":
+        - button "模型" [expanded]
+        - text: 已自定义
+        - button "恢复默认"
+        - button "获取可用模型"
+        - text: order-second
+        - button "模型选项 1"
+        - button "删除模型 1"
+        - text: order-third
+        - button "模型选项 2"
+        - button "删除模型 2"
+        - text: acme-large
+        - button "模型选项 3"
+        - button "删除模型 3"
+        - button "添加模型"
+      - region "高级设置":
+        - button "高级设置"
+      - button "取消"
+      - button "保存"
+  - button "添加模型提供商"
+  - region "辅助模型":
+    - heading "辅助模型" [level=3]
+    - paragraph: 辅助模型用于生成会话标题、自动审查等任务。你可以在对应插件的设置里为某项任务单独选模型。
+    - text: 默认辅助模型
+    - button "默认辅助模型": 自动
+    - button "默认辅助模型 · 推理等级" [disabled]: 默认

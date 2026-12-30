@@ -1,5 +1,5 @@
 /** Controlled conversion completions pin shared cancellation, freshness, and bounded binary reuse. */
-import type { OfficeToPdfGeneration } from '@deepseek-ai/dsh-office-to-pdf/types'
+import type { OfficeKitGeneration } from '@deepseek-ai/dsh-office-kit/types'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import { expect, it, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -8,13 +8,17 @@ import type { ReadOfficeDocument } from '../src/client/office/cache.ts'
 import { OfficePreviewCache } from '../src/client/office/cache.ts'
 
 const file = { sessionId: 's1' as SessionId, path: 'report.docx' }
-const result = (version = 'v1', text = 'pdf!', generation = 'renderer'): Awaited<ReturnType<ReadOfficeDocument>> => ({
-  ok: true, value: { absolutePath: '/report.docx', version, offset: 0, eof: true, missingFonts: [], data: new TextEncoder().encode(text), generation: (generation as OfficeToPdfGeneration) },
+const result = (
+  version = 'v1', text = 'pdf!', generation = 'renderer', absolutePath = '/report.docx',
+): Awaited<ReturnType<ReadOfficeDocument>> => ({
+  ok: true,
+  value: { absolutePath, version, offset: 0, eof: true, missingFonts: [], data: new Blob([text]),
+    generation: (generation as OfficeKitGeneration) },
 })
 function harness(entries = 2, bytes = 32, pending = 8, readers = 32) {
   const stat = vi.fn().mockResolvedValue({ ok: true, value: { absolutePath: '/report.docx', version: 'v1' } })
   const convert = vi.fn<import('../src/client/office/cache.ts').ReadOfficeBytes>().mockResolvedValue(result())
-  const generation = vi.fn().mockResolvedValue({ ok: true, value: ('renderer' as OfficeToPdfGeneration) })
+  const generation = vi.fn().mockResolvedValue({ ok: true, value: ('renderer' as OfficeKitGeneration) })
   const cache = new OfficePreviewCache(stat, convert, entries, bytes, pending, readers, generation, () => new Error('busy'))
   return { stat, convert, cache, generation, read: (signal = new AbortController().signal) => cache.read(file, signal) }
 }
@@ -107,7 +111,7 @@ it('reuses the borrowed binary PDF at the exact byte budget without copying', as
     expect(cached).toBe(converted)
     if (!cached.ok || !converted.ok) throw new Error('Expected PDF bytes')
     expect(cached.value.data).toBe(converted.value.data)
-    expect(cached.value.data.byteLength).toBe(4)
+    expect(cached.value.data.size).toBe(4)
     expect(h.convert).toHaveBeenCalledOnce()
   } finally { await h.cache.dispose() }
 })
@@ -115,7 +119,7 @@ it('reuses the borrowed binary PDF at the exact byte budget without copying', as
 it('does not retain a different canonical source even when its version token matches', async () => {
   const h = harness()
   h.convert.mockResolvedValue({ ok: true, value: {
-    absolutePath: '/replacement.docx', version: 'v1', offset: 0, eof: true, missingFonts: [], generation: 'renderer' as OfficeToPdfGeneration, data: new Uint8Array([1]),
+    absolutePath: '/replacement.docx', version: 'v1', offset: 0, eof: true, missingFonts: [], generation: 'renderer' as OfficeKitGeneration, data: new Blob([Uint8Array.of(1)]),
   } })
   try {
     await h.read()
@@ -190,7 +194,7 @@ it('clears Client reuse when the Host renderer generation changes', async () => 
   const h = harness()
   try {
     await h.read()
-    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeToPdfGeneration) })
+    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeKitGeneration) })
     h.convert.mockResolvedValue(result('v1', 'pdf!', 'replacement'))
     await h.read()
     expect(h.convert).toHaveBeenCalledTimes(2)
@@ -229,7 +233,7 @@ it('sends foreground intent to the Host when joining an in-flight prewarm', asyn
 
 it('counts unresolved renderer metadata against the reader limit and joins it on disposal', async () => {
   const h = harness(2, 32, 8, 1)
-  const completed = Promise.withResolvers<{ ok: true; value: ReturnType<typeof OfficeToPdfGeneration> }>()
+  const completed = Promise.withResolvers<{ ok: true; value: OfficeKitGeneration }>()
   h.generation.mockReturnValueOnce(completed.promise)
   const first = expect(h.read()).rejects.toMatchObject({ name: 'AbortError' })
   await expect(h.read()).rejects.toThrow('busy')
@@ -237,7 +241,7 @@ it('counts unresolved renderer metadata against the reader limit and joins it on
   let disposed = false
   const closing = h.cache.dispose().then(() => { disposed = true })
   expect(disposed).toBe(false)
-  completed.resolve({ ok: true, value: ('renderer' as OfficeToPdfGeneration) })
+  completed.resolve({ ok: true, value: ('renderer' as OfficeKitGeneration) })
   await first
   await closing
   expect(h.stat).not.toHaveBeenCalled()
@@ -258,8 +262,8 @@ it('passes renderer discovery failures through before source authorization and a
 
 it('restarts a stale generation query without invalidating the current renderer', async () => {
   const h = harness()
-  const current = { ok: true as const, value: ('current' as OfficeToPdfGeneration) }
-  const stale = { ok: true as const, value: ('stale' as OfficeToPdfGeneration) }
+  const current = { ok: true as const, value: ('current' as OfficeKitGeneration) }
+  const stale = { ok: true as const, value: ('stale' as OfficeKitGeneration) }
   const converted = result('v1', 'pdf!', 'current')
   h.convert.mockResolvedValue(converted)
   const firstQuery = Promise.withResolvers<typeof current>()
@@ -298,7 +302,7 @@ it('restarts a pending conversion when a newer renderer generation is accepted',
   const restarted = expect(previous).resolves.toEqual(converted)
   try {
     const signal = await entered.promise
-    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeToPdfGeneration) })
+    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeKitGeneration) })
     h.convert.mockResolvedValue(converted)
     expect(await h.read()).toEqual(converted)
     await restarted
@@ -323,7 +327,7 @@ it('reauthorizes source metadata that completes after the renderer generation ch
   const restarted = expect(previous).resolves.toEqual(converted)
   try {
     await entered.promise
-    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeToPdfGeneration) })
+    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeKitGeneration) })
     h.convert.mockResolvedValue(converted)
     expect(await h.read()).toEqual(converted)
     completed.resolve(metadata)
@@ -362,23 +366,23 @@ it.each([[2, 32], [8, 2]])('reserves the final pending/reader slot for foregroun
 
 it('reports repeated generation supersession through the localized capacity failure', async () => {
   const h = harness()
-  const first = Promise.withResolvers<{ ok: true; value: ReturnType<typeof OfficeToPdfGeneration> }>()
-  const retry = Promise.withResolvers<{ ok: true; value: ReturnType<typeof OfficeToPdfGeneration> }>()
+  const first = Promise.withResolvers<{ ok: true; value: OfficeKitGeneration }>()
+  const retry = Promise.withResolvers<{ ok: true; value: OfficeKitGeneration }>()
   h.generation.mockReturnValueOnce(first.promise)
   const work = expect(h.read()).rejects.toThrow('busy')
   try {
     await h.read()
     h.generation.mockReturnValueOnce(retry.promise)
-    first.resolve({ ok: true, value: ('obsolete' as OfficeToPdfGeneration) })
+    first.resolve({ ok: true, value: ('obsolete' as OfficeKitGeneration) })
     await vi.waitFor(() => { expect(h.generation).toHaveBeenCalledTimes(3) })
-    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeToPdfGeneration) })
+    h.generation.mockResolvedValue({ ok: true, value: ('replacement' as OfficeKitGeneration) })
     await h.read()
-    retry.resolve({ ok: true, value: ('renderer' as OfficeToPdfGeneration) })
+    retry.resolve({ ok: true, value: ('renderer' as OfficeKitGeneration) })
     await work
     expect(h.generation).toHaveBeenCalledTimes(4)
   } finally {
-    first.resolve({ ok: true, value: ('renderer' as OfficeToPdfGeneration) })
-    retry.resolve({ ok: true, value: ('replacement' as OfficeToPdfGeneration) })
+    first.resolve({ ok: true, value: ('renderer' as OfficeKitGeneration) })
+    retry.resolve({ ok: true, value: ('replacement' as OfficeKitGeneration) })
     await h.cache.dispose()
   }
 })
@@ -392,4 +396,53 @@ it('does not retain a PDF returned by a generation newer than the preceding meta
     expect(await h.read()).toBe(converted)
     expect(h.convert).toHaveBeenCalledTimes(2)
   } finally { await h.cache.dispose() }
+})
+
+it('isolates cached and in-flight conversions by hostId for the same sessionId and path', async () => {
+  const h = harness()
+  const localFile: SessionFile = { sessionId: 's1' as SessionId, path: '/shared/report.docx' }
+  const remoteFile: SessionFile = { sessionId: 's1' as SessionId, hostId: 'dev-01', path: '/shared/report.docx' }
+  const localPdf = result('v1', 'local-pdf', 'renderer', '/shared/report.docx')
+  const remotePdf = result('v1', 'remote-pdf', 'renderer', '/shared/report.docx')
+  const localDeferred = Promise.withResolvers<Awaited<ReturnType<ReadOfficeDocument>>>()
+  const remoteDeferred = Promise.withResolvers<Awaited<ReturnType<ReadOfficeDocument>>>()
+  h.stat.mockResolvedValue({ ok: true, value: { absolutePath: '/shared/report.docx', version: 'v1' } })
+  h.convert.mockImplementation(requested => requested.hostId === 'dev-01' ? remoteDeferred.promise : localDeferred.promise)
+  try {
+    const localPending = h.cache.read(localFile, new AbortController().signal)
+    const remotePending = h.cache.read(remoteFile, new AbortController().signal)
+    await vi.waitFor(() => { expect(h.convert).toHaveBeenCalledTimes(2) })
+    localDeferred.resolve(localPdf)
+    remoteDeferred.resolve(remotePdf)
+    expect(await localPending).toBe(localPdf)
+    expect(await remotePending).toBe(remotePdf)
+    // Subsequent reads hit their respective host's cache entry with zero cross-talk.
+    expect(await h.cache.read(localFile, new AbortController().signal)).toBe(localPdf)
+    expect(await h.cache.read(remoteFile, new AbortController().signal)).toBe(remotePdf)
+    expect(h.convert).toHaveBeenCalledTimes(2)
+  } finally {
+    localDeferred.resolve(localPdf)
+    remoteDeferred.resolve(remotePdf)
+    await h.cache.dispose()
+  }
+})
+
+it('does not alias omitted hostId with explicit hostId "local"', async () => {
+  const h = harness()
+  const omittedHost: SessionFile = { sessionId: 's1' as SessionId, path: '/shared/report.docx' }
+  const explicitLocalHandle: SessionFile = { sessionId: 's1' as SessionId, hostId: 'local', path: '/shared/report.docx' }
+  const omittedPdf = result('v1', 'omitted-pdf', 'renderer', '/shared/report.docx')
+  const handleLocalPdf = result('v1', 'handle-local-pdf', 'renderer', '/shared/report.docx')
+  h.stat.mockResolvedValue({ ok: true, value: { absolutePath: '/shared/report.docx', version: 'v1' } })
+  h.convert.mockImplementation(async requested => requested.hostId === 'local' ? handleLocalPdf : omittedPdf)
+  try {
+    expect(await h.cache.read(omittedHost, new AbortController().signal)).toBe(omittedPdf)
+    expect(await h.cache.read(explicitLocalHandle, new AbortController().signal)).toBe(handleLocalPdf)
+    expect(h.convert).toHaveBeenCalledTimes(2)
+    expect(await h.cache.read(omittedHost, new AbortController().signal)).toBe(omittedPdf)
+    expect(await h.cache.read(explicitLocalHandle, new AbortController().signal)).toBe(handleLocalPdf)
+    expect(h.convert).toHaveBeenCalledTimes(2)
+  } finally {
+    await h.cache.dispose()
+  }
 })

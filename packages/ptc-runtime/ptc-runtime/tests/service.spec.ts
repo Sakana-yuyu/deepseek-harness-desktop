@@ -15,12 +15,12 @@ class StubRuntime extends PtcRuntime {
   readonly language = 'typescript'
   readonly isolation = 'in-process-stub'
   requests: PtcRunRequest[] = []
-  nextResult: PtcRunResult = { logs: [] }
+  nextResult: PtcRunResult = { output: [] }
 
   async run(request: PtcRunRequest): Promise<PtcRunResult> {
     this.requests.push(request)
     if (request.signal?.aborted) {
-      return { logs: [], error: { kind: 'abort', message: String(request.signal.reason) } }
+      return { output: [], error: { kind: 'abort', message: String(request.signal.reason) } }
     }
     for (const namespace of request.bindings) {
       for (const fn of Object.values(namespace.functions)) {
@@ -33,7 +33,7 @@ class StubRuntime extends PtcRuntime {
 
 async function setup() {
   const ctx = new Context()
-  await ctx.plugin(StubRuntime)
+  await ctx.use(StubRuntime)
   const runtime = ctx.ptcRuntime as StubRuntime
   return { ctx, runtime }
 }
@@ -44,13 +44,19 @@ describe('PtcRuntime service seam', () => {
     expect(runtime.language).toBe('typescript')
     expect(runtime.isolation).toBe('in-process-stub')
     expect(runtime.sandboxMode).toBeUndefined()
+    expect(runtime.programFormat).toBe('function-body')
+    expect(runtime.retainsState).toBe(false)
+    expect(runtime.executionInstructions).toBe('')
+    expect(runtime.timeout).toBeUndefined()
+    await expect(runtime.release({})).resolves.toBeUndefined()
+    expect(() => runtime.registerEnvironmentInitializer('')).toThrow('environment initialization is unsupported')
 
     const calls: unknown[] = []
     const result = await runtime.run(runtime.resolve({
       program: 'return 1',
       bindings: [{ global: 'tools', functions: { probe: async (args) => { calls.push(args); return null } } }],
     }))
-    expect(result).toEqual({ logs: [] })
+    expect(result).toEqual({ output: [] })
     expect(calls).toEqual([{ from: 'stub' }])
     expect(runtime.requests).toHaveLength(1)
   })
@@ -58,7 +64,7 @@ describe('PtcRuntime service seam', () => {
   it('reports a failed run as an error field on a resolved result, never a rejection', async () => {
     const { runtime } = await setup()
     runtime.nextResult = {
-      logs: ['boom'],
+      output: [{ type: 'text', text: 'boom' }],
       error: { kind: 'exception', message: 'boom' },
     }
     const result = await runtime.run(runtime.resolve({ program: 'throw new Error("boom")', bindings: [] }))
@@ -76,7 +82,7 @@ describe('PtcRuntime service seam', () => {
 
   it('is removed from the context when the providing fiber disposes (HMR safety)', async () => {
     const ctx = new Context()
-    const fiber = await ctx.plugin(StubRuntime)
+    const fiber = await ctx.use(StubRuntime)
     expect(ctx.get('ptcRuntime')).toBeInstanceOf(StubRuntime)
 
     await fiber.dispose()
@@ -85,7 +91,7 @@ describe('PtcRuntime service seam', () => {
 
   it('rejects a second implementation in the same context (duplicate service)', async () => {
     const { ctx } = await setup()
-    await expect(ctx.plugin(StubRuntime)).rejects.toThrow(/registered/)
+    await expect(ctx.use(StubRuntime)).rejects.toThrow(/registered/)
   })
 
 })

@@ -3,8 +3,8 @@
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { SettingsForm } from '../src/settings-form/SettingsForm.tsx'
-import type { SettingsFormShell } from '../src/settings-form/form-model.ts'
+import { SettingsForm } from '../src/client/settings-form/SettingsForm.tsx'
+import type { SettingsFormShell } from '../src/client/settings-form/form-model.ts'
 
 afterEach(cleanup)
 
@@ -65,6 +65,18 @@ it('says the document is read-only over the controls', () => {
 
   expect(screen.getByRole('status').textContent).toBe(labels.readOnly)
   expect(screen.getByLabelText('Field')).toBeTruthy()
+})
+
+it.each([true, false])('normalizes the first child inset only when requested (writable=%s)', (writable) => {
+  const props = { labels, state: { ...settled, writable }, onSave: vi.fn(), onDiscard: vi.fn() }
+  const { container, rerender } = render(<SettingsForm {...props} flushStart><input aria-label="Field" /></SettingsForm>)
+  const form = container.firstElementChild
+  const input = screen.getByLabelText('Field')
+  expect(form?.hasAttribute('data-flush-start')).toBe(true)
+  rerender(<SettingsForm {...props}><input aria-label="Field" /></SettingsForm>)
+  expect(container.firstElementChild).toBe(form)
+  expect(screen.getByLabelText('Field')).toBe(input)
+  expect(form?.hasAttribute('data-flush-start')).toBe(false)
 })
 
 it('discards when it leaves the page, calling the latest discard it was given', () => {

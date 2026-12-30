@@ -1,6 +1,6 @@
 /**
  * Client projection of generated Typert Remote descriptors. Contributions
- * install traced `remote.<namespace>` services; no JavaScript Proxy
+ * install traced `remote:<namespace>` services; no JavaScript Proxy
  * participates in method lookup, invocation, or type exposure.
  */
 
@@ -22,6 +22,7 @@ import type {
   TypertDisposer,
   TypertRemoteContribution,
   TypertRemoteEvent,
+  TypertRemoteNamespaceMap,
 } from '@deepseek-ai/dsh-typert-protocol'
 import {
   ClientUplinkQueue,
@@ -34,7 +35,8 @@ import {
   type RemoteStreamOptions,
 } from './remote-stream.ts'
 
-export { RemoteStreamCarrierError } from './stream-client.ts'
+export { isRemoteStreamCarrierFailure, RemoteStreamCarrierError } from './stream-client.ts'
+export type { RemoteStreamCarrierFailure } from './stream-client.ts'
 export { RemoteJournalStream } from './journal-stream.ts'
 export type {
   RemoteJournalChange,
@@ -102,7 +104,8 @@ interface InstalledMethod {
 /** Typed Remote service augmented by generated direct namespaces and Gateway stream supervision. */
 export interface ClientRemote extends TypertClientRemote {
   /**
-   * Create one independently cancellable, reconnecting logical stream.
+   * Create an independently cancellable, reconnecting logical stream.
+   * Requires interactions=answer; passive Clients use generated stream methods.
    * @param options - domain-owned opener and generation-end classification.
    * @returns a single-consumer stream annotated with physical generation ids.
    */
@@ -123,8 +126,13 @@ export interface RemoteHostFacts {
   readonly isLoopback: boolean
 }
 
+/** Flat Cordis service keys matching the runtime `remote:<namespace>` services. */
+type RemoteNamespaceContext = {
+  [K in keyof TypertRemoteNamespaceMap as `remote:${K & string}`]: TypertRemoteNamespaceMap[K]
+}
+
 declare module '@deepseek-ai/cordis' {
-  interface Context {
+  interface Context extends RemoteNamespaceContext {
     /** Generated Remote namespaces selected by the Client assembly. */
     remote: ClientRemote
   }
@@ -146,8 +154,8 @@ class ClientRemoteService extends Service implements ClientRemote {
   private readonly connection: ConnectionHandle
   private readonly namespaces = new Map<string, RemoteNamespaceHandle>()
   private hostFacts: RemoteHostFacts | undefined
-  private readonly streams = new RemoteStreamMuxClient()
-  private readonly events: ClientRemoteEvents
+  private readonly streams: RemoteStreamMuxClient
+  private readonly events: ClientRemoteEvents | undefined
   private mutations = Promise.resolve()
 
   constructor(ctx: Context) {
@@ -155,16 +163,25 @@ class ClientRemoteService extends Service implements ClientRemote {
     this.ownerCtx = ctx
     const connection = ctx.get('connection') as ConnectionHandle
     this.connection = connection
-    this.events = new ClientRemoteEvents(
-      ctx,
-      connection,
-      (endpoint, payload, signal) => this.openRemoteStream(endpoint, payload, signal),
+    this.streams = new RemoteStreamMuxClient(
+      path => connection.openWebSocket(path),
+      connection.interactions === 'answer',
+      () => connection.generation.getSnapshot(),
     )
+    if (connection.interactions === 'answer') {
+      this.events = new ClientRemoteEvents(
+        ctx,
+        connection,
+        (endpoint, payload, signal) => this.openRemoteStream(endpoint, payload, signal),
+      )
+    }
+    // API callers retain a lifecycle socket even when they do not receive events.
+    // HTTP dispatch never waits for this independent connection attempt.
     if (connection.rpc.open === undefined) this.streams.start()
     let disposed = false
     let loop: ReturnType<ConnectionHandle['start']> | undefined
     const start = (): void => {
-      if (disposed) return
+      if (disposed || connection.interactions === 'none') return
       if (connection.rpc.open === undefined) this.streams.start()
       loop = connection.start({
         onConnected: () => { this.ownerCtx.emit('connection/reset') },
@@ -179,12 +196,15 @@ class ClientRemoteService extends Service implements ClientRemote {
     ctx.effect(() => async () => {
       disposed = true
       loop?.stop()
-      await this.events.dispose()
+      await this.events?.dispose()
       await this.streams.close()
     }, 'api-gateway.client.transport')
   }
 
   $stream<Item>(options: RemoteStreamOptions<Item>): RemoteStream<Item> {
+    if (this.connection.interactions === 'none') {
+      throw new Error('client api: $stream requires interactions=answer; use a generated stream method')
+    }
     return new RemoteStream(this.connection, options)
   }
 
@@ -213,6 +233,7 @@ class ClientRemoteService extends Service implements ClientRemote {
     event: Event,
     listener: TypertClientEventListener<Event>,
   ): () => void {
+    if (this.events === undefined) throw new Error('client api: forwarded events require interactions=answer')
     return this.events.subscribe(this.ctx, event, listener)
   }
 
@@ -224,7 +245,7 @@ class ClientRemoteService extends Service implements ClientRemote {
     uplink?: AsyncIterable<unknown>,
     noConnection = `client api: ${endpoint} has no active Connection`,
   ): AsyncIterable<unknown> {
-    const connection = this.ownerCtx.get('connection') as ConnectionHandle | undefined
+    const connection = this.ownerCtx.get('connection')
     if (connection === undefined) throw new Error(noConnection)
     const local = connection.rpc.open?.('/api', endpoint, payload, signal, uplink)
     return local === undefined
@@ -351,7 +372,7 @@ class ClientRemoteService extends Service implements ClientRemote {
   ): Promise<{ namespace: RemoteNamespaceHandle; installed: InstalledMethod[] }> {
     let service: RemoteNamespaceService | undefined
     let installed: InstalledMethod[] | undefined
-    const fiber = this.ownerCtx.plugin({
+    const fiber = this.ownerCtx.use({
       name: remoteServiceKey(name),
       apply: (ctx: Context) => {
         service = new RemoteNamespaceService(
@@ -439,7 +460,7 @@ class ClientRemoteService extends Service implements ClientRemote {
     const endpoint = endpointOf(descriptor)
     if (!token.active) return withdrawn(endpoint)
     const prepared = this.prepareInvocation(descriptor, projection, token, callerCtx, values, boundIdentity)
-    const connection = this.ownerCtx.get('connection') as ConnectionHandle | undefined
+    const connection = this.ownerCtx.get('connection')
     if (connection === undefined) throw new Error(`client api: ${endpoint} has no active Connection`)
     try {
       const result = await connection.rpc.call('/api', endpoint, { args: prepared.args }, prepared.signal)
@@ -749,8 +770,8 @@ function installMethods(
 
 const REMOTE_NAMESPACE_FIELDS = new Set(['ctx', 'empty', 'invokeRemote', 'methods', 'name', 'namespace'])
 
-function remoteServiceKey(namespace: string): string {
-  return `remote.${namespace}`
+function remoteServiceKey(namespace: string): `remote:${string}` {
+  return `remote:${namespace}`
 }
 
 function endpointOf(descriptor: Pick<InvocationDescriptor, 'namespace' | 'method'>): string {

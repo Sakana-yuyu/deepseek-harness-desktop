@@ -1,15 +1,7 @@
 /**
- * `remote.<ns>` services for the whole-client tier, without the generated
- * Remote clients. Cordis resolves `ctx.remote.<ns>` to whichever service is
- * registered under `remote.<ns>` (vendor cordis `utils.ts`, traceable get), so
- * the carrier provides one Proxy per namespace: `remote.<ns>.<method>(...args)`
- * calls the endpoint `<ns>/<method>` over the roster's own Connection with the
- * positional `args`, as a stream when the mock registered a stream script for
- * it and as a unary call otherwise. A unary answer is returned unchanged and a
- * unary rejection is folded the way the generated client folds a carrier
- * throw (`gateway/internal`, or `gateway/cancelled` once the caller's signal
- * aborted), so product code that never awaits a rejection sees none; stream
- * items and failures pass through as the stream yields them.
+ * Maps whole-client test calls to scripted Connection endpoints. Match generated clients by converting
+ * unary rejections to Gateway failures and passing stream failures through unchanged.
+ * @see [Scripting Remote answers and failures](../../README.md#scripting-remote-answers-and-failures)
  * @module @deepseek-ai/dsh-client-test-runtime/src/assembly/remote-proxies
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -21,24 +13,33 @@ import type { ClientPluginModule } from './roster.ts'
 /** The assembly row the proxies stand in for; its generated clients exist only in built `lib/`. */
 export const REMOTES_PACKAGE = '@deepseek-ai/dsh-api-remotes'
 
-const PREFIX = 'remote.'
+const PREFIX = 'remote:'
+
+/** Namespaces a roster package mounts through its own generated Remote client; a proxy would collide with that mount. */
+const SELF_MOUNTED_NAMESPACES: Readonly<Record<string, string>> = {
+  pluginEvents: '@deepseek-ai/dsh-client-hmr',
+  remoteConnection: '@deepseek-ai/dsh-client-remote-connection',
+  deviceHub: '@deepseek-ai/dsh-device-hub',
+}
 
 /**
- * Namespaces to provide: every `remote.<ns>` a roster module injects, plus the
- * namespace of every endpoint the mock has a rule for.
- * @param modules - loaded roster modules.
+ * Namespaces to provide: every `remote:<ns>` a roster module injects, plus the
+ * namespace of every endpoint the mock has a rule for, except a namespace that
+ * a roster package mounts itself.
+ * @param modules - loaded roster modules keyed by package name.
  * @param mock - the spec's mock.
  * @returns sorted namespace names.
  */
-export function remoteNamespacesOf(modules: Iterable<ClientPluginModule>, mock: RemoteMock): readonly string[] {
+export function remoteNamespacesOf(modules: ReadonlyMap<string, ClientPluginModule>, mock: RemoteMock): readonly string[] {
   const names = new Set<string>()
-  for (const module of modules) {
+  for (const module of modules.values()) {
     for (const service of injectNames(module.inject)) if (service.startsWith(PREFIX)) names.add(service.slice(PREFIX.length))
   }
   for (const endpoint of mock.endpoints()) {
     const slash = endpoint.indexOf('/')
     if (slash > 0 && !endpoint.startsWith('$')) names.add(endpoint.slice(0, slash))
   }
+  for (const [namespace, owner] of Object.entries(SELF_MOUNTED_NAMESPACES)) if (modules.has(owner)) names.delete(namespace)
   return [...names].sort()
 }
 

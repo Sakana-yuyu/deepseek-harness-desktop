@@ -2,7 +2,7 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
-import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { RemoteError, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -20,7 +20,7 @@ function view(ns: string, revision = 0) {
 /** @param served - namespaces the Host describes; omitted answers a failed read. */
 async function bench(served?: string[]) {
   const ctx = new Context()
-  await ctx.plugin(SlotRegistry).await()
+  await ctx.use(SlotRegistry).await()
   const locale = new LocaleRuntime(ctx)
   locale.setLocale('zh')
   ctx.provide('locale', locale)
@@ -29,10 +29,10 @@ async function bench(served?: string[]) {
     ? { ok: false, error: new RemoteError('gateway/internal', 'no provider', {}) }
     : { ok: true, value: { writable: true, hasDocument: true, namespaces: served.map(ns => view(ns)) } }))
   const remote = new TestRemote(ctx, {
-    session: { modelCatalog: models },
+    models: { catalog: models },
     settings: { describe: describeSettings },
   })
-  await ctx.plugin({ inject: [...settingsInject], apply: settingsApply }).await()
+  await ctx.use({ inject: [...settingsInject], apply: settingsApply }).await()
   return { ctx, slots: ctx.get('slots') as SlotRegistry, describeSettings, models, remote }
 }
 
@@ -50,18 +50,18 @@ describe('ui-settings-subagent apply', () => {
   })
 
   it('declares the services it uses', () => {
-    expect(inject).toEqual(['slots', 'locale', 'remote', 'remote.session', 'configForms'])
+    expect(inject).toEqual(['slots', 'locale', 'remote', 'remote:models', 'configForms'])
   })
 
   it('registers one page for both namespaces while the Host serves either, titled in the active locale', async () => {
     const { ctx, slots } = await bench(['subagent', 'subagent-model-selection-settings'])
     declareRoot(slots)
 
-    await ctx.plugin({ inject: [...inject], apply }).await()
+    await ctx.use({ inject: [...inject], apply }).await()
 
     await vi.waitFor(() => { expect(slots.entries('plugins.item')).toHaveLength(1) })
     const entry = slots.entries('plugins.item')[0]!
-    expect(entry.options).toMatchObject({ id: 'subagent', order: 30 })
+    expect(entry.options).toMatchObject({ id: 'subagent', order: 10 })
     expect(resolveSlotLabel(entry.options.label)).toBe('子智能体')
     expect(entry.locale).toBe(NS)
     const face = (entry.inject as () => Pick<SubagentCardFace, 'hooks'>)()
@@ -71,14 +71,14 @@ describe('ui-settings-subagent apply', () => {
   it('registers the page when only the model namespace is served, and nothing when neither is', async () => {
     const { ctx, slots, describeSettings } = await bench(['subagent-model-selection-settings'])
     declareRoot(slots)
-    await ctx.plugin({ inject: [...inject], apply }).await()
+    await ctx.use({ inject: [...inject], apply }).await()
     await vi.waitFor(() => { expect(slots.entries('plugins.item')).toHaveLength(1) })
-    await ctx.plugin({ inject: [...inject], apply }).dispose()
+    await ctx.use({ inject: [...inject], apply }).dispose()
     expect(slots.entries('plugins.item')).toHaveLength(1)
 
     const other = await bench(['shell'])
     declareRoot(other.slots)
-    await other.ctx.plugin({ inject: [...inject], apply }).await()
+    await other.ctx.use({ inject: [...inject], apply }).await()
     await vi.waitFor(() => { expect(other.describeSettings).toHaveBeenCalled() })
     expect(other.slots.entries('plugins.item')).toHaveLength(0)
     expect(describeSettings).toHaveBeenCalled()
@@ -89,7 +89,7 @@ describe('ui-settings-subagent apply', () => {
     const reset = vi.spyOn(SubagentModelSelectionCardController.prototype, 'resetConnection')
     const { ctx, slots, remote } = await bench(['subagent-model-selection-settings'])
     declareRoot(slots)
-    await ctx.plugin({ inject: [...inject], apply }).await()
+    await ctx.use({ inject: [...inject], apply }).await()
     refresh.mockClear()
     reset.mockClear()
 
@@ -106,7 +106,7 @@ describe('ui-settings-subagent apply', () => {
   it('collapses the page on teardown', async () => {
     const { ctx, slots } = await bench(['subagent'])
     declareRoot(slots)
-    const fiber = ctx.plugin({ inject: [...inject], apply })
+    const fiber = ctx.use({ inject: [...inject], apply })
     await fiber.await()
     await vi.waitFor(() => { expect(slots.entries('plugins.item')).toHaveLength(1) })
 

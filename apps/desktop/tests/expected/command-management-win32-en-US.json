@@ -1,0 +1,67 @@
+{
+  "dialogs": [
+    {
+      "type": "info",
+      "title": "Manage dsh Command",
+      "message": "Add the dsh command to your terminal.",
+      "detail": "Install location: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd",
+      "buttons": [
+        "Install",
+        "Cancel"
+      ],
+      "defaultId": 0,
+      "cancelId": 1
+    },
+    {
+      "type": "info",
+      "title": "Manage dsh Command",
+      "message": "The dsh command is installed.",
+      "detail": "Install location: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd\n\nCurrent dsh command: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd",
+      "buttons": [
+        "Close",
+        "Repair",
+        "Remove"
+      ],
+      "defaultId": 0,
+      "cancelId": 0
+    },
+    {
+      "type": "info",
+      "title": "Manage dsh Command",
+      "message": "The dsh command needs repair.",
+      "detail": "Install location: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd",
+      "buttons": [
+        "Close",
+        "Repair",
+        "Remove"
+      ],
+      "defaultId": 0,
+      "cancelId": 0
+    },
+    {
+      "type": "warning",
+      "title": "Manage dsh Command",
+      "message": "The dsh command is installed.",
+      "detail": "Install location: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd\n\nCurrent dsh command: C:\\Program Files\\nodejs\\dsh.cmd\n\nAnother dsh takes precedence. Adjust your PATH or use the full installation path shown above.",
+      "buttons": [
+        "Close",
+        "Repair",
+        "Remove"
+      ],
+      "defaultId": 0,
+      "cancelId": 0
+    },
+    {
+      "type": "info",
+      "title": "Manage dsh Command",
+      "message": "Add the dsh command to your terminal.",
+      "detail": "Install location: C:\\Users\\user\\AppData\\Local\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd\n\nYour shell command could not be verified. An alias or another dsh installation may take precedence.",
+      "buttons": [
+        "Install",
+        "Cancel"
+      ],
+      "defaultId": 0,
+      "cancelId": 1
+    }
+  ]
+}

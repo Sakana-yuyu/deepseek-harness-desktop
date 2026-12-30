@@ -11,10 +11,12 @@
  * @module @deepseek-ai/dsh-session-persistence/tests/contract
  */
 
+import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
-import { SessionSeq, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
-import { MessageId, freezeMessage } from '@deepseek-ai/dsh-llm'
+import { type MessageId, freezeMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   SessionAlreadyExistsError,
   SessionAlreadyOwnedError,
@@ -33,6 +35,8 @@ interface ContractBackendInstance {
 
 /** A backend under test: the primary instance plus optional storage-level capabilities. */
 export interface ContractBackend extends ContractBackendInstance {
+  /** Context that owns the mounted persistence provider. */
+  readonly context: Context
   /**
    * Open a FRESH backend instance over the SAME storage, as another process
    * would after this one exits. Enables the cross-instance visibility and
@@ -51,7 +55,7 @@ export interface ContractBackend extends ContractBackendInstance {
 export function meta(id: string, cwd?: string): SessionHeader {
   return {
     version: SESSION_FORMAT_VERSION,
-    id: SessionId(id),
+    id: brandString<SessionId>(id),
     createdAt: 1000,
     isSeeded: false,
     ...cwd !== undefined ? { cwd } : {},
@@ -63,7 +67,7 @@ export function oneTurnLog(): SessionEvent[] {
   return [
     { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
     { type: 'user/message', seq: SessionSeq(1), time: 2, data: freezeMessage({
-      id: MessageId('one-turn-user'),
+      id: brandString<MessageId>('one-turn-user'),
       role: 'user',
       content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' },
     }), surfaceOp: 'append' },
@@ -71,7 +75,7 @@ export function oneTurnLog(): SessionEvent[] {
     { type: 'assistant/message', seq: SessionSeq(3), time: 4, data: {
       turn: 1, step: 1,
       message: freezeMessage({
-        id: MessageId('one-turn-assistant'),
+        id: brandString<MessageId>('one-turn-assistant'),
         role: 'assistant',
         content: [{ type: 'text', text: 'hello' }],
         source: {
@@ -241,8 +245,8 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
     it('open of an absent session rejects with SessionPersistenceNotFoundError for both accesses', async () => {
       const { persistence, dispose } = await make()
       try {
-        await expect(persistence.open(SessionId('absent'), 'read')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
-        await expect(persistence.open(SessionId('absent'), 'write')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+        await expect(persistence.open(brandString<SessionId>('absent'), 'read')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+        await expect(persistence.open(brandString<SessionId>('absent'), 'write')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
       } finally {
         await dispose()
       }
@@ -328,9 +332,9 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
           const reopened = await backend.reopen()
           try {
             // The barrier materialized the empty session durably...
-            expect(await reopened.persistence.stat(SessionId('flush-all'))).toBeDefined()
+            expect(await reopened.persistence.stat(brandString<SessionId>('flush-all'))).toBeDefined()
             // ...while the one that closed unappended never existed.
-            expect(await reopened.persistence.stat(SessionId('flush-all-closing'))).toBeUndefined()
+            expect(await reopened.persistence.stat(brandString<SessionId>('flush-all-closing'))).toBeUndefined()
           } finally {
             await reopened.dispose()
           }
@@ -605,10 +609,35 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
         await reader.close()
         await writer.close()
 
-        expect(await persistence.stat(SessionId('absent-stat'))).toBeUndefined()
+        expect(await persistence.stat(brandString<SessionId>('absent-stat'))).toBeUndefined()
       } finally {
         await dispose()
       }
+    })
+
+    it('reports stored writes through session-persistence/flush', async () => {
+      const { context, persistence, dispose } = await make()
+      const batches: (readonly SessionId[])[] = []
+      const off = context.on('session-persistence/flush', (ids) => { batches.push(ids) })
+      try {
+        try {
+          // Direct handle writes coalesce into `session-persistence/flush` on the provider's Context.
+          const direct = await persistence.create(meta('direct-stored', '/work'))
+          await direct.flush()
+          await direct.append(oneTurnLog())
+          await direct.close()
+          persistence.drainFlushed()
+          expect(batches.flat()).toContain(brandString<SessionId>('direct-stored'))
+          // A stored write still inside the coalescing window is reported when the provider is disposed.
+          const pending = await persistence.create(meta('dispose-drained', '/work'))
+          await pending.append(oneTurnLog())
+        } finally {
+          await dispose()
+        }
+      } finally {
+        off()
+      }
+      expect(batches.flat()).toContain(brandString<SessionId>('dispose-drained'))
     })
   })
 }

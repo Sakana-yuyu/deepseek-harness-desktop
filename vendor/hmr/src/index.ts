@@ -1,4 +1,4 @@
-import { Context, Inject, Service, type Plugin } from '@deepseek-ai/cordis'
+import { Context, Inject, Service, type Fiber, type Plugin } from '@deepseek-ai/cordis'
 import type { Dict } from '@deepseek-ai/cosmokit'
 import { ModuleLoader, type ModuleJob, type ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
 import type { Include } from '@deepseek-ai/cordis-plugin-include'
@@ -46,7 +46,7 @@ interface Reload {
 }
 
 @Inject('loader')
-@Inject('timer')
+@Inject('std:timer')
 class Hmr extends Service {
   public baseDir: string
 
@@ -146,7 +146,8 @@ class Hmr extends Service {
       for (const entry of loader.entries()) {
         const include = entry.subtree as Include | undefined
         if (include?.filename !== filename && include?.filename !== configuredFilename) continue
-        await include.refresh()
+        // A rejected refresh reports unsaved runtime changes; Include keeps its running tree.
+        try { await include.refresh() } catch (error) { this.ctx.logger.warn(error) }
         return
       }
 
@@ -350,10 +351,10 @@ class Hmr extends Service {
       return rollback()
     }
 
-    const reload = (plugin: any, runtime: Plugin.Runtime) => {
-      if (!runtime) return
-      for (const oldFiber of runtime.fibers) {
-        const fiber = oldFiber.parent.registry.plugin(plugin, oldFiber._config, this.getOuterStack)
+    const processed: { plugin: Plugin, filename: string, fibers: Fiber[] }[] = []
+    const reload = (plugin: Plugin, fibers: Fiber[]) => {
+      for (const oldFiber of fibers) {
+        const fiber = oldFiber.parent.registry.use(plugin, oldFiber.rawConfig, this.getOuterStack)
         fiber.entry = oldFiber.entry
         if (fiber.entry) fiber.entry.fiber = fiber
       }
@@ -364,6 +365,9 @@ class Hmr extends Service {
         if (!runtime) continue
         const path = relative(this.baseDir, fileURLToPath(filename))
 
+        // Deletion drains the live set. Rollback must skip plugins not yet reached.
+        const fibers = [...runtime.fibers]
+        processed.push({ plugin, filename, fibers })
         try {
           this.ctx.registry.delete(plugin)
         } catch (err) {
@@ -372,7 +376,7 @@ class Hmr extends Service {
         }
 
         try {
-          reload(attempts[filename], runtime)
+          reload(attempts[filename], fibers)
           this.ctx.logger.info('reload plugin at %C', path)
         } catch (err) {
           this.ctx.logger.warn('failed to reload plugin at %C', path)
@@ -383,11 +387,10 @@ class Hmr extends Service {
     } catch {
       // Rollback: restore caches and re-register old plugins
       rollback()
-      for (const [plugin, { filename, runtime }] of reloads) {
-        if (!runtime) continue
+      for (const { plugin, filename, fibers } of processed) {
         try {
           this.ctx.registry.delete(attempts[filename])
-          reload(plugin, runtime)
+          reload(plugin, fibers)
         } catch (err) {
           this.ctx.logger.warn(err)
         }

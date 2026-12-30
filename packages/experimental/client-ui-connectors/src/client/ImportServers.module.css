@@ -1,0 +1,323 @@
+.dialog {
+  width: min(480px, 100%);
+  max-height: min(800px, 100%);
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+
+/* The whole content scrolls only in a viewport too short for the card; the footer stays put. The scroller reaches 4px
+   into the dialog's gap, the room the list's scroller takes below its last line. */
+.content {
+  min-height: 0;
+  margin-bottom: -4px;
+  padding-bottom: 4px;
+  overflow-y: auto;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* The source switch. The track has the fill of a hover, and its one raised part is the thumb. */
+.sources {
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* The source buttons keep one line and share the room the line has left. A track too narrow for them scrolls sideways
+   without a scrollbar. The padding is the room the thumb takes inside the scroller. */
+.track {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border-radius: inherit;
+  corner-shape: inherit;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.track::-webkit-scrollbar {
+  display: none;
+}
+
+/* An edge past which a source button lies fades out. */
+.cutStart {
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 100%);
+}
+
+.cutEnd {
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 24px), transparent 100%);
+}
+
+.cutStart.cutEnd {
+  mask-image: linear-gradient(to right, transparent 0, #000 24px, #000 calc(100% - 24px), transparent 100%);
+}
+
+/* The thumb lies under the pressed button, where the switch measured it. */
+.thumb {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  width: var(--dsh-thumb-width, 0);
+  height: 28px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-elevation-soft);
+  transform: translateX(var(--dsh-thumb-left, 0));
+  pointer-events: none;
+}
+
+.slides {
+  transition: transform 160ms ease, width 160ms ease;
+}
+
+.source {
+  box-sizing: border-box;
+  position: relative;
+  flex: 1 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.source[aria-pressed='true'] {
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  .source:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.source:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.source:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .track {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slides,
+  .source {
+    transition: none;
+  }
+}
+
+/* The lists share one cell, so the card keeps the height of the longest list, and the source switch its place, when
+   the shown list changes. */
+.panels {
+  display: grid;
+}
+
+/* A long list scrolls by itself, below the source switch. The padding, which the margin takes back, is the room a
+   focus ring takes inside the scroller. */
+.panel {
+  display: flex;
+  flex-direction: column;
+  grid-area: 1 / 1;
+  gap: 16px;
+  min-width: 0;
+  max-height: min(388px, 50vh);
+  margin: -4px;
+  padding: 4px;
+  overflow-y: auto;
+  scroll-padding-block: 4px;
+}
+
+/* A check mark sets its own visibility, which would show it through the hidden list, so that list is transparent too. */
+.panel[aria-hidden='true'] {
+  visibility: hidden;
+  opacity: 0;
+}
+
+.empty,
+.groupTitle {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.empty {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.groupTitle {
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The tags end at the right edge beside the name; tags that do not fit there take the next line. */
+.item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  row-gap: 4px;
+}
+
+/* A long name wraps beside its box, which stays on the first line. */
+.pick {
+  align-items: flex-start;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.pick > :first-child {
+  margin-top: 2px;
+}
+
+.pick > :last-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The margin keeps the tags clear of the name and, on their own line, starts them where the name starts: past the
+   16px box and its 8px gap. The top padding centers a 19px tag on the name's 20px line. */
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-inline-start: 24px;
+  padding-top: 0.5px;
+}
+
+/* A tag wider than the row ends in an ellipsis. */
+.hint {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.hint:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.tag {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tagText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.buttons,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+.buttons {
+  flex: 1;
+  align-items: center;
+}
+
+/* The number of picks keeps to the footer's start. Where the footer is too narrow for one line, Cancel and Import take
+   the next line together. */
+.picked {
+  margin-inline-end: auto;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.result {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* Centers the mark on the name's 20px line. */
+.resultMark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+}
+
+.resultText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.resultName {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.resultOutcome {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}

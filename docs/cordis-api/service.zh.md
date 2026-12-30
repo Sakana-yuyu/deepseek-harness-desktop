@@ -11,7 +11,7 @@
 
 子类在构造函数中调用 `super(ctx, name)`。服务会立即注册，并随所属 fiber 自动移除。
 
-[源码](../../vendor/cordis/src/service.ts#L11)
+[源码](../../vendor/cordis/src/service.ts)
 
 ### service.name
 
@@ -22,7 +22,7 @@ public name!: string
 
 此实例注册时使用的服务名称。
 
-[源码](../../vendor/cordis/src/service.ts#L30)
+[源码](../../vendor/cordis/src/service.ts)
 
 ## 静态成员
 
@@ -35,7 +35,7 @@ static readonly init: unique symbol
 
 构造完成后运行的实例方法所使用的符号键（类插件）。
 
-[源码](../../vendor/cordis/src/service.ts#L13)
+[源码](../../vendor/cordis/src/service.ts)
 
 ### Service.check
 
@@ -46,18 +46,7 @@ static readonly check: unique symbol
 
 传给 `ctx.provide()` 的可用性谓词所使用的符号键。
 
-[源码](../../vendor/cordis/src/service.ts#L15)
-
-### Service.config
-
-```ts cordis-catalog
-/** Symbol key of the phantom intercept-config type parameter. */
-static readonly config: unique symbol
-```
-
-虚设拦截配置类型参数所使用的符号键。
-
-[源码](../../vendor/cordis/src/service.ts#L17)
+[源码](../../vendor/cordis/src/service.ts)
 
 ### Service.invoke
 
@@ -68,7 +57,18 @@ static readonly invoke: unique symbol
 
 使服务可被调用的调用体所使用的符号键（例如 `ctx.logger()`）。
 
-[源码](../../vendor/cordis/src/service.ts#L19)
+[源码](../../vendor/cordis/src/service.ts)
+
+### Service.metadata
+
+```ts cordis-catalog
+/** Symbol key of the phantom intercept-metadata type parameter. */
+static readonly metadata: unique symbol
+```
+
+虚设拦截元数据类型参数所使用的符号键。
+
+[源码](../../vendor/cordis/src/service.ts)
 
 ### Service.extend
 
@@ -79,7 +79,7 @@ static readonly extend: unique symbol
 
 用于派生扩展服务实例的辅助方法所使用的符号键。
 
-[源码](../../vendor/cordis/src/service.ts#L21)
+[源码](../../vendor/cordis/src/service.ts)
 
 ### Service.tracker
 
@@ -90,15 +90,26 @@ static readonly tracker: unique symbol
 
 上下文追踪所用跟踪器元数据的符号键。
 
-[源码](../../vendor/cordis/src/service.ts#L23)
+[源码](../../vendor/cordis/src/service.ts)
 
-### Service.resolveConfig
+### Service.mergeIntercept
 
 ```ts cordis-catalog
-/** Symbol key of the intercept-config resolution helper below. */
-static readonly resolveConfig: unique symbol
+/** Symbol key of the intercept-metadata merge hook below. */
+static readonly mergeIntercept: unique symbol
 ```
 
-下述拦截配置解析辅助方法所使用的符号键。
+下述拦截元数据合并钩子所使用的符号键。
 
-[源码](../../vendor/cordis/src/service.ts#L25)
+[源码](../../vendor/cordis/src/service.ts)
+
+### Service.resolveIntercept
+
+```ts cordis-catalog
+/** Symbol key of the intercept-metadata resolution helper below. */
+static readonly resolveIntercept: unique symbol
+```
+
+下述拦截元数据解析辅助方法所使用的符号键。
+
+[源码](../../vendor/cordis/src/service.ts)

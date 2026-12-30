@@ -1,20 +1,31 @@
-import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
 /**
  * Coordinator semantics against a bare fake backend — the RFC's named unit
  * tier for the seam: adoption (fresh, seeded, re-adoption via the handoff
  * cursor), lifecycle-suffix replay, deep-copy isolation, turn-latency and
  * dispose-ordering pins, failure containment, and the `agent/error` relay.
  */
+import {
+  prepareStoredSession,
+  createLiveSession,
+  createUnpublishedSession,
+  MemorySessionDataService,
+  replaySessionFixture,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createAssistantMessage, createToolResultMessage, createUserMessage, type ReasoningEffortId, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, {
+import {
+  buildForkSeed,
+  buildSessionHeader,
   SESSION_FORMAT_VERSION,
-  Session,
-  SessionId,
+  type SessionId,
   SessionLogOffset,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
   SessionTelemetryCoordinator,
@@ -70,9 +81,10 @@ async function setup(
   capture: SessionTelemetryCapture = 'live',
 ) {
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
+  await ctx.use(SessionStore)
+  await ctx.use(MemorySessionDataService)
   let coordinator!: SessionTelemetryCoordinator
-  const fiber = await ctx.plugin({
+  const fiber = await ctx.use({
     name: 'fake-telemetry',
     inject: ['sessions'],
     apply: (inner: Context) => {
@@ -82,11 +94,11 @@ async function setup(
   return { ctx, backend, coordinator, fiber }
 }
 
-function liveSession(ctx: Context, id = `s-${Math.random().toString(36).slice(2)}`): Session {
-  return ctx.sessions.create(SessionId(id), { meta: {} })
+async function liveSession(ctx: Context, id = `s-${Math.random().toString(36).slice(2)}`): Promise<SessionInterface> {
+  return await createLiveSession(ctx, { id: brandString<SessionId>(id), meta: {} })
 }
 
-function appendTurn(session: Session): void {
+function appendTurn(session: SessionInterface): void {
   session.append('turn/start', { turn: 1 })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' },
@@ -94,7 +106,7 @@ function appendTurn(session: Session): void {
 }
 
 function appendAssistantMessage(
-  session: Session,
+  session: SessionInterface,
   turn: number,
   step: number,
   texts: readonly string[],
@@ -117,7 +129,7 @@ function appendAssistantMessage(
 describe('SessionTelemetryCoordinator capture', () => {
   it('hands every appended event over with envelope identity and cloned body', async () => {
     const { ctx, backend } = await setup()
-    const session = liveSession(ctx, 'cap')
+    const session = await liveSession(ctx, 'cap')
     appendTurn(session)
 
     const start = backend.ledger()[0]!
@@ -146,7 +158,7 @@ describe('SessionTelemetryCoordinator capture', () => {
   it('captures a live request header without replaying previously withheld events', async () => {
     const { ctx, backend } = await setup()
     try {
-      const session = liveSession(ctx, 'live-header')
+      const session = await liveSession(ctx, 'live-header')
       const disposeRule = ctx.on('session-telemetry/record', () => {
         throw new Error('withheld')
       })
@@ -163,19 +175,86 @@ describe('SessionTelemetryCoordinator capture', () => {
 
   it('stamps header facts on every record when present', async () => {
     const { ctx, backend } = await setup()
-    const parent = SessionId('parent')
-    const session = ctx.sessions.create(SessionId('child'), { meta: { cwd: '/tmp/proj', parentSession: parent } })
+    const parent = brandString<SessionId>('parent')
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('child'), meta: {
+      cwd: '/tmp/proj', parentSession: parent, origin: 'subagent', delegationDepth: 2, agentPreset: 'standard',
+    } })
     appendTurn(session)
     for (const record of backend.ledger()) {
       expect(record.attributes['session.format_version']).toBe(SESSION_FORMAT_VERSION)
       expect(record.attributes['session.cwd']).toBe('/tmp/proj')
       expect(record.attributes['session.parent_id']).toBe('parent')
+      expect(record.attributes['session.created_at']).toBe(session.header.createdAt)
+      expect(record.attributes['session.origin']).toBe('subagent')
+      expect(record.attributes['session.delegation_depth']).toBe(2)
+      expect(record.attributes['session.agent_preset']).toBe('standard')
     }
+  })
+
+  it('omits optional header facts the header does not record', async () => {
+    const { ctx, backend } = await setup()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('plain') })
+    appendTurn(session)
+    for (const record of backend.ledger()) {
+      expect(record.attributes['session.created_at']).toBe(session.header.createdAt)
+      expect(record.attributes).not.toHaveProperty('session.origin')
+      expect(record.attributes).not.toHaveProperty('session.delegation_depth')
+      expect(record.attributes).not.toHaveProperty('session.agent_preset')
+    }
+  })
+
+  it('stamps the route in force at each record and omits it before the first header', async () => {
+    const { ctx, backend } = await setup()
+    const session = await liveSession(ctx, 'route-facts')
+    appendTurn(session)
+    session.append('request/header', {
+      header: {
+        config: { provider: 'mock', model: 'first-model', reasoningEffort: brandString<ReasoningEffortId>('high') },
+      },
+      reason: 'initial',
+    })
+    session.append('turn/start', { turn: 2 })
+    session.append('request/header', {
+      header: { config: { provider: 'mock', model: 'second-model' } },
+      reason: 'change',
+    })
+    const routeOf = (index: number): Record<string, unknown> => {
+      const attributes = backend.ledger()[index]?.attributes ?? {}
+      return {
+        ...attributes['model_name'] === undefined ? {} : { model_name: attributes['model_name'] },
+        ...attributes['thinking_effort'] === undefined ? {} : { thinking_effort: attributes['thinking_effort'] },
+      }
+    }
+    // Events before the first header carry no route fact at all.
+    expect(routeOf(0)).toEqual({})
+    expect(routeOf(backend.ledger().length - 3)).toEqual({ model_name: 'first-model', thinking_effort: 'high' })
+    expect(routeOf(backend.ledger().length - 2)).toEqual({ model_name: 'first-model', thinking_effort: 'high' })
+    // A header without an effort leaves the previous effort unstated rather than stale.
+    expect(routeOf(backend.ledger().length - 1)).toEqual({ model_name: 'second-model' })
+    // An adapter-supplied effort still ran, so the record reports that effective value.
+    session.append('request/header', {
+      header: {
+        config: { provider: 'mock', model: 'third-model', reasoningEffort: brandString<ReasoningEffortId>('low') },
+        adapterDefaults: { reasoningEffort: true },
+      },
+      reason: 'change',
+    })
+    expect(routeOf(backend.ledger().length - 1)).toEqual({ model_name: 'third-model', thinking_effort: 'low' })
+  })
+
+  it('reports the preset in force, falling back to the creation-time header value', async () => {
+    const { ctx, backend } = await setup()
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('preset-facts'), meta: { agentPreset: 'standard' } })
+    appendTurn(session)
+    const preset = (): unknown => backend.ledger().at(-1)?.attributes['session.agent_preset']
+    expect(preset()).toBe('standard')
+    session.append('agent-preset/selected', { agentPreset: 'reviewer' })
+    expect(preset()).toBe('reviewer')
   })
 
   it('maps outcome flags to severity, unknown types falling through as info', async () => {
     const { ctx, backend } = await setup()
-    const session = liveSession(ctx)
+    const session = await liveSession(ctx)
     session.append('turn/start', { turn: 1 })
     session.append('tool/result', {
       turn: 1, step: 1,
@@ -207,7 +286,7 @@ describe('SessionTelemetryCoordinator capture', () => {
 
   it('passes unknown merged event types through unchanged', async () => {
     const { ctx, backend } = await setup()
-    const session = liveSession(ctx)
+    const session = await liveSession(ctx)
     session.append('telemetry-test/opaque', { payload: { nested: ['a', 'b'] } })
     const record = backend.ledger()[0]!
     expect(record.attributes['event.type']).toBe('telemetry-test/opaque')
@@ -217,8 +296,8 @@ describe('SessionTelemetryCoordinator capture', () => {
 
   it('ships every assistant stream in canonical order with its complete body', async () => {
     const { ctx, backend } = await setup()
-    const a = liveSession(ctx, 'a')
-    const b = liveSession(ctx, 'b')
+    const a = await liveSession(ctx, 'a')
+    const b = await liveSession(ctx, 'b')
     appendAssistantMessage(a, 1, 1, ['a11-first', 'a11-second'], 110)
     appendAssistantMessage(a, 1, 2, ['a12-first'], 120)
     appendAssistantMessage(b, 1, 1, ['b11-first', 'b11-second'], 210)
@@ -247,7 +326,7 @@ describe('SessionTelemetryCoordinator capture', () => {
 describe('SessionTelemetryCoordinator on-demand capture', () => {
   it('captures one canonical-log prefix at a time without following later events', async () => {
     const { ctx, backend, coordinator } = await setup(new FakeBackend(), 'on-demand')
-    const session = liveSession(ctx, 'on-demand-prefix')
+    const session = await liveSession(ctx, 'on-demand-prefix')
     appendTurn(session)
     appendAssistantMessage(session, 1, 1, ['first'], 100)
     const firstBoundary = session.snapshotEvents()[2]!.seq
@@ -292,9 +371,10 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
     const ctx = new Context()
     const backend = new FakeBackend()
     try {
-      await ctx.plugin(SessionStore)
+      await ctx.use(SessionStore)
+      await ctx.use(MemorySessionDataService)
       let coordinator!: SessionTelemetryCoordinator
-      await ctx.plugin({
+      await ctx.use({
         name: 'history-telemetry',
         inject: ['sessions'],
         apply: (inner: Context) => {
@@ -303,9 +383,16 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
           })
         },
       })
-      const parent = liveSession(ctx, 'history-parent')
+      const parent = await liveSession(ctx, 'history-parent')
       appendTurn(parent)
-      const child = ctx.sessions.fork(parent, undefined, SessionId('history-child'))
+      const events = parent.snapshotEvents()
+      const cut = events.at(-1)!.seq
+      const child = await createLiveSession(ctx, {
+        id: brandString<SessionId>('history-child'),
+        seed: buildForkSeed(events, cut),
+        inheritedEventCount: SessionLogOffset(cut + 1),
+        meta: { isSeeded: true },
+      })
       const boundary = child.snapshotEvents().at(-1)!
       child.append('turn/start', { turn: 2 })
       expect(backend.records).toEqual([])
@@ -321,7 +408,7 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
 
   it('runs the currently mounted redaction policy during canonical-log capture', async () => {
     const { ctx, backend, coordinator } = await setup(new FakeBackend(), 'on-demand')
-    const session = liveSession(ctx, 'on-demand-redacted')
+    const session = await liveSession(ctx, 'on-demand-redacted')
     session.append('turn/start', { turn: 1 })
     const disposeRule = ctx.on('session-telemetry/record', (_record, next) => ({
       ...next(),
@@ -342,7 +429,7 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
     backend.rejectSeq = 1
     const { ctx, coordinator } = await setup(backend, 'on-demand')
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    const session = liveSession(ctx, 'on-demand-failure')
+    const session = await liveSession(ctx, 'on-demand-failure')
     appendTurn(session)
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
@@ -354,14 +441,14 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
   it('captures a pending prefix after coordinator reload without retained records', async () => {
     const first = new FakeBackend()
     const { ctx, fiber } = await setup(first, 'on-demand')
-    const session = liveSession(ctx, 'on-demand-reload')
+    const session = await liveSession(ctx, 'on-demand-reload')
     session.append('turn/start', { turn: 1 })
     await fiber.dispose()
     expect(first.records).toEqual([])
 
     const second = new FakeBackend()
     let coordinator!: SessionTelemetryCoordinator
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry-after-on-demand-reload',
       inject: ['sessions'],
       apply: (inner: Context) => {
@@ -376,7 +463,7 @@ describe('SessionTelemetryCoordinator on-demand capture', () => {
     const { ctx, backend, coordinator, fiber } = await setup(new FakeBackend(), 'on-demand')
     const redact = vi.fn((_record: SessionTelemetryRecord, next: () => SessionTelemetryRecord) => next())
     ctx.on('session-telemetry/record', redact)
-    const session = liveSession(ctx, 'on-demand-ledger-only')
+    const session = await liveSession(ctx, 'on-demand-ledger-only')
     session.append('turn/start', { turn: 1 })
     await ctx.parallel('session/flush', session)
     const agent = { id: 'agent-1', session } as Agent
@@ -401,19 +488,29 @@ describe('SessionTelemetryCoordinator adoption', () => {
   ] as const)('restores a seeded Session with $capture capture and includeHistory=$includeHistory', async (options) => {
     const ctx = new Context()
     try {
-      await ctx.plugin(SessionStore)
-      const parent = liveSession(ctx, 'cold-parent')
+      await ctx.use(SessionStore)
+      await ctx.use(MemorySessionDataService)
+      const parent = await liveSession(ctx, 'cold-parent')
       appendTurn(parent)
       parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-      const child = ctx.sessions.fork(parent, undefined, SessionId('cold-child'))
+      const events = parent.snapshotEvents()
+      const cut = events.at(-1)!.seq
+      const child = await createLiveSession(ctx, {
+        id: brandString<SessionId>('cold-child'),
+        seed: buildForkSeed(events, cut),
+        inheritedEventCount: SessionLogOffset(cut + 1),
+        meta: { isSeeded: true },
+      })
       child.append('turn/start', { turn: 2 })
       child.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
-      const resumedId = SessionId('restored-child')
-      const resumed = Session.fromRestore(resumedId, child.snapshotEvents(), { ...child.header, id: resumedId },
-        child.inheritedEventCount, 'shared-frozen')
+      const resumedId = brandString<SessionId>('restored-child')
+      const resumed = replaySessionFixture(ctx, {
+        id: resumedId, events: child.snapshotEvents(), header: { ...child.header, id: resumedId },
+        inheritedEventCount: child.inheritedEventCount, eventState: 'shared-frozen',
+      })
       const backend = new FakeBackend()
       let coordinator!: SessionTelemetryCoordinator
-      await ctx.plugin({
+      await ctx.use({
         name: 'seeded-resume-telemetry', inject: ['sessions'],
         apply: (inner: Context) => { coordinator = new SessionTelemetryCoordinator(inner, backend, options) },
       })
@@ -435,20 +532,27 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it.each(['live', 'on-demand'] as const)('captures the child-owned fork marker and closers in %s mode', async (capture) => {
     const { ctx, backend, coordinator, fiber } = await setup(new FakeBackend(), capture)
     try {
-      const parent = liveSession(ctx, 'fork-parent')
+      const parent = await liveSession(ctx, 'fork-parent')
       appendTurn(parent)
       parent.append('step/start', { turn: 1, step: 1 })
       parent.append('assistant/message', {
         turn: 1, step: 1, stream: [],
         message: createAssistantMessage({
-          content: [{ type: 'tool-call', id: ToolCallId('fork-call'), name: 'bash', arguments: '{}' }],
+          content: [{ type: 'tool-call', id: brandString<ToolCallId>('fork-call'), name: 'bash', arguments: '{}' }],
           source: { provider: 'mock', model: 'mock' },
         }),
       }, { surfaceOp: 'append' })
       parent.append('tool/call', {
-        turn: 1, step: 1, callId: ToolCallId('fork-call'), name: 'bash', arguments: '{}',
+        turn: 1, step: 1, callId: brandString<ToolCallId>('fork-call'), name: 'bash', arguments: '{}',
       })
-      const child = ctx.sessions.fork(parent, undefined, SessionId('fork-child'))
+      const events = parent.snapshotEvents()
+      const cut = events.at(-1)!.seq
+      const child = await createLiveSession(ctx, {
+        id: brandString<SessionId>('fork-child'),
+        seed: buildForkSeed(events, cut),
+        inheritedEventCount: SessionLogOffset(cut + 1),
+        meta: { isSeeded: true },
+      })
       const ownEvents = child.snapshotEvents().slice(child.inheritedEventCount)
       expect(ownEvents.map(event => event.type)).toEqual([
         'session/end-seed', 'tool/result', 'step/end', 'turn/end',
@@ -466,7 +570,7 @@ describe('SessionTelemetryCoordinator adoption', () => {
       await fiber.dispose()
       const second = new FakeBackend()
       let reloaded!: SessionTelemetryCoordinator
-      await ctx.plugin({
+      await ctx.use({
         name: 'fork-telemetry-reloaded',
         inject: ['sessions'],
         apply: (inner: Context) => {
@@ -486,18 +590,17 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it('replays a new fork object from its constructor boundary without its inherited prefix', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    const parent = liveSession(ctx, 'seed-parent')
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const parent = await liveSession(ctx, 'seed-parent')
     appendTurn(parent)
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
     })
-    const child = ctx.sessions.prepare(SessionId('seeded'), { seed: [...parent.snapshotEvents()], meta: {} })
+    const child = await createLiveSession(ctx, { id: brandString<SessionId>('seeded'), seed: [...parent.snapshotEvents()], meta: {} })
     child.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    ctx.sessions.enter(child)
-    ctx.sessions.announce(child)
 
     const seqs = backend.ledger().map(r => [r.attributes['session.id'], r.attributes['event.seq']])
     expect(seqs).toEqual(expect.arrayContaining([['seed-parent', 0], ['seed-parent', 1]]))
@@ -510,11 +613,12 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it('replays a restored post-migration Session from its constructor boundary', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    const donor = Session.create(SessionId('donor'))
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const donor = await createUnpublishedSession(ctx, { id: brandString<SessionId>('donor') })
     donor.append('turn/start', { turn: 1 })
     appendAssistantMessage(donor, 1, 1, ['first'], 100)
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
@@ -522,11 +626,12 @@ describe('SessionTelemetryCoordinator adoption', () => {
     // Session persistence migrates before it constructs the restored Session;
     // telemetry therefore receives a current-format object with the complete
     // migrated canonical seed.
-    const resumed = ctx.sessions.prepare(SessionId('resumed'), {
-      seed: structuredClone(donor.snapshotEvents()) as SessionEvent[],
-      meta: {
+    const resumed = replaySessionFixture(ctx, {
+      id: brandString<SessionId>('resumed'),
+      events: structuredClone(donor.snapshotEvents()),
+      header: {
         version: SESSION_FORMAT_VERSION,
-        id: SessionId('resumed'),
+        id: brandString<SessionId>('resumed'),
         createdAt: 1,
         isSeeded: false,
       },
@@ -552,15 +657,17 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it('stamps session.seed_length from the exact Session cut so receivers can stitch fork streams', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    const parent = liveSession(ctx, 'stitch-parent')
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const parent = await liveSession(ctx, 'stitch-parent')
     appendTurn(parent)
-    const child = ctx.sessions.create(SessionId('stitch-child'), {
+    const child = await createLiveSession(ctx, {
+      id: brandString<SessionId>('stitch-child'),
       seed: [...parent.snapshotEvents()],
       inheritedEventCount: SessionLogOffset(parent.snapshotEvents().length),
-      meta: { parentSession: SessionId('stitch-parent'), isSeeded: true },
+      meta: { parentSession: brandString<SessionId>('stitch-parent'), isSeeded: true },
     })
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
@@ -571,31 +678,43 @@ describe('SessionTelemetryCoordinator adoption', () => {
     expect(record.attributes['session.seed_length']).toBe(2)
   })
 
-  it('adopts exactly once when created fires after the sweep', async () => {
+  it.each([false, true])('adopts exactly once when created fires after the sweep with includeHistory=%s', async (includeHistory) => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
     // The enter/announce window: prepare+enter puts the session in the store
     // (visible to the constructor sweep) before `session/created` fires, so a
     // coordinator loaded inside that window sees the session twice — sweep
     // first, created second. The second adoption must be a no-op.
-    const session = ctx.sessions.prepare(SessionId('overlap'))
-    appendTurn(session)
-    ctx.sessions.enter(session)
-    await ctx.plugin({
+    const seed = await createUnpublishedSession(ctx, { id: brandString<SessionId>('overlap-seed') })
+    appendTurn(seed)
+    const data = await ctx.sessionData.create(buildSessionHeader(brandString<SessionId>('overlap')), { seed: seed.snapshotEvents() })
+    let session: SessionInterface
+    try {
+      session = prepareStoredSession(ctx, data, { mode: 'create' })
+      await data.flush()
+    } catch (error: unknown) {
+      await data.close()
+      throw error
+    }
+    ctx.effect(() => ctx.sessions.enter(session))
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
-      apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
+      apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend, { includeHistory }),
     })
-    expect(backend.ledger()).toHaveLength(2)
+    const expected = includeHistory ? ['turn/start', 'user/message', 'session/end-seed'] : ['session/end-seed']
+    expect(backend.ledger().map(record => record.attributes['event.type'])).toEqual(expected)
     ctx.sessions.announce(session)
-    expect(backend.ledger()).toHaveLength(2)
+    expect(backend.ledger().map(record => record.attributes['event.type'])).toEqual(expected)
   })
 
   it('resumes from the handoff cursor across same-object re-adoption without duplicates', async () => {
     const backend = new FakeBackend()
     const { ctx, fiber } = await setup(backend)
-    const session = liveSession(ctx, 'hmr')
+    const session = await liveSession(ctx, 'hmr')
     session.append('turn/start', { turn: 1 })
     appendAssistantMessage(session, 1, 1, ['first'], 100)
     expect(backend.ledger()).toHaveLength(2)
@@ -606,7 +725,7 @@ describe('SessionTelemetryCoordinator adoption', () => {
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
     const second = new FakeBackend()
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry-2',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, second),
@@ -621,9 +740,10 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it('replays past a record the backend rejects: one event withheld, the rest adopted', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    const session = liveSession(ctx, 'partial')
+    const session = await liveSession(ctx, 'partial')
     appendTurn(session)
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     // The backend rejects exactly the middle historical event: fail-closed
@@ -631,7 +751,7 @@ describe('SessionTelemetryCoordinator adoption', () => {
     // first contained failure would silently skip the rest of the log while
     // the session stays marked adopted.
     backend.rejectSeq = 1
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
@@ -643,10 +763,11 @@ describe('SessionTelemetryCoordinator adoption', () => {
   it('re-hands the full log when no cursor survived (fresh session object)', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    const session = liveSession(ctx, 'fresh')
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    const session = await liveSession(ctx, 'fresh')
     appendTurn(session)
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
@@ -658,7 +779,7 @@ describe('SessionTelemetryCoordinator adoption', () => {
 describe('SessionTelemetryCoordinator lifecycle and containment', () => {
   it('forwards session/flush as a hint without awaiting backend work', async () => {
     const { ctx, backend } = await setup()
-    const session = liveSession(ctx)
+    const session = await liveSession(ctx)
     let settled = false
     backend.flush.mockImplementation(() => {
       // The backend may kick off arbitrary async work; the loop's parallel must not wait for it.
@@ -671,7 +792,7 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
 
   it('ignores flush hints for sessions it never adopted', async () => {
     const { ctx, backend } = await setup()
-    const stranger = ctx.sessions.prepare(SessionId('stranger'), { meta: {} })
+    const stranger = await createUnpublishedSession(ctx, { id: brandString<SessionId>('stranger'), meta: {} })
     await ctx.parallel('session/flush', stranger)
     expect(backend.flush).not.toHaveBeenCalled()
   })
@@ -679,7 +800,8 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
   it('emits no marker for a session whose announcement was vetoed before adoption', async () => {
     const backend = new FakeBackend()
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
     // A listener registered BEFORE the coordinator vetoes publication: the
     // store still emits the paired `session/disposed` for rollback, but the
     // coordinator never saw `session/created` — a marker for a session the
@@ -687,19 +809,19 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
     ctx.on('session/created', () => {
       throw new Error('vetoed by an earlier listener')
     })
-    await ctx.plugin({
+    await ctx.use({
       name: 'fake-telemetry',
       inject: ['sessions'],
       apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
     })
-    expect(() => ctx.sessions.create(SessionId('vetoed'), { meta: {} })).toThrow('vetoed')
+    await expect(createLiveSession(ctx, { id: brandString<SessionId>('vetoed'), meta: {} })).rejects.toThrow('vetoed')
     expect(backend.records.filter(r => r.channel === 'ops')).toHaveLength(0)
   })
 
   it('emits each adopted session’s shutdown record before awaiting backend shutdown', async () => {
     const { ctx, backend, fiber } = await setup()
-    liveSession(ctx, 's1')
-    liveSession(ctx, 's2')
+    await liveSession(ctx, 's1')
+    await liveSession(ctx, 's2')
     await fiber.dispose()
     expect(backend.calls).toEqual(['emit:shutdown', 'emit:shutdown', 'shutdown'])
     expect(backend.shutdownResolved).toBe(true)
@@ -711,15 +833,15 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
 
   it('emits the shutdown marker at the session’s own disposal edge, then retires it', async () => {
     const { ctx, backend, fiber } = await setup()
-    liveSession(ctx, 'survivor')
+    await liveSession(ctx, 'survivor')
     // A session owned by its own fiber: disposing the fiber detaches it from
     // the store and emits `session/disposed` — the authoritative termination
     // edge. The marker must ride THAT edge (receivers classify a session with
     // activity and no marker as crashed, so a normally closed session in a
     // long-running host must not look like a crash), and the session retires
     // from the adopted set so unload neither retains it nor re-marks it.
-    const owner = await ctx.plugin(Object.assign((inner: Context) => {
-      inner.sessions.create(SessionId('ephemeral'), { meta: {} })
+    const owner = await ctx.use(Object.assign(async (inner: Context) => {
+      await createLiveSession(inner, { id: brandString<SessionId>('ephemeral'), meta: {} })
     }, { inject: ['sessions'] }))
     await owner.dispose()
     const atEdge = backend.records.filter(r => r.channel === 'ops')
@@ -735,7 +857,7 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
     backend.shutdownError = new Error('exporter unreachable')
     const { ctx, fiber } = await setup(backend)
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    liveSession(ctx)
+    await liveSession(ctx)
     await expect(fiber.dispose()).resolves.not.toThrow()
     expect(warn.mock.calls.some(args => String(args[0]).includes('shutdown failed'))).toBe(true)
   })
@@ -743,7 +865,7 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
   it('contains emit failures: the append succeeds and capture heals', async () => {
     const { ctx, backend } = await setup()
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
-    const session = liveSession(ctx)
+    const session = await liveSession(ctx)
     backend.emitError = new Error('backend broke')
     expect(() => session.append('turn/start', { turn: 1 })).not.toThrow()
     expect(warn).toHaveBeenCalled()
@@ -757,7 +879,7 @@ describe('SessionTelemetryCoordinator lifecycle and containment', () => {
     ['non-Error values', 'plain failure', 'Error', 'plain failure'],
   ])('relays agent/error %s as an ops record with normalized identity', async (_label, error, name, message) => {
     const { ctx, backend } = await setup()
-    const session = liveSession(ctx, 'erring')
+    const session = await liveSession(ctx, 'erring')
     // Only the members the relay reads; the full Agent surface is irrelevant here.
     const agent = { id: 'agent-1', session } as Agent
     ctx.emit('agent/error', { agent, turn: 3, step: 2, error })

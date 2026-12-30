@@ -1,5 +1,5 @@
-import { Context } from '@deepseek-ai/cordis'
-import { DeepSeekAccount, type AccountView, type PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
+import { Context, Service } from '@deepseek-ai/cordis'
+import type { DeepSeekAccount, AccountView, AccountUpdate, PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
 import { expect, it } from 'vitest'
 import { installPlatformSessionPublisher } from '../src/platform-session.ts'
 
@@ -8,29 +8,21 @@ const state: AccountView = {
   links: { usageUrl: 'https://platform.example/usage', topUpUrl: 'https://platform.example/top_up' },
 }
 
-class Account extends DeepSeekAccount {
-  getDeviceIdentity = async () => ({ osVersion: 'test-os' })
+class Account extends Service implements Pick<DeepSeekAccount, 'getPlatformSession' | 'watch'> {
+  constructor(ctx: Context) { super(ctx, 'deepseekAccount') }
   fail = false
+  identityChangesRequested = false
   ended = Promise.withResolvers<undefined>()
   reading = Promise.withResolvers<undefined>()
   finished = Promise.withResolvers<undefined>()
   read: () => Promise<PlatformSession | null> = async () => ({ origin: 'https://platform.example', userId: null, token: 'test' })
-  override async getState() { return state }
-  override async getProfile() { return null }
-  override async getBalance() { return null }
-  override async getUnnotifiedBonuses() { return null }
-  override async ackBonusNotified() { return false }
-  override async startSignIn() { return state }
-  override async cancelSignIn() { return state }
-  override async signOut() { return state }
-  override async rejectToken() {}
-  override async resolveToken() { return undefined }
-  override async getPlatformSession() { this.reading.resolve(undefined); return this.read() }
-  override async *watch(signal: AbortSignal) {
+  async getPlatformSession() { this.reading.resolve(undefined); return this.read() }
+  async *watch(signal: AbortSignal, includeIdentityChanges = false): AsyncIterable<AccountUpdate> {
+    this.identityChangesRequested = includeIdentityChanges
     const abort = () => { this.ended.resolve(undefined) }
     signal.addEventListener('abort', abort, { once: true })
     try {
-      yield state
+      yield { type: 'snapshot', state }
       await this.ended.promise
       if (this.fail) throw new Error('fixture subscription failure')
     } finally {
@@ -46,13 +38,16 @@ it('clears removed credentials and publishes the replacement provider session', 
   let delivered = Promise.withResolvers<undefined>()
   installPlatformSessionPublisher(ctx, (session) => { sessions.push(session); delivered.resolve(undefined) })
   try {
-    const first = await ctx.plugin(Account)
+    const first = await ctx.use(Account)
     await delivered.promise
+    expect(ctx.deepseekAccount).toBeInstanceOf(Account)
+    if (!(ctx.deepseekAccount instanceof Account)) throw new Error('missing account fixture')
+    expect(ctx.deepseekAccount.identityChangesRequested).toBe(true)
     expect(sessions.at(-1)?.token).toBe('test')
     await first.dispose()
     expect(sessions.at(-1)).toBeNull()
     delivered = Promise.withResolvers<undefined>()
-    await ctx.plugin((scope) => {
+    await ctx.use((scope) => {
       const replacement = new Account(scope)
       replacement.read = async () => ({ origin: 'https://platform.example', userId: null, token: 'replacement' })
     })
@@ -68,7 +63,7 @@ it.each([false, true])('clears credentials when the account stream ends (failure
   const cleared = Promise.withResolvers<undefined>()
   installPlatformSessionPublisher(ctx, (session) => { if (session === null) cleared.resolve(undefined) })
   try {
-    await ctx.plugin(Account)
+    await ctx.use(Account)
     const account = ctx.get('deepseekAccount')
     expect(account).toBeInstanceOf(Account)
     if (!(account instanceof Account)) throw new Error('missing account fixture')
@@ -89,7 +84,7 @@ it('suppresses a credential read that completes during provider disposal', async
   const sessions: (PlatformSession | null)[] = []
   installPlatformSessionPublisher(ctx, (session) => { sessions.push(session); if (session === null) cleared.resolve(undefined) })
   try {
-    const provider = await ctx.plugin((scope) => {
+    const provider = await ctx.use((scope) => {
       const account = new Account(scope)
       account.read = () => pending.promise
     })

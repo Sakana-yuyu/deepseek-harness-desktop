@@ -20,17 +20,17 @@ it.each([
   expect(rows).toHaveLength(1)
   expect(rows[0]!.name).toBe('@deepseek-ai/dsh-client-ui-sidebar-browser')
   const configured = applyEntryPatches(rows, override === undefined ? [] : [{ id: 'ui-sidebar-browser', disabled: override }],
-    (message) => { throw new Error(message) })
+    (message) => { throw new Error(message) }).data
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   if (profile !== undefined) {
     ctx.provide('profileContext', {
       name: profile, dir: '/profile', patchPath: '/profile/cordis.patch.yml', installAnchor: '/profile/package.json',
-      cwd: '/workspace', home: '/home', startedBundles: [], overlays: [], telemetryDisabledEnv: undefined,
+      cwd: '/workspace', home: '/home', startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
     })
   }
   ctx.baseUrl = 'file:///'
-  await ctx.plugin(Loader).await()
+  await ctx.use(Loader).await()
   // Keep the real companion in the source-plane loader without native package resolution.
   ctx.loader.builtins.browser = Browser
   await ctx.loader.root.update([{ ...configured[0]!, name: 'cordis:browser' }])

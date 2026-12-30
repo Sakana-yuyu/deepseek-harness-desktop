@@ -256,6 +256,33 @@ Additional instructions from: nested\AGENTS.md`,
 })
 
 describe('normalizeSessionLog', () => {
+  it.each([
+    { format: 'full UUIDs', ids: ['bash-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'bash-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'] },
+    { format: 'short UUIDs', ids: ['bash-aaaaaaaaaaaaaaaa', 'bash-bbbbbbbbbbbbbbbb'] },
+  ])('keeps $format distinct in single-log and single-snapshot paths', ({ ids }) => {
+    const raw = [
+      { type: 'session', version: 0, id: ctx.sessionIds[0], cwd: ctx.cwd, createdAt: 100 },
+      { type: 'user/message', data: { text: 'Keep {{id:1}} literal.' } },
+      ...ids.flatMap(jobId => [
+        { type: 'job/registered', data: { jobId, startedAt: 100 } },
+        { type: 'job/settled', data: { jobId, startedAt: 100, finishedAt: 200 } },
+      ]),
+      { type: 'tool/call', data: { arguments: JSON.stringify({ job_id: ids[0] }) } },
+      { type: 'tool/result', data: { message: { content: [{ type: 'text', text: `read ${ids[0]}` }] } } },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n'
+    for (const normalize of [normalizeSessionLog, normalizeSessionSnapshot]) {
+      const output = normalize(raw, ctx)
+      const jobs = output.split('\n').filter(Boolean).map(line => JSON.parse(line) as { type: string; data: { jobId: string } })
+        .filter(record => record.type.startsWith('job/'))
+      expect(jobs.map(record => record.data.jobId)).toEqual(['{{id:2}}', '{{id:2}}', '{{id:3}}', '{{id:3}}'])
+      const call = output.split('\n').filter(Boolean).map(line => JSON.parse(line) as { type: string; data: { arguments: string } })
+        .find(record => record.type === 'tool/call')
+      expect(JSON.parse(call!.data.arguments)).toEqual({ job_id: '{{id:2}}' })
+      expect(output).toContain('read {{id:2}}')
+      expect(output).toContain('Keep {{id:1}} literal.')
+      expect(normalize(output, ctx)).toBe(output)
+    }
+  })
   it('normalizes only message-feedback item clocks', () => {
     const item = { messageId: 'answer', version: 'version', createdAt: 123, updatedAt: 456, note: 'keep 123' }
     const input = ['feedback/message-put', 'tool/result'].map(type => JSON.stringify({ type, data: { item } })).join('\n')
@@ -517,15 +544,42 @@ describe('normalizeSessionLog', () => {
       time: 5,
       data: { operation: 'create', createdAt: 123, updatedAt: 124 },
     })
-    const tool = JSON.stringify({ type: 'tool/result', seq: 3, time: 6, data: { createdAt: 125 } })
-    const goalWithoutClocks = JSON.stringify({ type: 'goal/change', seq: 4, time: 7, data: { operation: 'resume' } })
-    const out = normalizeSessionLog(`${header({})}\n${goal}\n${tool}\n${goalWithoutClocks}\n`, ctx)
+    const cleared = JSON.stringify({
+      type: 'goal/change',
+      seq: 3,
+      time: 6,
+      data: { operation: 'clear', clearedAt: 126 },
+    })
+    const tool = JSON.stringify({ type: 'tool/result', seq: 4, time: 7, data: { createdAt: 125, clearedAt: 127 } })
+    const goalWithoutClocks = JSON.stringify({ type: 'goal/change', seq: 5, time: 8, data: { operation: 'resume' } })
+    const out = normalizeSessionLog(`${header({})}\n${goal}\n${cleared}\n${tool}\n${goalWithoutClocks}\n`, ctx)
     expect(out).toContain('"operation":"create","createdAt":0,"updatedAt":0')
-    expect(out).toContain('"createdAt":125')
+    expect(out).toContain('"operation":"clear","clearedAt":0')
+    expect(out).toContain('"createdAt":125,"clearedAt":127')
     expect(out).toContain('"operation":"resume"')
   })
 
-  it('normalizes subagent catalog child creation clocks', () => {
+  it('normalizes job lifecycle clocks while preserving user timestamps and uncertainty', () => {
+    const input = [
+      header({}),
+      { type: 'job/registered', data: { startedAt: 100, jobId: 'bash-1' } },
+      { type: 'job/settled', data: { startedAt: 100, finishedAt: 200, producerReported: false } },
+      { type: 'job/registered', data: {} },
+      { type: 'job/settled', data: null },
+      { type: 'job/settled', data: 'invalid fixture remains invalid' },
+      { type: 'tool/result', data: { startedAt: 300, finishedAt: 400 } },
+    ].map(value => typeof value === 'string' ? value : JSON.stringify(value)).join('\n') + '\n'
+    const normalized = normalizeSessionLog(input, ctx).trim().split('\n')
+      .map(line => JSON.parse(line) as { data?: unknown })
+    expect(normalized[1]?.data).toEqual({ startedAt: 0, jobId: 'bash-1' })
+    expect(normalized[2]?.data).toEqual({ startedAt: 0, finishedAt: 0, producerReported: false })
+    expect(normalized[3]?.data).toEqual({})
+    expect(normalized[4]?.data).toBeNull()
+    expect(normalized[5]?.data).toBe('invalid fixture remains invalid')
+    expect(normalized[6]?.data).toEqual({ startedAt: 300, finishedAt: 400 })
+  })
+
+  it('normalizes subagent catalog and sidechat forked child creation clocks', () => {
     const catalog = JSON.stringify({
       type: 'subagent/catalog',
       seq: 2,
@@ -537,8 +591,19 @@ describe('normalizeSessionLog', () => {
         mode: 'one-shot',
       },
     })
-    const out = normalizeSessionLog(`${header({})}\n${catalog}\n`, ctx)
-    expect(out).toContain('"childCreatedAt":0')
+    const sidechat = JSON.stringify({
+      type: 'plugin:client-ui-sidechat/forked',
+      seq: 3,
+      time: 6,
+      ignorable: true,
+      data: {
+        sourceId: 'parent',
+        childId: 'side-child',
+        childCreatedAt: 456,
+      },
+    })
+    const out = normalizeSessionLog(`${header({})}\n${catalog}\n${sidechat}\n`, ctx)
+    expect(out.match(/"childCreatedAt":0/g)).toHaveLength(2)
   })
 
   it('handles complete envelopes when optional normalized fields are absent', () => {
@@ -1034,6 +1099,21 @@ describe('tokenizeSessionFixtureCwd', () => {
     expect(tokenizeSessionFixtureCwd(out)).toBe(out)
   })
 
+  it('preserves an independent Session directory relative to the scenario workspace', () => {
+    const workspace = '/tmp/snapshot-sessions-abc123'
+    const raw = [
+      JSON.stringify({ type: 'session', id: 'recipient', cwd: `${workspace}/recipient` }),
+      JSON.stringify({ type: 'user/message', data: { content: [{
+        type: 'text', text: `Recipient directory: ${workspace}/recipient; sender directory: ${workspace}`,
+      }] } }),
+      '',
+    ].join('\n')
+    const output = tokenizeSessionFixtureCwd(raw, workspace)
+    expect(output).toContain('"cwd":"{{cwd}}/recipient"')
+    expect(output).toContain('Recipient directory: {{cwd}}/recipient; sender directory: {{cwd}}')
+    expect(tokenizeSessionFixtureCwd(output, '{{cwd}}')).toBe(output)
+  })
+
   it('rejects a log without a session cwd', () => {
     expect(() => tokenizeSessionFixtureCwd('')).toThrow(
       'acp-snapshot: cannot tokenize a cwd without a basename',
@@ -1180,6 +1260,23 @@ describe('scrubSessionSnapshot', () => {
     expect(scrubSessionSnapshot(output)).toBe(output)
   })
 
+  it('normalizes Timeline task clocks and receipts without changing descriptions', () => {
+    const records = [
+      { type: 'session', id: 's' },
+      { type: 'plugin:timeline/tree', data: { tree: {
+        createdAt: 12, lastTaskUpdate: 15, tasks: [{ title: 'Keep 12', createdAt: 12, updatedAt: 15 }],
+      }, receipt: { at: 15, previousAt: null } } },
+      { type: 'plugin:timeline/tree', data: {} },
+      { type: 'tool/result', data: { meta: { timeline: { at: 15, previousAt: 12 }, createdAt: 12 } } },
+    ]
+    const input = records.map(record => JSON.stringify(record)).join('\n')
+    const output = scrubSessionSnapshot(input)
+    expect(output).toContain('"createdAt":0,"lastTaskUpdate":0,"tasks":[{"title":"Keep 12","createdAt":0,"updatedAt":0}]')
+    expect(output).toContain('"receipt":{"at":0,"previousAt":null}')
+    expect(output).toContain('"timeline":{"at":0,"previousAt":0},"createdAt":12')
+    expect(scrubSessionSnapshot(output)).toBe(output)
+  })
+
   it('preserves the header while projecting and scrubbing each body record', () => {
     const header = '  {"type":"session","version":0,"id":"s","createdAt":7}  '
     const system = systemMessageEvent('secret', 0)
@@ -1208,6 +1305,31 @@ describe('scrubSessionSnapshot', () => {
 })
 
 describe('scrubSystemPrompts', () => {
+  it('scrubs source and notice text while retaining separators and attribution', () => {
+    const source = { kind: 'system-prompt', sections: [
+      { name: 'workspace', order: 0, state: 'active', contentIndex: 1, noticeIndex: [0] },
+      { name: 'plugin', order: 1, state: 'retired', noticeIndex: [3] },
+    ] }
+    const record = { type: 'system/message', data: { message: {
+      content: [
+        { type: 'text', text: 'Replacement notice.\n\n' },
+        { type: 'text', text: 'Workspace /volatile/path' },
+        { type: 'text', text: '\n\n' },
+        { type: 'text', text: 'Plugin retired.' },
+      ], source,
+    } } }
+    const normalized = scrubSystemPrompts(JSON.stringify(record))
+    expect(JSON.parse(normalized)).toEqual({ type: 'system/message', data: { message: {
+      content: [
+        { type: 'text', text: '{{system}}\n\n' },
+        { type: 'text', text: '{{system}}' },
+        { type: 'text', text: '\n\n' },
+        { type: 'text', text: '{{system}}' },
+      ], source,
+    } } })
+    expect(scrubSystemPrompts(normalized)).toBe(normalized)
+  })
+
   it('scrubs only system/message text while keeping header tools verbatim', () => {
     const header = JSON.stringify({
       type: 'request/header', seq: 1, time: 2,

@@ -1,15 +1,9 @@
 /**
- * The guide tab's identity, the page-address scheme, and default page selection.
- *
- * These live in the contract because two sides need them and neither may read
- * the other: the store seeds new panes from the registry, and the guide
- * domain registers the type under the same kind.
- *
- * The docking kit treats `kind` as opaque, so these strings mean something only
- * here and in the registry. Both types go through the same two stages any other
- * type would use — the guide is not special in the machinery, only in being
- * always available.
+ * Shares page identity and default selection between the registry and layout store. The guide uses
+ * ordinary tab registration and remains available for empty panes.
+ * @see [The guide](../../../README.md#the-guide)
  */
+import type { TabRecord } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { SidebarRightTabRegistry } from '../tab-registry.ts'
 
 /** One pane's initial page, resolved from the current registered guide entries. */
@@ -44,4 +38,20 @@ export const GUIDE_KIND = 'guide'
  */
 export function pageAddress(kind: string): string {
   return `sidebar://${kind}`
+}
+
+/** Namespace content keys separately from page instances of the same kind.
+ * @param kind - registered tab kind.
+ * @returns the reserved address prefix for a window's transient content.
+ */
+export function contentPrefix(kind: string): string {
+  return `${pageAddress(kind)}/content/`
+}
+
+/** Recognize a transient content occurrence without loading its plugin.
+ * @param tab - tab identity saved in the layout.
+ * @returns whether openContent owns this occurrence's window-local content.
+ */
+export function isContentTab(tab: TabRecord): boolean {
+  return tab.contentId.startsWith(contentPrefix(tab.kind))
 }

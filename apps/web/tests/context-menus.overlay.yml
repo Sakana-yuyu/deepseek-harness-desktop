@@ -1,0 +1,4 @@
+# Context gestures do not query the runner's native file associations.
+- id: workspace-files
+  config:
+    nativeOpen: false

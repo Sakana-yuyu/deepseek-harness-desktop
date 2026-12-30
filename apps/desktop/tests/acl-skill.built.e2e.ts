@@ -48,14 +48,14 @@ const { default: SkillRegistry } = await import(pathToFileURL(require.resolve('@
 const { registerAclDiagnosisSkill, ACL_DIAGNOSIS_SKILL } = await import(pathToFileURL(join(archive, 'lib/index.js')));
 const ctx = new Context();
 try {
-  await ctx.plugin(SkillRegistry);
-  const fiber = await ctx.plugin({ name: 'acl-skill-archive-probe', inject: ['skills'], apply: registerAclDiagnosisSkill });
+  await ctx.use(SkillRegistry);
+  const fiber = await ctx.use({ name: 'acl-skill-archive-probe', inject: ['skills'], apply: registerAclDiagnosisSkill });
   const skill = await ctx.skills.get(ACL_DIAGNOSIS_SKILL);
   assert.equal(skill.resourceBase.kind, 'directory');
   const directory = skill.resourceBase.path;
   assert.ok(!directory.includes('.asar'));
   const output = execFileSync('pwsh', ['-NoProfile', '-NonInteractive', '-File',
-    join(directory, 'scripts/diagnose-windows-sandbox-acl.ps1'), '-Path', root],
+    join(directory, 'scripts/diagnose-windows-sandbox-acl.ps1'), '-Path', root, '-AllowRoot', root, '-Out', join(root, 'out')],
     { encoding: 'utf8', timeout: 30000, windowsHide: true });
   assert.ok(output.includes('READABLE=True'));
   await fiber.dispose();

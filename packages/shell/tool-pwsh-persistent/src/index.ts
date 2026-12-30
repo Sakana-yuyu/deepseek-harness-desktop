@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-tool-pwsh-persistent
  */
 
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -12,7 +13,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { truncateWithoutSplittingSurrogatePair } from '@deepseek-ai/dsh-output-retention'
 import type { TerminalReadResult, TerminalSessionId } from '@deepseek-ai/dsh-terminal'
 import { deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 
 // TODO: Replace the file-search advice; arbitrary command output need not come from a searchable file.
 const TRUNCATED_MESSAGE = '<response clipped><NOTE>To save on context only part of this file has been shown to you. You should retry this tool after you have searched inside the file with Select-String in order to find the line numbers of what you are looking for.</NOTE>'
@@ -74,8 +75,7 @@ function markers(): CommandMarkers {
  * Backtick escapes keep every character literal: backtick first so the
  * escapes this function inserts are never re-escaped, `$` so no expansion
  * happens at wrapper construction, and `\r\n`/ESC so multi-line commands and
- * raw control bytes ride one physical input line and a literal newline can
- * never terminate the submitted line early.
+ * raw control bytes ride one physical input line without PSReadLine mangling.
  * @param value - the model's PowerShell command text.
  * @returns the escaped double-quoted-string body.
  */
@@ -90,7 +90,7 @@ function quoteForPwsh(value: string): string {
 }
 
 function wrapCommand(command: string, marker: CommandMarkers): string {
-  // Keep the wrapper on one physical line: the terminal echoes the submitted
+  // Keep the wrapper on one physical line: PSReadLine renders the echoed
   // input, and a wrapped line would split the echo the extraction strips.
   // The echoed END nonce can never fabricate completion because the status
   // regex needs digits immediately after it and the echo continues with
@@ -109,32 +109,23 @@ function commandOutput(
   wrapper: string,
 ): CapturedOutput | undefined {
   const text = snapshot.text
-  // Scan END-marker occurrences from the last toward the first: terminal
-  // repaint can re-emit marker text after the real completion line, and the
-  // completion status may carry repaint padding before its line break. The
-  // echo can never fabricate completion because its END nonce continues with
-  // a quote character instead of status digits.
-  let end = text.lastIndexOf(marker.end)
-  while (end >= 0) {
-    const status = /^ *(\d+) *(?=\r?\n)/.exec(text.slice(end + marker.end.length))?.[1]
-    if (status !== undefined) {
-      const startMarker = text.lastIndexOf(marker.start, end)
-      const start = startMarker < 0 ? 0 : startMarker + marker.start.length
-      let captured = text.slice(start, end)
-      // The echo carries the wrapper source (including both marker nonces)
-      // before the real markers; anchor on the real markers excludes it, and
-      // stripping the wrapper covers the rare case where the real START
-      // scrolled out and extraction fell back to the echoed copy.
-      captured = captured.replaceAll(wrapper, '')
-      return {
-        text: captured.replace(/^\r?\n/, '').replace(/\r?\n$/, ''),
-        incomplete: startMarker < 0,
-        exitCode: Number(status),
-      }
-    }
-    end = end > 0 ? text.lastIndexOf(marker.end, end - 1) : -1
+  const end = text.lastIndexOf(marker.end)
+  // Terminal padding belongs to the status line, not to captured command output.
+  const status = /^(\d+) *\r?\n/.exec(text.slice(end + marker.end.length))?.[1]
+  if (status === undefined) return undefined
+  const startMarker = text.lastIndexOf(marker.start, end)
+  const start = startMarker < 0 ? 0 : startMarker + marker.start.length
+  let captured = text.slice(start, end)
+  // The PSReadLine echo carries the wrapper source (including both marker
+  // nonces) before the real markers; anchor on the real markers excludes it,
+  // and stripping the wrapper covers the rare case where the real START
+  // scrolled out and extraction fell back to the echoed copy.
+  captured = captured.replaceAll(wrapper, '')
+  return {
+    text: captured.replace(/^\r?\n/, '').replace(/\r?\n$/, ''),
+    incomplete: startMarker < 0,
+    exitCode: Number(status),
   }
-  return undefined
 }
 
 function partialOutput(
@@ -286,10 +277,10 @@ function persistentShells(ctx: Context, config: ResolvedConfig): PersistentShell
     const combinedSignal = AbortSignal.any([signal, lifecycle.signal])
     const creation = (async () => {
       try {
-        const cwd = owner.session.header.cwd
+        const cwd = await ctx.workingDirectory.ensure(owner, combinedSignal)
         const spawned = await ctx.terminals.spawn(owner, {
           type: config.backendType,
-          ...cwd === undefined ? {} : { cwd },
+          cwd,
         }, combinedSignal)
         live.set(owner, spawned.sessionId)
         if (!ownerCleanupInstalled.has(owner)) {
@@ -448,9 +439,9 @@ function registerPersistentPwsh(ctx: Context, config: ResolvedConfig): void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args, exec) {
-      if (args.command.trim().length === 0) throw new Error('command must be a non-empty string')
+      if (args.command.trim().length === 0) throw new ToolArgsError(['command must be a non-empty string'])
       const owner = exec.agent
-      if (owner === undefined) throw new Error('pwsh requires an owning agent session')
+      if (owner === undefined) throw new ToolContextUnavailableError('pwsh requires an owning agent session')
       return serialized(owner, async () => {
         if (exec.signal.aborted) return '' // ToolRuntime publishes ABORTED after settlement.
         return executeCommand(ctx, shells, owner, args.command, config, exec.signal)
@@ -461,7 +452,7 @@ function registerPersistentPwsh(ctx: Context, config: ResolvedConfig): void {
 }
 
 export const name = 'tool-pwsh-persistent'
-export const inject = ['tools', 'terminals']
+export const inject = ['tools', 'terminals', 'workingDirectory']
 
 /** Configuration for the persistent pwsh tool. */
 export interface Config {

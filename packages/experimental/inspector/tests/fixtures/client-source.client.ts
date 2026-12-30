@@ -6,6 +6,7 @@ import WebSocket from 'ws'
 import { ClientInspectorSource } from '../../src/client/bridge/transport.ts'
 import { ClientSourceCatalog } from '../../src/client/cdp/sources.ts'
 import { publishCordisTree } from '../../src/client/inspection/cordis.ts'
+import { maxStatePayloadBytes } from '../../src/shared/bridge/buffer.ts'
 import { inspectorId } from '../../src/shared/bridge/ids.ts'
 import type { InspectorClientBootstrap } from '../../src/shared/bridge/messages/control.ts'
 import type { InspectorJsonValue } from '../../src/shared/json.ts'
@@ -50,7 +51,7 @@ globalThis.WebSocket = WebSocket as unknown as typeof globalThis.WebSocket
 console.log = () => {}
 
 const context = new Context()
-const childFiber = context.plugin({ name: 'client-child', apply() {} })
+const childFiber = context.use({ name: 'client-child', apply() {} })
 await childFiber.await()
 Reflect.set(globalThis, '__cordisClientProbe', context)
 Reflect.set(globalThis, '__cordisClientFiberProbe', childFiber)
@@ -69,7 +70,7 @@ const sourceCatalog = input.sourceCatalog === undefined
 const source = new ClientInspectorSource(input.bootstrap, input.label, sourceCatalog)
 const disposeCordis = publishCordisTree(context, source, {
   maxNodes: input.bootstrap.maxCordisNodes,
-  maxBytes: input.bootstrap.maxFrameBytes - 4_096,
+  maxBytes: maxStatePayloadBytes(input.bootstrap.maxFrameBytes),
 })
 const service = createInspectorService(source)
 let addedFiber: Fiber | undefined
@@ -90,7 +91,7 @@ port.on('message', (message: ClientFixtureRequest) => {
     },
   )
 })
-port.postMessage({ type: 'ready', fiberUid: childFiber.uid })
+port.postMessage({ type: 'ready', fiberUid: childFiber.id })
 
 async function dispatch(message: ClientFixtureRequest): Promise<unknown> {
   switch (message.op) {
@@ -124,9 +125,9 @@ async function dispatch(message: ClientFixtureRequest): Promise<unknown> {
       context.emit('internal/status', childFiber.ctx.fiber, childFiber.ctx.fiber.state)
       return undefined
     case 'add-fiber':
-      addedFiber = context.plugin({ name: 'dynamic-client-child', apply() {} }).ctx.fiber
+      addedFiber = context.use({ name: 'dynamic-client-child', apply() {} }).ctx.fiber
       await addedFiber.await()
-      return addedFiber.uid
+      return addedFiber.id
     case 'remove-fiber':
       await addedFiber?.dispose()
       addedFiber = undefined

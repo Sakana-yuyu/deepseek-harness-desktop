@@ -21,6 +21,9 @@
       "path": "../../packages/boot/app-boot"
     },
     {
+      "path": "../../packages/util/official-bundles"
+    },
+    {
       "path": "../../packages/boot/cmdline"
     },
     {
@@ -33,7 +36,7 @@
       "path": "../../packages/bundle/web-app"
     },
     {
-      "path": "../../packages/host/webserver"
+      "path": "../../packages/host/webserver/tsconfig.host.json"
     },
     {
       "path": "../../packages/host/frontend-static"

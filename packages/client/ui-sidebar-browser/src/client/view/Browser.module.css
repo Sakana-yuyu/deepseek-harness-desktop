@@ -34,9 +34,11 @@
   cursor: pointer;
 }
 
-.tool:hover:not(:disabled) {
-  color: var(--dsw-alias-label-primary);
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .tool:hover:not(:disabled) {
+    color: var(--dsw-alias-label-primary);
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .tool:disabled {
@@ -194,11 +196,6 @@
   height: 100%;
   border: 0;
   -webkit-app-region: no-drag;
-}
-
-/* Native guest input must not consume a docking gesture's window events. */
-:global(html:has([data-dockkit-pointer])) .webview {
-  pointer-events: none;
 }
 
 .start {

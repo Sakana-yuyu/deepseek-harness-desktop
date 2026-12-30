@@ -1,10 +1,13 @@
-- dialog "选择要添加的模型":
-  - heading "选择要添加的模型" [level=2]
+- dialog "选择模型":
+  - heading "选择模型" [level=2]
   - button "关闭"
-  - paragraph: 以下是模型提供商的可用模型，勾选要添加的模型。
+  - paragraph: 以下是模型提供商的可用模型，勾选的模型即为模型列表。
   - searchbox "搜索模型"
   - button "取消全选"
   - list:
+    - listitem:
+      - checkbox "DeepSeek-Flash" [checked]
+      - text: DeepSeek-Flash
     - listitem:
       - checkbox "MiniMax-M2.7" [checked]
       - text: MiniMax-M2.7
@@ -14,5 +17,14 @@
     - listitem:
       - checkbox "MiniMax-M3" [checked]
       - text: MiniMax-M3
+    - listitem:
+      - checkbox "MiniMax-M3.1-Flash" [checked]
+      - text: MiniMax-M3.1-Flash
+    - listitem:
+      - checkbox "MiniMax-M4" [checked]
+      - text: MiniMax-M4
+    - listitem:
+      - checkbox "MiniMax-M4-Highspeed" [checked]
+      - text: MiniMax-M4-Highspeed
   - button "取消"
-  - button "添加所选"
+  - button "更新列表"

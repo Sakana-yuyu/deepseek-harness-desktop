@@ -30,13 +30,16 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../core/agent"
     },
     {
       "path": "../../core/system-prompt"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../session/session-projection"
     }
   ]
 }

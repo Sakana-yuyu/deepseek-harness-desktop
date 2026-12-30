@@ -6,32 +6,41 @@
   en: b1631dcf25e805a1
   zh: 8ded02e2ae87f00b
 /configure-models/configure-deepseek:
-  en: 2c6b665adc256b4e
-  zh: 2240e4c1573ebe9c
+  en: 2dbcf2b118d86e56
+  zh: 5cdc728de0ff3e42
 /configure-models/add-a-third-party-provider:
-  en: 0fe5f88e692f618c
-  zh: 4f2e493818d8934f
+  en: 1043fe672fc51d1a
+  zh: fdf7974f32be6096
 /configure-models/add-a-custom-model-api:
-  en: 17867305a3e1b52a
-  zh: 876fedf1f6f563e4
+  en: 1f55d7d94cbfbd80
+  zh: 94e5a8bc7625d760
 /configure-models/add-a-custom-model-api/discover-models:
-  en: 97318c5a115199ff
-  zh: 0c455e4232cf0265
+  en: e0caf0279fcf62c9
+  zh: 88f9265d298762c7
 /configure-models/select-a-model:
-  en: 6a94264c99535caf
-  zh: f97bb0dc6a40c0d3
+  en: e92ca9bb46f87505
+  zh: 652c731b681e441c
+/configure-models/select-a-model/auxiliary-models:
+  en: 7fd642933573cc51
+  zh: 7e7514ce46626297
 /configure-models/advanced-configuration:
-  en: aaefe21c2fb77396
-  zh: c02d1e2a6b2a1290
+  en: ad5b204874494aeb
+  zh: b8f589f76e6c00ec
 /configure-models/advanced-configuration/image-input:
-  en: 75350cb615da03a4
-  zh: 6f8b3510085e4ac4
+  en: d63be1ec041236b7
+  zh: 0bd6b6e72e932dc8
+/configure-models/advanced-configuration/deepseek-account-models:
+  en: fc09d02a89b211a7
+  zh: e0f23a8912a24178
 /configure-models/advanced-configuration/reasoning-effort:
-  en: f7581a0760fdfd2c
-  zh: dc6eaa16f74a0e9f
+  en: 94d031658b759b07
+  zh: 5ca1a30b323c885b
 /configure-models/advanced-configuration/request-compatibility:
-  en: 6f52195d1502783e
-  zh: 34dbbeacb541afd4
+  en: cf531ba5fa83ecea
+  zh: 131cd734cfc06091
+/configure-models/advanced-configuration/providers-supplied-by-a-deployment:
+  en: 0b73233f039e4818
+  zh: d377cca36fdc812f
 /configure-models/troubleshooting:
-  en: 0477cd6fa2772d6b
-  zh: 780619fe998bdef7
+  en: 08b9519bde7ec55b
+  zh: 1447141349be1735

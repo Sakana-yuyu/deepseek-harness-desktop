@@ -1,4 +1,4 @@
-/* Context-occupancy pill below the composer plus its click-open breakdown
+/* Context-occupancy control below the composer plus its click-open breakdown
    panel (menu surface: elevation-prominent). */
 
 .root {
@@ -17,17 +17,24 @@
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   font-family: inherit;
-  font-size: var(--dsh-content-font-size-secondary, 13px);
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
   white-space: nowrap;
   cursor: pointer;
 }
 
-.trigger:hover,
 .trigger[aria-expanded='true'] {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
+}
+
+@media (hover: hover) {
+  .trigger:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
 }
 
 .track {
@@ -59,6 +66,23 @@
   line-height: 20px;
   color: var(--dsw-alias-label-secondary);
   cursor: default;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)));
+  overflow-x: hidden;
+  overflow-y: auto;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  /* Insets stay auto and margins hold the 8px gap and the window edges: WebKit
+     keeps a card in a `display: contents` portal on a sticky trigger that moves
+     while the transcript grows only when position-area places it; anchor()
+     insets, with or without fallbacks, leave it behind. */
+  position-area: top span-right;
+  margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 8px 0;
+  align-self: end;
+  justify-self: start;
+  position-try-fallbacks: --dsh-context-window, flip-block, --dsh-context-window flip-block, --dsh-context-tall, --dsh-context-viewport;
+  height: fit-content;
+  min-height: 0;
 }
 
 .header {
@@ -119,16 +143,15 @@
 }
 
 .colorSystem {
-  --meter-tint: var(--dsw-static-neutral-bluish-400);
+  --meter-tint: var(--dsw-alias-chart-system);
 }
 
 .colorTools {
-  /* The design platform ships no purple static token; violet-400 literal. */
-  --meter-tint: rgb(167, 139, 250);
+  --meter-tint: var(--dsw-alias-chart-tools);
 }
 
 .colorMessages {
-  --meter-tint: var(--dsw-static-blue-450);
+  --meter-tint: var(--dsw-alias-chart-messages);
 }
 
 .rows {
@@ -151,4 +174,29 @@
   margin: 0;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-primary);
+}
+
+/* Fallbacks keep the panel inside the window: above the trigger, below it, then
+   over it, first on the trigger's left edge and then across the window. The
+   last option always fits, so a resize never keeps an earlier choice.
+   Chromium stops trying after five fallbacks once it remembers an earlier
+   choice, so the list holds five. */
+@position-try --dsh-context-window {
+  position-area: top span-all;
+  margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 8px;
+  align-self: safe end;
+  justify-self: safe end;
+}
+
+@position-try --dsh-context-tall {
+  position-area: span-all span-right;
+  margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px 0;
+  align-self: safe start;
+}
+
+@position-try --dsh-context-viewport {
+  position-area: span-all;
+  margin: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px;
+  align-self: safe start;
+  justify-self: safe end;
 }

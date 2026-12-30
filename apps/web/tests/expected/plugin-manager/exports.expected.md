@@ -1,25 +1,37 @@
-- button "返回插件列表": 插件列表
-- button "卸载 @fixture/bundle": 卸载
-- switch "启用 @fixture/bundle"
 - heading "@fixture/bundle" [level=3]
 - text: v0.0.1
-- paragraph:
-  - code: "@fixture/bundle"
 - paragraph: Registry description for the fixture bundle.
-- heading "包含的组件" [level=4]
-- text: 共 3 个 · 3 已停用
-- list:
-  - listitem:
-    - text: "@fixture/bundle Registry description for the fixture bundle."
-    - code: fixture-row
-    - text: 已关闭
-  - listitem:
-    - text: 文件搜索 搜索工作区中的文件。
-    - code: fixture-search
-    - code: "@fixture/bundle/search"
-    - text: 已关闭
-  - listitem:
-    - text: 代码审查 审查工作区中的改动。
-    - code: fixture-review
-    - code: "@fixture/bundle/review"
-    - text: 已关闭
+- status
+- switch "启用 @fixture/bundle": 启用插件
+- button "更多"
+- tablist "@fixture/bundle":
+  - tab "设置" [selected]
+  - tab "概述"
+- tabpanel "设置":
+  - heading "包含的组件" [level=4]
+  - text: 共 3 个
+  - list:
+    - listitem:
+      - text: "@fixture/bundle Registry description for the fixture bundle."
+      - code: fixture-row
+      - text: 已关闭
+    - listitem:
+      - text: 文件搜索 搜索工作区中的文件。
+      - code: fixture-search
+      - code: "@fixture/bundle/search"
+      - text: 已关闭
+    - listitem:
+      - text: 代码审查 审查工作区中的改动。
+      - code: fixture-review
+      - code: "@fixture/bundle/review"
+      - text: 已关闭
+- complementary:
+  - heading "版本信息" [level=4]
+  - term: 当前版本
+  - definition: 0.0.1
+  - term: 代码来源
+  - definition:
+    - code: file:{{fixtures}}/fixture-bundle
+  - term: 包名
+  - definition:
+    - code: "@fixture/bundle"

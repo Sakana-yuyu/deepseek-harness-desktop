@@ -1,6 +1,6 @@
 /** Work-detail choices with radio-group keyboard navigation. */
-import type { KeyboardEvent, RefObject } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useCallback, type KeyboardEvent, type Ref } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { OnboardingProcess } from '../onboarding-settings.ts'
 import type { DesktopOnboardingProps } from './onboarding-contract.ts'
 import compactIcon from './assets/onboarding-compact.svg'
@@ -16,7 +16,7 @@ const options = [
 
 /** @param props - selected detail, localized copy and persistence callbacks. @returns the process step. */
 export function OnboardingProcessStep({ t, heading, busy, process, onSelect, onComplete }: Pick<DesktopOnboardingProps, 't'> & {
-  heading: RefObject<HTMLHeadingElement>
+  heading: Ref<HTMLHeadingElement>
   busy: boolean
   process: OnboardingProcess | null
   onSelect: (value: OnboardingProcess) => void
@@ -33,6 +33,7 @@ export function OnboardingProcessStep({ t, heading, busy, process, onSelect, onC
     onSelect(next.value)
     event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-process="${next.value}"]`)?.focus()
   }
+  const completeStep = useCallback((): void => { if (!busy) onComplete() }, [busy, onComplete])
   return <div className={`${css.content} ${css.process}`}>
     <div className={css.copy}>
       <h1 id="desktop-onboarding-title" ref={heading} tabIndex={-1}>{t('onboardingProcess')}</h1>
@@ -50,6 +51,6 @@ export function OnboardingProcessStep({ t, heading, busy, process, onSelect, onC
         <span className={css.cardDescription}>{t(option.descriptionKey)}</span>
       </button>)}
     </div>
-    <div className={css.primaryAction}>{process !== null && <Button className={css.action} variant="primary" aria-disabled={busy} onClick={() => { if (!busy) onComplete() }}>{t('onboardingEnter')}</Button>}</div>
+    <div className={css.primaryAction}>{process !== null && <Button className={css.action} variant="primary" aria-disabled={busy} onClick={completeStep}>{t('onboardingEnter')}</Button>}</div>
   </div>
 }

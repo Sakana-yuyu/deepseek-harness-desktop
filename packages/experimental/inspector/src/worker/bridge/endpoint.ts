@@ -6,6 +6,8 @@ import type { Duplex } from 'node:stream'
 import { WebSocketServer, type RawData, type WebSocket } from 'ws'
 import type { InspectorWorkerConfig } from '../../shared/bridge/messages/control.ts'
 import type { WorkerToSourceFrame } from '../../shared/bridge/messages/observation.ts'
+import type { InspectorSourceId } from '../../shared/bridge/ids.ts'
+import { readInspectorClientSelection } from '../../shared/web.ts'
 import { CdpSession } from '../cdp/session.ts'
 import type { CdpTransport } from '../cdp/protocol.ts'
 import type { NetworkDomain } from '../cdp/domains/network/session.ts'
@@ -14,6 +16,8 @@ import type { CordisRuntimeTreeReader } from '../../shared/cordis/reader.ts'
 import type { InspectorQueryRouter } from '../inspection/query-router.ts'
 import type { InspectorRealmRegistry } from '../inspection/realm-store.ts'
 import type { InspectorSourceRegistry, SourceConnection } from './hub.ts'
+import type { StallProfileFeed } from '../inspection/stall-profiler.ts'
+import { StallViewer } from './stall-http.ts'
 
 /** Bound endpoint information returned to the Host controller. */
 export interface InspectorEndpointInfo {
@@ -30,6 +34,8 @@ export class InspectorEndpoint {
   private readonly cdpSessions = new Map<WebSocket, CdpSession>()
   private readonly ingestConnections = new Map<WebSocket, SourceConnection>()
 
+  private readonly stallViewer: StallViewer
+
   constructor(
     private readonly config: InspectorWorkerConfig,
     private readonly sources: InspectorSourceRegistry,
@@ -38,7 +44,9 @@ export class InspectorEndpoint {
     private readonly cordisDom: CordisDomBackend,
     private readonly cordisTrees: CordisRuntimeTreeReader,
     private readonly queries: InspectorQueryRouter,
+    stalls: StallProfileFeed,
   ) {
+    this.stallViewer = new StallViewer(stalls, () => `http://${this.config.host}:${String(this.boundPort())}`)
     this.cdpServer = new WebSocketServer({ noServer: true, maxPayload: config.maxSourceFrameBytes })
     this.ingestServer = new WebSocketServer({ noServer: true, maxPayload: config.maxSourceFrameBytes })
   }
@@ -101,6 +109,7 @@ export class InspectorEndpoint {
       this.json(response, [this.target()])
       return
     }
+    if (this.stallViewer.handle(request, response)) return
     if (pathname === '/json/version') {
       this.json(response, {
         Browser: 'dsh-experimental-inspector/0',
@@ -114,43 +123,58 @@ export class InspectorEndpoint {
   }
 
   private handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
-    let pathname: string
+    // Node removes the server's socket error listener before `upgrade`; an unhandled peer reset would end the Worker.
+    socket.on('error', () => { socket.destroy() })
+    let url: URL
     try {
-      pathname = new URL(request.url ?? '/', 'http://inspector.invalid').pathname
+      url = new URL(request.url ?? '/', 'http://inspector.invalid')
     } catch {
       socket.destroy()
       return
     }
-    if (pathname === `/devtools/page/${this.config.targetId}`) {
-      this.cdpServer.handleUpgrade(request, socket, head, (ws) => { this.acceptCdp(ws) })
+    if (url.pathname === `/devtools/page/${this.config.targetId}`) {
+      let clientSourceId: InspectorSourceId | undefined
+      try {
+        clientSourceId = readInspectorClientSelection(url)
+      } catch (error) {
+        void error // Invalid selectors must not open an unfiltered connection.
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        return
+      }
+      this.cdpServer.handleUpgrade(request, socket, head, (ws) => { this.acceptCdp(ws, clientSourceId) })
       return
     }
-    if (pathname === '/ingest') {
+    if (url.pathname === '/ingest') {
       if (!this.authorizedClient(request)) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
         return
       }
+      const origin = request.headers.origin
+      if (origin !== undefined) this.stallViewer.observeAppOrigin(origin)
       this.ingestServer.handleUpgrade(request, socket, head, (ws) => { this.acceptIngest(ws) })
       return
     }
     socket.destroy()
   }
 
-  private acceptCdp(socket: WebSocket): void {
+  private acceptCdp(socket: WebSocket, clientSourceId: InspectorSourceId | undefined): void {
     const transport: CdpTransport = {
       send: (payload) => {
         if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(payload))
       },
       close: () => { socket.close(1008, 'invalid CDP request') },
     }
+    const target = { targetId: this.config.targetId, title: 'DeepSeek Harness Host' }
     const session = new CdpSession(
       transport,
-      { targetId: this.config.targetId, title: 'DeepSeek Harness Host' },
+      target,
       this.sources,
       this.network,
       this.realms,
       this.cordisDom,
       this.cordisTrees,
+      this.stallViewer,
+      clientSourceId,
     )
     this.cdpSessions.set(socket, session)
     socket.on('message', (data) => {

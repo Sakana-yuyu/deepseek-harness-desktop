@@ -8,6 +8,7 @@
  */
 
 import type { Readable, Writable } from 'node:stream'
+import { errorMessage } from '@deepseek-ai/dsh-error'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SubagentResult } from '@deepseek-ai/dsh-subagent'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
@@ -164,7 +165,7 @@ function thrown(value: unknown): Error {
 function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error
     ? signal.reason
-    : new Error(`subagent-codex: app-server request aborted: ${String(signal.reason)}`)
+    : new Error(`subagent-codex: app-server request aborted: ${errorMessage(signal.reason)}`)
 }
 
 async function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -205,6 +206,7 @@ export class CodexAppServerWire {
     readonly order: number
   }> = []
   private lastFinalAnswer: string | undefined
+  private lastPartialAnswer: string | undefined
   private lastUnphasedAnswer: string | undefined
   private diagnostic: string | undefined
   private failure: CodexWireFailureFacts | undefined
@@ -282,7 +284,7 @@ export class CodexAppServerWire {
 
   /**
    * Create the run's private ephemeral thread and retain its identity.
-   * @param cwd - parent Session workspace.
+   * @param cwd - selected child working directory.
    * @param signal - unpublished-start cancellation.
    */
   async startThread(cwd: string, signal: AbortSignal): Promise<void> {
@@ -368,7 +370,7 @@ export class CodexAppServerWire {
     const output = this.collectOutput()
     if (output.length === 0) {
       this.recordFailure({ stage: 'turn', category: 'invalid-result' })
-      throw new Error('subagent-codex: Codex completed without a final answer')
+      throw new Error('subagent-codex: Codex completed without an answer')
     }
     return { output, stopReason: 'completed' }
   }
@@ -386,11 +388,13 @@ export class CodexAppServerWire {
   }
 
   /**
-   * The best non-commentary answer observed so far, preserving exact bytes.
-   * @returns the selected final or nullable-phase text block, if any.
+   * The best non-commentary answer observed so far, preserving exact bytes:
+   * the latest `final_answer`, else the latest `partial_answer`, else the
+   * latest nullable-phase message.
+   * @returns the selected text block, if any.
    */
   collectOutput(): ContentBlock[] {
-    const selected = this.lastFinalAnswer ?? this.lastUnphasedAnswer
+    const selected = this.lastFinalAnswer ?? this.lastPartialAnswer ?? this.lastUnphasedAnswer
     return selected !== undefined && selected.trim().length > 0
       ? [{ type: 'text', text: selected }]
       : []
@@ -667,6 +671,11 @@ export class CodexAppServerWire {
         : (() => { throw new Error('subagent-codex: app-server returned an invalid agent message') })()
       if (item.phase === 'final_answer') {
         this.lastFinalAnswer = text
+      } else if (item.phase === 'partial_answer') {
+        // `MessagePhase::PartialAnswer` (openai/codex codex-rs/protocol/src/models.rs,
+        // app-server 0.162+): stable answer text that later assistant output
+        // or tool calls may follow; it outranks only unphased text.
+        this.lastPartialAnswer = text
       } else if (item.phase === null) {
         this.lastUnphasedAnswer = text
       } else if (item.phase !== 'commentary') {

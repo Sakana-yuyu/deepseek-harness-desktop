@@ -23,6 +23,102 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]) {
 }
 
 describe('Python runtime executable builder CLI', () => {
+  it.each([
+    { flags: [], command: 'run build' },
+    { flags: ['--build-artifacts'], command: 'run build:artifacts' },
+    { flags: ['--serial-build'], command: 'run build --serial' },
+    { flags: ['--build-artifacts', '--serial-build'], command: 'run build:artifacts --serial' },
+  ])('validates the closure before $command and deploys only after building', ({ flags, command }) => {
+    const result = run(
+      { npm_execpath: 'C:\\tools\\pnpm.cjs' },
+      '--dry-run',
+      '--targets=node24-macos-arm64',
+      ...flags,
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status, result.stderr).toBe(0)
+    const commands = result.stdout.split('\n').filter(line => line.includes('C:\\tools\\pnpm.cjs '))
+    expect(commands[0]).toMatch(/ run verify-runtime-closure$/)
+    expect(commands[1]?.endsWith(' ' + command)).toBe(true)
+    expect(commands[2]).toContain(' --filter dsh-python-runtime-closure deploy ')
+  })
+
+  it.each(['--build-artifacts', '--serial-build'])('rejects --skip-build with %s before invoking pnpm', (flag) => {
+    const setup = mkdtempSync(join(tmpdir(), 'dsh-python-build-mode-'))
+    temporaryDirectories.push(setup)
+    const entrypoint = join(setup, 'pnpm.cjs')
+    const commands = join(setup, 'commands.jsonl')
+    writeFileSync(entrypoint, [
+      "require('node:fs').appendFileSync(process.env.DSH_PYTHON_BUILD_COMMANDS, JSON.stringify(process.argv.slice(2)) + '\\n')",
+      'process.exit(31)',
+      '',
+    ].join('\n'))
+
+    const result = run(
+      { npm_execpath: entrypoint, DSH_PYTHON_BUILD_COMMANDS: commands },
+      '--skip-build',
+      flag,
+      '--targets=node24-macos-arm64',
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain(`--skip-build and ${flag} cannot be combined`)
+    expect(result.stdout).toBe('')
+    expect(existsSync(commands)).toBe(false)
+  })
+
+  it('stops before artifact building or deployment when the closure check fails', () => {
+    const setup = mkdtempSync(join(tmpdir(), 'dsh-python-closure-'))
+    temporaryDirectories.push(setup)
+    const entrypoint = join(setup, 'pnpm.cjs')
+    const commands = join(setup, 'commands.jsonl')
+    writeFileSync(entrypoint, [
+      "require('node:fs').appendFileSync(process.env.DSH_PYTHON_BUILD_COMMANDS, JSON.stringify(process.argv.slice(2)) + '\\n')",
+      "if (process.argv.slice(2).join(' ') === 'run verify-runtime-closure') process.exit(31)",
+      'process.exit(32)',
+      '',
+    ].join('\n'))
+
+    const result = run(
+      { npm_execpath: entrypoint, DSH_PYTHON_BUILD_COMMANDS: commands },
+      '--build-artifacts',
+      '--targets=node24-macos-arm64',
+    )
+
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('runtime dependency closure failed (exit code 31)')
+    expect(readFileSync(commands, 'utf8').trim().split('\n'))
+      .toEqual([JSON.stringify(['run', 'verify-runtime-closure'])])
+  })
+
+  it.each([
+    { flags: [], command: 'build' },
+    { flags: ['--build-artifacts'], command: 'build:artifacts' },
+  ])('omits the source CUA helper in the wheel’s $command step, not its closure check', ({ flags, command }) => {
+    const setup = mkdtempSync(join(tmpdir(), 'dsh-python-cua-'))
+    temporaryDirectories.push(setup)
+    const entrypoint = join(setup, 'pnpm.cjs')
+    // Stop before deployment, which replaces the workspace staging directory.
+    writeFileSync(entrypoint, [
+      'const command = process.argv[3]',
+      'console.log(`${command}: skip=${process.env.DSH_SKIP_CUA_HELPER_BUILD}`)',
+      "if (command !== 'verify-runtime-closure') process.exit(31)",
+      '',
+    ].join('\n'))
+    const result = run({ npm_execpath: entrypoint, DSH_SKIP_CUA_HELPER_BUILD: undefined }, '--targets=node24-macos-arm64', ...flags)
+    expect(result.error).toBeUndefined()
+    expect(result.signal).toBeNull()
+    expect(result.stderr).toContain('build failed (exit code 31)')
+    expect(result.stdout).toContain('verify-runtime-closure: skip=undefined')
+    expect(result.stdout).toContain(`${command}: skip=1`)
+  })
+
   it('keeps the single-file dispatcher on the Python packaging surface', () => {
     const bootstrapPath = resolve(root, 'python/sdk-runtime/runtime-bootstrap.mjs')
     const bootstrap = readFileSync(bootstrapPath, 'utf8')
@@ -44,7 +140,7 @@ describe('Python runtime executable builder CLI', () => {
     expect(cliManifest.devDependencies).toHaveProperty('@deepseek-ai/dsh-subprocess-local')
     expect(runtimeManifest.dependencies).toHaveProperty('@deepseek-ai/dsh-subprocess-local')
     expect(bootstrap).toContain("import('@deepseek-ai/dsh/lib/bin.js')")
-    expect(bootstrap).toContain('await runCli()')
+    expect(bootstrap).toContain('await runCli({ packageManager })')
     expect(bootstrap).toContain("import('@deepseek-ai/dsh-subprocess-local/runner')")
     expect(bootstrap).toContain('await runSelectedSubprocessRunner(selection)')
   })
@@ -59,12 +155,22 @@ describe('Python runtime executable builder CLI', () => {
 
     expect(result.status).toBe(0)
     expect(result.stdout).toContain(`${process.execPath} C:\\tools\\pnpm.cjs run verify-runtime-closure`)
+    expect(result.stdout).not.toMatch(/\[dry-run\] .* run build(?::src)?$/m)
     expect(result.stdout).toContain(`${process.execPath} C:\\tools\\pnpm.cjs --filter dsh-python-runtime-closure deploy`)
     const deploy = result.stdout.split('\n').find(line => line.includes(' --filter dsh-python-runtime-closure deploy'))
     expect(deploy).toContain('--prod --config.allow-unused-patches=true')
+    expect(deploy).toContain('--config.hoist-workspace-packages=false')
+    expect(deploy).toContain(`--config.pnpmfile=${join(root, 'scripts/python-runtime-deploy.pnpmfile.mjs')}`)
+    expect(deploy).not.toContain('--legacy')
+    expect(deploy).not.toContain('--config.auto-install-peers=false')
     expect(result.stdout.split('--config.allow-unused-patches=true')).toHaveLength(2)
     expect(result.stdout).not.toContain(resolve(root, 'python/sdk-runtime/runtime-bootstrap.mjs'))
     expect(result.stdout).toContain('"bin":"runtime-bootstrap.mjs"')
+    // Node resolves @google/genai to dist/node; the other builds of the same code stay out of the executable.
+    for (const unloaded of ['dist/web/**', 'dist/index.cjs', 'dist/index.mjs']) {
+      expect(result.stdout).toContain(`"**/node_modules/@google/genai/${unloaded}"`)
+    }
+    expect(result.stdout).not.toContain('@google/genai/dist/node')
     expect(result.stdout).toContain(`${process.execPath} C:\\tools\\pnpm.cjs exec pkg`)
     expect(result.stdout).not.toMatch(/pnpm\.cmd/i)
   })
@@ -100,9 +206,24 @@ describe('Python runtime executable builder CLI', () => {
 
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('exec pkg')
-    expect(result.stdout).toContain('--sea --targets node24-macos-x64')
-    expect(result.stdout).toContain('prepare Python and Office skills for mac-x64')
+    expect(result.stdout).toContain('--sea --compress Brotli --targets node24.22.3-macos-x64')
+    expect(result.stdout).toContain('keep only node-pty prebuilds darwin-x64')
+    expect(result.stdout).toContain(`lock optional resource downloads in ${join(root, 'dist-exe', 'macos-x64')}`)
+    expect(result.stdout).not.toContain('office-skills')
     expect(result.stdout).toContain(join(root, 'dist-exe', 'macos-x64'))
+  })
+
+  it('rejects a Node range other than node24 before any build step', () => {
+    const result = run(
+      { npm_execpath: 'C:\\tools\\pnpm.cjs' },
+      '--skip-build',
+      '--dry-run',
+      '--targets=node24.20.0-linux-x64',
+    )
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('node range must be node24, got "node24.20.0"')
+    expect(result.stdout).toBe('')
   })
 
   it('rejects a Windows arm64 product before any build step', () => {

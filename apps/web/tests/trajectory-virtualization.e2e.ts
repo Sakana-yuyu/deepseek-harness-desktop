@@ -22,7 +22,7 @@ import {
   webSnapshotMode,
   type WebScaffold,
 } from './scaffold.ts'
-import { newEnglishPage, saveFailureShot } from './support.ts'
+import { isOlderSessionEventsRequest, newEnglishPage, saveFailureShot } from './support.ts'
 
 const MODE = webSnapshotMode()
 const LOAD_MORE_EXPECTED = fileURLToPath(new URL(
@@ -30,7 +30,7 @@ const LOAD_MORE_EXPECTED = fileURLToPath(new URL(
   import.meta.url,
 ))
 const SESSION_ID = 'trajectory-virtualization-e2e'
-const FIXTURE = createChatScrollFixture({
+const FIXTURE = await createChatScrollFixture({
   markerPrefix: 'TRAJECTORY_VIRTUAL',
   title: 'TRAJECTORY_VIRTUAL long ledger',
   turns: 88,
@@ -71,7 +71,7 @@ async function openSeed(page: Page): Promise<void> {
   // Search collapsed into a header action; expand it before filling.
   const searchButton = page.getByRole('button', { name: 'Search sessions' })
   if (await searchButton.getAttribute('aria-expanded') !== 'true') await searchButton.click()
-  const search = page.getByRole('textbox', { name: 'Search session names', exact: true })
+  const search = page.getByRole('textbox', { name: 'Search sessions', exact: true })
   await search.fill(FIXTURE.markers.user(1))
   const result = page.getByRole('tree', { name: 'Search results' }).getByRole('treeitem')
   await expect.poll(() => result.count(), { timeout: 60_000 }).toBe(1)
@@ -225,13 +225,8 @@ describe('web e2e: Trajectory virtualization over tail-paged history', () => {
     let finishHeldRequest: () => void = () => {}
     const gate = new Promise<void>((resolve) => { releaseHistory = resolve })
     const heldRequestFinished = new Promise<void>((resolve) => { finishHeldRequest = resolve })
-    await page.route('**/api/session/page', async (route) => {
-      const request = route.request().postDataJSON() as {
-        method?: string
-        payload?: { args?: { request?: { beforeSeq?: number } } }
-      }
-      if (!held && request.method === 'session/page'
-        && request.payload?.args?.request?.beforeSeq !== undefined) {
+    await page.route('**/api/session/events', async (route) => {
+      if (!held && isOlderSessionEventsRequest(route.request())) {
         held = true
         await gate
         try {
@@ -353,7 +348,7 @@ describe('web e2e: Trajectory virtualization over tail-paged history', () => {
     } finally {
       releaseHistory()
       if (held) await heldRequestFinished
-      await page.unroute('**/api/session/page')
+      await page.unroute('**/api/session/events')
     }
   }, 180_000)
 })

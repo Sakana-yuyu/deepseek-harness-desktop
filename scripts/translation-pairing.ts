@@ -142,6 +142,7 @@ export const TRANSLATION_SCOPE_GLOB_EXCLUDES = [
   '**/__pycache__/**',
   '**/.pytest_cache/**',
   'apps/web/dist/**',
+  'apps/cli/docs/**',
   '.artifacts/**',
   '**/target/**',
   'apps/desktop-tauri/bundled/**',
@@ -156,6 +157,7 @@ function isTranslationSourceExcluded(file: string): boolean {
       || segment.startsWith('.doc-typecheck-')
     || segment.startsWith('.node-next-types-'))
     || file.startsWith('apps/web/dist/')
+    || file.startsWith('apps/cli/docs/')
     || file.startsWith('python/sdk-runtime/src/deepseek_harness_runtime/runtime/')
 }
 
@@ -313,6 +315,7 @@ export function requiresSourceLanguageSwitcher(source: string): boolean {
   return ![
     'docs/agent-lifecycle.md',
     'docs/capability-seams.md',
+    'docs/cli-help.md',
     'docs/config-catalog.md',
     'docs/cordis-api/context.md',
     'docs/cordis-api/events.md',
@@ -321,9 +324,6 @@ export function requiresSourceLanguageSwitcher(source: string): boolean {
     'docs/cordis-api/inherited.md',
     'docs/cordis-api/registry.md',
     'docs/cordis-api/service.md',
-    'docs/event-producer-consumer.md',
-    'docs/graph-atlas.md',
-    'docs/module-graph.md',
     'docs/persistence-catalog.md',
     'docs/tool-catalog.md',
     'docs/tool-execution-pipeline.md',

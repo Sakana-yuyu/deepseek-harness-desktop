@@ -1,6 +1,6 @@
 /** Session-scoped durable image URL cache shared by Conversation targets. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment/types'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { bytesToBase64 } from '@deepseek-ai/dsh-util-crypto'
@@ -28,8 +28,8 @@ export class HistoricalImageCache {
   }
 
   /**
-   * Resolve and cache one session-authorized image URL.
-   * @param sessionId - Session authorization and lifetime scope.
+   * Resolve and cache one stored image URL.
+   * @param sessionId - Session binding that owns the cached URL lifetime.
    * @param attachment - Durable image reference.
    * @returns browser URL valid until the Session binding is released.
    */
@@ -54,7 +54,7 @@ export class HistoricalImageCache {
 
   /**
    * Return an already-displayable URL without starting a read.
-   * @param sessionId - Session authorization and lifetime scope.
+   * @param sessionId - Session binding that owns the cached URL lifetime.
    * @param attachment - Durable image reference.
    * @returns current preview or canonical URL when cached.
    */
@@ -67,7 +67,7 @@ export class HistoricalImageCache {
    * Adopt a submission preview while fetching the durable admitted bytes.
    * The preview is available synchronously, then replaced and revoked when
    * the canonical attachment read completes.
-   * @param sessionId - Session authorization and lifetime scope.
+   * @param sessionId - Session binding that owns the cached URL lifetime.
    * @param attachment - Durable image reference the URL temporarily displays.
    * @param url - browser URL to adopt.
    * @returns whether the cache took ownership.
@@ -78,16 +78,24 @@ export class HistoricalImageCache {
     if (binding === undefined) return false
     const entries = this.bindScope(binding)
     const key = attachment.attachmentId
-    if (entries.has(key)) return false
-    const entry: ImageUrlEntry = {
-      binding,
-      current: url,
-      pending: Promise.resolve(url),
+    let entry = entries.get(key)
+    if (entry !== undefined) {
+      if (entry.current !== undefined) return false
+      entry.current = url
+      this.urls.add(url)
+    } else {
+      entry = {
+        binding,
+        current: url,
+        pending: Promise.resolve(url),
+      }
+      this.urls.add(url)
+      entries.set(key, entry)
+      entry.pending = this.loadCanonical(key, entry, attachment)
     }
-    this.urls.add(url)
-    entries.set(key, entry)
-    entry.pending = this.loadCanonical(key, entry, attachment).catch((error: unknown) => {
-      if (entries.get(key) === entry && entry.current === url) {
+    const seeded = entry
+    seeded.pending = seeded.pending.catch((error: unknown) => {
+      if (entries.get(key) === seeded && seeded.current === url) {
         entries.delete(key)
         this.releaseUrl(url)
       }
@@ -96,7 +104,7 @@ export class HistoricalImageCache {
     // Seed begins the durable read before a transcript image necessarily
     // mounts. Keep that legitimate no-consumer path from becoming an
     // unhandled rejection; resolve() still returns the rejecting promise.
-    void entry.pending.catch(() => {})
+    void seeded.pending.catch(() => {})
     return true
   }
 
@@ -105,7 +113,7 @@ export class HistoricalImageCache {
     entry: ImageUrlEntry,
     attachment: ImageAttachmentRef,
   ): Promise<string> {
-    return entry.binding.session.readAttachment(attachment.attachmentId)
+    return entry.binding.session.readAttachment(attachment)
       .then((result) => {
         if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`)
         this.assertLive(key, entry)
@@ -113,8 +121,7 @@ export class HistoricalImageCache {
         if (typeof URL.createObjectURL !== 'function') {
           url = `data:${result.value.attachment.mediaType};base64,${bytesToBase64(result.value.data)}`
         } else {
-          const bytes = Uint8Array.from(result.value.data)
-          url = URL.createObjectURL(new Blob([bytes.buffer], { type: result.value.attachment.mediaType }))
+          url = URL.createObjectURL(new Blob([result.value.data], { type: result.value.attachment.mediaType }))
         }
         this.assertLive(key, entry)
         this.urls.add(url)

@@ -4,11 +4,11 @@ import { renderFileActions } from './file-actions.tsx'
 import { useSyncExternalStore } from 'react'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit'
+import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit/client'
 import type { SidebarRightTabActions } from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
-import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { makeTranslate, sessionSnapshot } from '@deepseek-ai/dsh-client-test-runtime'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { fileAddressFor } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceDiffHunk } from '@deepseek-ai/dsh-workspace-changes/types'
 import {
@@ -24,20 +24,21 @@ import { hunkRows, MAX_RENDERED_LINES, renderedHunks, splitRows } from '../src/c
 import { changesReviewDefinition } from '../src/client/review-definition.ts'
 import { createReviewStore } from '../src/client/review-store.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
 })
 
-const SESSION = SessionId('viewed')
+const SESSION = brandString<SessionId>('viewed')
 const TAB = 'tab-1' as TabId
 const COORDINATES = { sessionId: SESSION, seq: 5, turn: 2 }
 const ADDRESS = changesReviewAddress(COORDINATES)
 const SUMMARY_URL = changesSummaryUrl(SESSION, 5)
 
 const summary: ChangesSummary = {
-  turn: 2, total: 4, added: 4, deleted: 2,
+  turn: 2, cwd: '/work/app', total: 4, added: 4, deleted: 2,
   files: [
     { path: 'src/app/main.ts', display: 'src/app/main.ts', added: 3, deleted: 1 },
     { path: '/tmp/out/big.bin', display: '~/out/big.bin', added: 0, deleted: 0, oversized: true },
@@ -145,6 +146,7 @@ describe('ReviewTab', () => {
     revision?: number
     address?: string
     cwd?: string | undefined
+    hostId?: string
   } = {}) {
     const summaries = options.summaries ?? new ChangesSummaryStore()
     const diffs = options.diffs ?? new ChangesDiffStore()
@@ -160,23 +162,23 @@ describe('ReviewTab', () => {
       loadChangesSummary: vi.fn<ReviewInjected['loadChangesSummary']>(() => Promise.resolve()),
       loadChangesDiff: vi.fn<ReviewInjected['loadChangesDiff']>(() => Promise.resolve()),
       reloadPresentedHost: vi.fn<ReviewInjected['reloadPresentedHost']>(() => Promise.resolve()),
-      openChanged: vi.fn<ReviewInjected['openChanged']>(() => Promise.resolve(null)),
+      openChanged: vi.fn<ReviewInjected['openChanged']>(() => Promise.resolve({ kind: 'opened' })),
     }
-    const sessions: SessionListState = {
-      ids: [SESSION],
-      byId: { [SESSION]: { id: SESSION, displayTitle: 'Workspace', cwd: options.cwd ?? '/work/app',
-        running: false, retainedBy: {}, blank: false, updatedAt: 0 } },
-      phase: 'ready', projectionsBySession: {},
-    }
+    const session = { ...sessionSnapshot(SESSION), cwd: options.cwd ?? '/work/app' }
     const navigation = { address: options.address ?? ADDRESS, params: options.params, revision: options.revision ?? 1 }
+    const renderSlot = vi.fn(renderFileActions)
     const runtime = {
-      renderSlot: renderFileActions,
+      renderSlot,
       useTabInfo: () => ({
-        sidebar: { expanded: true, fullscreen: false }, panel: { id: 'pane-1' },
+        sidebar: { expanded: true, fullscreen: false }, panel: { id: 'pane-1', isFloating: false },
         tab: { id: TAB, kind: 'changes-review', contentId: options.address ?? ADDRESS, title: 'Review', visible: true, navigation, signal: aborter.signal, actions: tabActions },
       }),
       sessionId: SESSION,
-      useSessions: <T,>(select: (state: SessionListState) => T): T => select(sessions),
+      useSession: <T,>(select: (state: SessionSnapshot) => T): T => select(session),
+      useProjection: (key: string) => {
+        if (key === 'workingDirectoryHost' && options.hostId !== undefined) return { id: options.hostId, cwd: '/srv' }
+        return undefined
+      },
       useStore: hookOf(store),
       actions: store.actions,
       useChangesSummary: hookOf(summaries.state),
@@ -188,7 +190,7 @@ describe('ReviewTab', () => {
     } as ReviewTabProps
     const view = render(<ReviewTab {...runtime} />)
     return {
-      view, injected, tabActions, store, aborter, summaries, diffs, controller,
+      view, injected, tabActions, renderSlot, store, aborter, summaries, diffs, controller,
       rerender: () => { view.rerender(<ReviewTab {...runtime} />) },
     }
   }
@@ -330,7 +332,36 @@ describe('ReviewTab', () => {
     expect(view.getByText('after')).toBeTruthy()
   })
 
-  it('opens the whole file in the sidebar and the native open only with a desktop', () => {
+  it('opens a file against the directory its turn started in after the Session moved', () => {
+    const summaries = new ChangesSummaryStore()
+    summaries.state.set({ [SUMMARY_URL]: { ...summary, files: [
+      { path: 'notes.txt', display: 'notes.txt', added: 1, deleted: 1 },
+      { path: '.agents/worktrees/topic/src/a.ts', display: '.agents/worktrees/topic/src/a.ts', added: 1, deleted: 0 },
+    ] } })
+    const moved = '/work/app/.agents/worktrees/topic'
+    const outside = mount({ summaries, cwd: moved, params: { index: 0 } })
+    fireEvent.click(outside.view.getByRole('button', { name: 'Open notes.txt in sidebar' }))
+    // The Session's directory no longer contains the file, so its address carries the absolute path.
+    expect(outside.tabActions.openResource).toHaveBeenCalledWith(fileAddressFor(SESSION, moved, '/work/app/notes.txt'))
+    outside.view.unmount()
+    const inside = mount({ summaries, cwd: moved, params: { index: 1 } })
+    fireEvent.click(inside.view.getByRole('button', { name: 'Open .agents/worktrees/topic/src/a.ts in sidebar' }))
+    expect(inside.tabActions.openResource).toHaveBeenCalledWith(fileAddressFor(SESSION, moved, 'src/a.ts'))
+  })
+
+  it('keeps the comparison but disables local file actions for a remote Session even with a desktop', () => {
+    const { view, summaries, controller, renderSlot } = mount({ hostId: 'build' })
+    act(() => {
+      summaries.state.set({ [SUMMARY_URL]: summary })
+      controller.host.set({ name: 'desktop', available: true, fileManager: 'finder' })
+    })
+    expect(view.getByRole('button', { name: en['review.selectFile'] })).toBeTruthy()
+    expect(view.container.querySelector('[data-review-tool="open-file"]')).toBeNull()
+    expect(renderSlot).toHaveBeenLastCalledWith('deliverables.review.file.actions', expect.objectContaining({ available: false }))
+    expect(view.queryByRole('button', { name: 'Native file action' })).toBeNull()
+  })
+
+  it('opens local files in the sidebar and offers native open only with a desktop', () => {
     const summaries = new ChangesSummaryStore()
     summaries.state.set({ [SUMMARY_URL]: summary })
     const controller = new PresentedOpenController()

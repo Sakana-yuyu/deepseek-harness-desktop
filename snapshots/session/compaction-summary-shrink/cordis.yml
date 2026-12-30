@@ -1,0 +1,30 @@
+# Reserving 3,060 tokens in a 10,098-token window triggers compaction at 7,038.
+# After the second tool result, the full summary request leaves fewer than
+# 2,295 output tokens, so compaction shortens the long tool result before sending.
+
+- id: agent-instructions
+  disabled: true
+
+- id: llm-deepseek
+  config:
+    models:
+      - id: deepseek-v4-flash
+        contextWindow: 10098
+        maxTokens: 1000
+
+- id: compaction-basic
+  config:
+    thresholdRatio: 0.8
+    headroomTokens: 3060
+    quoteTokens: 20
+    maxTokens: 2700
+    minSummaryTokens: 2295
+
+- insert:
+    - id: compaction-working-directory
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/compaction-working-directory.ts'
+
+# Fixed-budget compaction scenario: keep the recorded tool set, whose token counts the thresholds were tuned to.
+- id: tool-fs
+  config:
+    applyPatch: false

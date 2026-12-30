@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-session-panel/README.md
+/:
+  en: 9cfd79fbc4ba3dcb
+  zh: e5e498e99e2bebd2
+/deepseek-ai-dsh-client-ui-session-panel:
+  en: aff5b9d70836e810
+  zh: 2cb8c75d3c82fba9
+/deepseek-ai-dsh-client-ui-session-panel/summary:
+  en: 87e7c3f84e1a28f0
+  zh: 9d3de2573b36b627
+/deepseek-ai-dsh-client-ui-session-panel/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-client-ui-session-panel/use-this-package:
+  en: 5cdaff114d20dba2
+  zh: 33c9b8dbedcd28d4
+/deepseek-ai-dsh-client-ui-session-panel/use-this-package/docking-and-the-overlay:
+  en: fae0ff4d2d1f8f3a
+  zh: 7f7139807b3d2c97
+/deepseek-ai-dsh-client-ui-session-panel/use-this-package/section-order:
+  en: 6822fc95a7385709
+  zh: ade512b43cccf7cd
+/deepseek-ai-dsh-client-ui-session-panel/use-this-package/contribute-a-section:
+  en: 036793ce50ef681b
+  zh: dd656895a75df31d
+/deepseek-ai-dsh-client-ui-session-panel/use-this-package/session-activities-and-the-session-island:
+  en: 3b61ee5fa1a20f9c
+  zh: 19e0f5fd23e61478
+/deepseek-ai-dsh-client-ui-session-panel/understand-the-implementation:
+  en: c2e81a7de2e6d162
+  zh: 9078e47e4b1ca63b
+/deepseek-ai-dsh-client-ui-session-panel/further-exploration:
+  en: a052f148a5f75de0
+  zh: 94ed1820c10da81a
+/deepseek-ai-dsh-client-ui-session-panel/model-experience:
+  en: 7e8bbe318a76fd54
+  zh: c60e87da2a37642a
+/deepseek-ai-dsh-client-ui-session-panel/model-experience/kv-cache-effect:
+  en: 47f982e326fe77fd
+  zh: 275b2ef7eec3ab19
+/deepseek-ai-dsh-client-ui-session-panel/known-limitations-and-deferred-work:
+  en: 25b688f3af3a92e0
+  zh: 003911ac952f536d
+/deepseek-ai-dsh-client-ui-session-panel/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: b532016223ceceef

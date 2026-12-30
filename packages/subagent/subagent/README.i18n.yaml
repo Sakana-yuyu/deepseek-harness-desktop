@@ -9,68 +9,107 @@
   en: 425344cec61f5c70
   zh: 48e8f2a2e3c1f418
 /deepseek-ai-dsh-subagent/summary:
-  en: 300242b82e87aa3e
-  zh: a4a1319487072484
+  en: 6c90e012a583b27f
+  zh: 2ec29c0e91fdef60
 /deepseek-ai-dsh-subagent/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-subagent/use-this-package:
-  en: 4651aec03a1d2e21
-  zh: 7b6d1d604bdb1bf1
+  en: f4d324eb0803246b
+  zh: 72630d869e096e34
 /deepseek-ai-dsh-subagent/use-this-package/enabling-delegation:
-  en: f66e74a5fa4e49b6
-  zh: 8c3a793cc29fcc1b
+  en: c0718955687ff245
+  zh: eb2d3cdbe92e0fe2
 /deepseek-ai-dsh-subagent/use-this-package/delegation-settings:
   en: 86c982223fab1a3a
   zh: 3d220d8ed84eab9a
-/deepseek-ai-dsh-subagent/use-this-package/continuable-capacity:
-  en: 8346a0de39204c1c
-  zh: 9dd1d926790e5e8c
-/deepseek-ai-dsh-subagent/use-this-package/one-shot-and-continuable-children:
-  en: 10d0a7e0513bf04b
-  zh: 0cf2c2d81e85d7a9
+/deepseek-ai-dsh-subagent/use-this-package/activation-capacity:
+  en: c332bb705379a510
+  zh: 59a12fd0afc74f83
+/deepseek-ai-dsh-subagent/use-this-package/local-and-external-children:
+  en: 046440b5f9f6ad60
+  zh: 79a7bf1d9da4acbb
+/deepseek-ai-dsh-subagent/use-this-package/agent-names:
+  en: e46a141f9126c45f
+  zh: 15f6011c36baa20c
+/deepseek-ai-dsh-subagent/use-this-package/child-presets:
+  en: 3486c481e0a21ad6
+  zh: e41ad433198c8e90
+/deepseek-ai-dsh-subagent/use-this-package/child-model-choices:
+  en: b4ee1232d08ec008
+  zh: d0922a79de56db96
 /deepseek-ai-dsh-subagent/use-this-package/messaging-interrupting-and-discovering:
-  en: ff41ac0e770ed865
-  zh: 27dcf055badf217d
+  en: bf3175c2218a16dd
+  zh: 4be9271efe71ddb7
 /deepseek-ai-dsh-subagent/use-this-package/failure-and-recovery:
-  en: 782aaaf8639c211c
-  zh: e2a873eece366e74
+  en: 2dff8f1cf84125ff
+  zh: 61e070b241236a66
 /deepseek-ai-dsh-subagent/understand-the-implementation:
   en: 74d91b364b23f88d
   zh: 19cc558105efe8df
 /deepseek-ai-dsh-subagent/understand-the-implementation/design-concept:
-  en: 26c4eb7592b77d14
-  zh: c166fb6ee1a1c7d8
+  en: e6f77fc75a73b0ab
+  zh: 7133698a3923e192
 /deepseek-ai-dsh-subagent/understand-the-implementation/source-map:
-  en: d9afc0d9548afe58
-  zh: 0e11526b6c001dc6
-/deepseek-ai-dsh-subagent/understand-the-implementation/one-shot-flow:
-  en: 9439bd15ee2129c9
-  zh: 6c275cf484efa0cf
-/deepseek-ai-dsh-subagent/understand-the-implementation/continuable-flow:
-  en: 9703c868342826cc
-  zh: e300484cecf15835
+  en: a0c1335a2f727186
+  zh: 95670d8faef32223
+/deepseek-ai-dsh-subagent/understand-the-implementation/provider-declarations:
+  en: 3304d970961fb945
+  zh: dfa4864ae6a3c873
+/deepseek-ai-dsh-subagent/understand-the-implementation/activation-settlement:
+  en: fff718df7f441186
+  zh: 34d46f8cdcc2ea15
+/deepseek-ai-dsh-subagent/understand-the-implementation/restoring-child-composition:
+  en: a8ae8fec313bbf63
+  zh: b2711228c67b2885
 /deepseek-ai-dsh-subagent/understand-the-implementation/ownership-and-invariants:
-  en: 7384d01be46a2f0a
-  zh: 83373486ad10d6d5
+  en: ac7cec8c8b29bc87
+  zh: 4430168963dfee3a
 /deepseek-ai-dsh-subagent/further-exploration:
-  en: d1c1e87fc59ebfe5
-  zh: b7ec9b870b514911
+  en: a6ff6a12de8b1e6b
+  zh: a5fae9818cf029de
 /deepseek-ai-dsh-subagent/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
+/deepseek-ai-dsh-subagent/model-experience/message-authorship:
+  en: 4350a9a08e35641b
+  zh: 75cd6deac5f7430a
+/deepseek-ai-dsh-subagent/model-experience/message-authorship/what-the-model-sees:
+  en: 572bb322919ae1cb
+  zh: 5c49bbd85cf0fd31
+/deepseek-ai-dsh-subagent/model-experience/message-authorship/token-effect:
+  en: 8611aab0a4bcb5b4
+  zh: c2286d8a73b818ac
+/deepseek-ai-dsh-subagent/model-experience/message-authorship/kv-cache-effect:
+  en: 55d5610dcc9049e3
+  zh: 382e85de9c81cb11
 /deepseek-ai-dsh-subagent/model-experience/settlement-notice:
   en: f7cec22ba9d3fb4f
   zh: 67b1d40f9b136f71
 /deepseek-ai-dsh-subagent/model-experience/settlement-notice/what-the-model-sees:
-  en: 44ba290ef9896de9
-  zh: 21d207c31228c0ce
+  en: a511c6380d89fa50
+  zh: 54433918aec2329c
 /deepseek-ai-dsh-subagent/model-experience/settlement-notice/token-effect:
-  en: 45dc428c61f606f5
-  zh: 7e9a2587e98c8ca6
+  en: 435e801179ee02c8
+  zh: 72551f95c5ee7bca
 /deepseek-ai-dsh-subagent/model-experience/settlement-notice/kv-cache-effect:
   en: d6b1d618083da79b
   zh: 9a28942b7d53c382
+/deepseek-ai-dsh-subagent/model-experience/continuable-child-return-guidance:
+  en: 710ebcdce8e283e2
+  zh: cc07cf31e572b0cf
+/deepseek-ai-dsh-subagent/model-experience/continuable-child-return-guidance/what-the-model-sees:
+  en: c4fd0220e51f1f20
+  zh: 0dc2a3ab3aced3eb
+/deepseek-ai-dsh-subagent/model-experience/continuable-child-return-guidance/what-the-model-sees/return-guidance:
+  en: 24538ab91a15b0e4
+  zh: 86f96219c94ee1b1
+/deepseek-ai-dsh-subagent/model-experience/continuable-child-return-guidance/token-effect:
+  en: 889c86126ff12689
+  zh: 67162193846cf83f
+/deepseek-ai-dsh-subagent/model-experience/continuable-child-return-guidance/kv-cache-effect:
+  en: 7078382a73f743f7
+  zh: 1431825f5568a96b
 /deepseek-ai-dsh-subagent/model-experience/child-delegation-scope-statement:
   en: dc8544657916e194
   zh: b0feff0764b5d903
@@ -87,8 +126,8 @@
   en: 59e848fca82a46fb
   zh: fcd6a8a2bb58609f
 /deepseek-ai-dsh-subagent/known-limitations-and-deferred-work:
-  en: b2182809471f0780
-  zh: cfab217025442ae8
+  en: 1e416ddfe596be3e
+  zh: 70c25251ee61d392
 /deepseek-ai-dsh-subagent/known-limitations-and-deferred-work/dev-note:
   en: 25cc0909348666bb
   zh: 95517f12de100049

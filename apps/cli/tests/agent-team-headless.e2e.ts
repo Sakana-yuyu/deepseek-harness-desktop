@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { resolveExampleLaunch } from '@deepseek-ai/dsh-loader-smoke'
 
 const dshBinScript = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
+const nativePatch = fileURLToPath(new URL('../config/examples/native.patch.yml', import.meta.url))
 const tsconfigPath = fileURLToPath(new URL('../../../tsconfig.json', import.meta.url))
 const fixturePlugin = pathToFileURL(fileURLToPath(
   new URL('./profiles/headless/tests/fixtures/team-llm.mjs', import.meta.url),
@@ -17,7 +18,7 @@ function records(content: string): Record<string, unknown>[] {
 }
 
 describe('dsh run with Agent Teams enabled', () => {
-  it('runs two teammates, durable peer mail, dependent tasks, waiting, and final aggregation', async () => {
+  it('runs two teammates, sibling messages, dependent tasks, waiting, and final aggregation', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'dsh-agent-team-headless-'))
     try {
       const home = join(cwd, '.dsh')
@@ -27,15 +28,12 @@ describe('dsh run with Agent Teams enabled', () => {
       await writeFile(join(profileDir, 'package.json'), JSON.stringify({
         name: 'dsh-profile-headless',
         private: true,
-        dependencies: {
-          '@deepseek-ai/dsh-experimental-agent-team-profile': 'workspace:^',
-        },
+        dependencies: {},
         dsh: {
           profile: {
             bundles: [
               '@deepseek-ai/dsh-base',
               '@deepseek-ai/dsh-headless',
-              '@deepseek-ai/dsh-experimental-agent-team-profile',
             ],
           },
         },
@@ -54,7 +52,7 @@ describe('dsh run with Agent Teams enabled', () => {
       ].join('\n'))
       const launch = resolveExampleLaunch({
         srcBin: dshBinScript,
-        configArgs: ['--profile', 'headless', '请先运行 workflow 检查，再使用 Agent Teams 把调研和实现拆给两个 teammate，等待完成后汇总。'],
+        configArgs: ['--profile', 'headless', '--patch', nativePatch, '请使用 Agent Teams 把调研和实现拆给两个 teammate，等待完成后汇总。'],
         tsconfigPath,
         env: {
           DSH_HOME: home,
@@ -81,30 +79,33 @@ describe('dsh run with Agent Teams enabled', () => {
         `dsh headless profile exited unexpectedly.\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
       ).toBe(0)
       expect(result.stderr).toBe('')
-      expect(result.stdout).toContain('TEAM_WORKFLOW_OK')
+      expect(result.stdout).toContain('TEAM_TASKS_OK')
 
       const files = (await readdir(sessions, { recursive: true }))
         .filter(file => file.endsWith('.jsonl'))
-      expect(files).toHaveLength(4)
+      expect(files).toHaveLength(3)
       const logs = await Promise.all(files.map(file => readFile(join(sessions, file), 'utf8')))
       const parsed = logs.map(records)
-      const workflowChild = parsed.find(log => log.some(record => record.type === 'subagent/descriptor'
-        && (record.data as { mode: string }).mode === 'one-shot'))
-      expect(workflowChild).toBeDefined()
-      expect(workflowChild!.find(record => record.type === 'subagent/descriptor')?.data)
-        .toMatchObject({ mode: 'one-shot', provider: 'spawn' })
-      expect(workflowChild!.filter(record => record.type === 'user/message'
-        && (record.data as { source: { kind: string } }).source.kind === 'user').map(record => record.data))
-        .toEqual([expect.objectContaining({ content: [{ type: 'text', text: 'TEAM_WORKFLOW_CHILD' }] })])
       const root = parsed.find((log) => {
         const header = log[0]
         return header?.type === 'session' && typeof header.parentSession !== 'string'
       })
       expect(root).toBeDefined()
       const eventTypes = root!.map(record => record.type)
-      expect(eventTypes.filter(type => type === 'team/member')).toHaveLength(4)
-      expect(eventTypes).toContain('team/message/queued')
-      expect(eventTypes).toContain('team/message/delivered')
+      expect(eventTypes).not.toContain('team/member')
+      const catalog = root!.filter(record => record.type === 'subagent/catalog').map(record => record.data)
+      expect(catalog).toEqual(expect.arrayContaining([
+        expect.objectContaining({ version: 3, label: 'Own deterministic implementation.', name: 'agent-1' }),
+        expect.objectContaining({ version: 3, label: 'Own deterministic research.', name: 'agent-2' }),
+      ]))
+      for (const entry of catalog) expect(entry).toHaveProperty('name')
+      expect(eventTypes).not.toContain('subagent-name/bound')
+      expect(eventTypes).not.toContain('team/message/queued')
+      expect(eventTypes).not.toContain('team/message/delivered')
+      const peerMessages = parsed.flatMap(log => log.filter(record => record.type === 'user/message'
+        && (record.data as { source: { kind: string } }).source.kind === 'agent-message'
+        && (record.data as { source: { senderSessionId: string } }).source.senderSessionId !== root![0]?.id))
+      expect(peerMessages).toHaveLength(2)
       const taskEvents = root!.filter(record => record.type === 'team/task')
       expect(taskEvents.filter((record) => {
         const data = record.data as { task?: { status?: string } } | undefined
@@ -115,9 +116,6 @@ describe('dsh run with Agent Teams enabled', () => {
       expect(toolNames).toContain('wait_agent')
       expect(toolNames).toContain('team_task_list')
       expect(toolNames).toContain('list_agents')
-      expect(toolNames).toContain('workflow')
-      expect(root!.find(record => record.type === 'tool-workflow/run-end')?.data)
-        .toMatchObject({ stopReason: 'completed' })
     } finally {
       await rm(cwd, { recursive: true, force: true })
     }

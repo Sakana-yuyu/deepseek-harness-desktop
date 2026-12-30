@@ -9,7 +9,10 @@
   ],
   "references": [
     {
-      "path": "../../host/webserver"
+      "path": "../../util/text-search"
+    },
+    {
+      "path": "../config"
     },
     {
       "path": "../../../vendor/schemastery"
@@ -23,6 +26,8 @@
     {
       "path": "../store"
     },
+    { "path": "../ui-model-selection" },
+    { "path": "../ui-plugin-manager/tsconfig.client.json" },
     {
       "path": "../ui-primitives"
     },
@@ -37,6 +42,9 @@
     },
     {
       "path": "../../api/remotes/tsconfig.client.json"
+    },
+    {
+      "path": "../../api/settings-controller"
     },
     {
       "path": "../product-analytics/tsconfig.client.json"

@@ -1,23 +1,31 @@
 // @vitest-environment jsdom
-import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots'
+import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { Profiler } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
-import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import { allowAllAccess, bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
-  WorkspaceId, WorkspaceSnapshot, WorkspaceView,
+  SessionListState, SessionSearchItem, SessionSearchFrame, SessionSummary,
+} from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  EnvironmentId, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
-import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionStatus, SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
-import type { DirectoryFlowOwnerProps, WorkspaceBrowserProps } from '../src/client/contract/slots.ts'
+import type {
+  DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps, WorkspaceHeaderActionOwnerProps,
+} from '../src/client/contract/slots.ts'
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
-import { en, zh } from '../src/client/locales.ts'
+import { renderMenuButton } from './menu-button.tsx'
+import { de, en, es, fr, ja, pt, ru, zh } from '../src/client/locales.ts'
 
 // Every fixture carries the resource hook the resources plugin merges into GlobalStandardProps.
 const useResource = (() => ({ status: 'none' as const, value: undefined, failure: undefined, reload: () => {} })) as GlobalStandardProps['useResource']
@@ -38,6 +46,9 @@ const t: WorkspaceBrowserProps['t'] = makeTranslate(zh, commonZh)
 
 const sid = (id: string) => id as SessionId
 const wid = (id: string) => id as WorkspaceId
+/** Text matcher for a label whose matched words a search row marks in their own elements. */
+const shown = (text: string) => (_content: string, element: Element | null): boolean =>
+  element !== null && element.textContent === text && ![...element.children].some(child => child.textContent === text)
 const summary = (id: string, updatedAt: number, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
   id: sid(id), title: overrides.displayTitle ?? id, displayTitle: id, running: false, blank: false, updatedAt, ...overrides,
   retainedBy: overrides.retainedBy ?? {},
@@ -63,7 +74,7 @@ const sessionState = (
   }
 }
 const workspace = (id: string, sessionIds: string[], title = id): WorkspaceView => ({
-  workspaceId: wid(id), path: `/projects/${id}`, title,
+  workspaceId: wid(id), defaultEnvironmentId: `env-${id}` as EnvironmentId, path: `/projects/${id}`, title,
   sessionIds: sessionIds.map(sid), createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
 })
 const workspaceState = (
@@ -79,8 +90,29 @@ const workspaceState = (
   error: null,
 })
 const noPendingInteraction: SessionStatusSnapshot = new Map()
+const contentHit = (
+  id: string, snippet: string, highlights: SessionSearchItem['highlights'] = [],
+): SessionSearchItem => ({ sessionId: sid(id), field: 'response', snippet, highlights })
+/** Host search stream that delivers each hit in its own batch, then the result bound. */
+async function* searchStream(
+  items: readonly SessionSearchItem[] = [], hasMore = false,
+): AsyncGenerator<SessionSearchFrame> {
+  for (const item of items) yield { type: 'matches', items: [item] }
+  yield { type: 'done', hasMore, available: true, complete: true }
+}
+/** Host search stream whose frames arrive when the test releases them, or whose iteration then fails. */
+function heldSearchStream() {
+  const gate = Promise.withResolvers<readonly SessionSearchFrame[]>()
+  const stream = (async function* (): AsyncGenerator<SessionSearchFrame> { yield* await gate.promise })()
+  return { stream, release: gate.resolve, fail: gate.reject }
+}
 function hook<T>(snapshot: T) {
   return function select<S>(selector: (state: T) => S): S { return selector(snapshot) }
+}
+
+/** jsdom lacks DragEvent — fireEvent builds no dataTransfer, which a Session row reads at drag end. */
+function dragEnd(row: Element, dropEffect: DataTransfer['dropEffect'] = 'none'): void {
+  fireEvent.dragEnd(row, { dataTransfer: { dropEffect } })
 }
 
 /** jsdom lacks DragEvent — the fireEvent fallback drops clientY, so pin it on the built event. */
@@ -91,8 +123,8 @@ function fireDrag(row: HTMLElement, kind: 'dragOver' | 'drop', clientY: number):
   fireEvent(row, event)
 }
 
-function dragData(): Pick<DataTransfer, 'effectAllowed' | 'dropEffect' | 'setData'> {
-  return { effectAllowed: 'uninitialized', dropEffect: 'none', setData: vi.fn() }
+function dragData(): Pick<DataTransfer, 'effectAllowed' | 'dropEffect' | 'setData' | 'setDragImage'> {
+  return { effectAllowed: 'uninitialized', dropEffect: 'none', setData: vi.fn(), setDragImage: vi.fn() }
 }
 
 // The default child stub: an open directory flow shows its marker; the two
@@ -103,10 +135,17 @@ const renderDirectoryFlowOnly: WorkspaceBrowserProps['renderSlot'] = (name: stri
     ? <div data-testid="directory-flow" />
     : null
 
+// Mounted outside a sidebar, the browser binds its list area to nothing.
+const SECTION_SCROLLER = { bindScrollerRef: () => {} }
+
 function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
   const controls = createWorkspaceShortcutControls()
+  const request = createSnapshotStore<WorkspaceActionRequest | null>(null)
   const store = createWorkspaceViewStore().create()
   const props: WorkspaceBrowserProps = {
+    useWorkspaceActionRequest: bindSnapshotSelector(request),
+    settleWorkspaceAction: () => { request.set(null) },
+    useContextMenuOpener: selector => selector(null),
     useShortcuts: select => select([]),
     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
     requestSearch: controls.search,
@@ -114,34 +153,44 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     closeAddWorkspace: controls.closeAdd,
     setDirectoryBusy: controls.directoryBusy,
     requestSessionRename: controls.rename,
-    dismissForkError: controls.dismissForkError,
     wide: true,
+    collapsed: false,
     expandSidebar: vi.fn(),
     useSessions: hook(sessionState([])),
     useSessionStatus: hook(noPendingInteraction),
     useSessionRetainInfo: () => undefined,
-    usePanelInfo, useResource,
+    usePanelInfo,
+    useContextMenu: contextMenuHook(),
+    ...responsiveHooks(), ...themeHooks(),
+    useResource,
     useWorkspaces: hook(workspaceState([])),
+    ...allowAllAccess,
     useStore: bindSnapshotSelector(store),
     actions: store.actions,
     startSession: vi.fn(),
     open: vi.fn(),
-    searchSessions: vi.fn(async () => ({ items: [], hasMore: false })),
+    searchSessions: vi.fn(() => searchStream()),
     searchResultLimit: 20,
+    useSectionScroller: () => SECTION_SCROLLER,
     notifyArchivedNotOpenable: vi.fn(),
-    renameWorkspace: vi.fn(async () => {}),
     deleteWorkspace: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
     insertWorkspaceBefore: vi.fn(async () => {}),
     createWorkspace: vi.fn(async () => workspace('created', [])),
     useDirectoryFlow: bindSnapshotSelector({ getSnapshot: () => true, subscribe: () => () => {} }),
+    useHeaderActionCount: select => select(0),
     useHostInfo: selector => selector({ home: undefined, isLoopback: true }),
+    useSearchRetryMs: selector => selector(2000),
+    useSearchRetryMaxMs: selector => selector(30_000),
     renderSlot: renderDirectoryFlowOnly,
+    renderFactorySlot: renderMenuButton,
     t,
     ...overrides,
   }
   const view = render(<WorkspaceBrowser {...props} />)
-  return { view, props, store, controls }
+  return { view, props, store, controls, openDeleteDialog: (workspaceId: WorkspaceId, displayTitle: string) => {
+    act(() => { request.set({ action: 'delete', workspaceId, displayTitle }) })
+  } }
 }
 
 /** Re-render with (possibly) changed props — WorkspaceBrowser has no side channel. */
@@ -151,17 +200,41 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
-  it.each([{ messages: en, common: commonEn }, { messages: zh, common: commonZh }])('shows localized fork failures and dismisses them', ({ messages, common }) => {
-    const b = mount({ t: makeTranslate(messages, common) })
-    act(() => { b.controls.forkFailed('unavailable') })
-    const first = screen.getByRole('alert')
-    expect(first.textContent).toBe(messages['shortcut.noCompletedTurn'])
-    act(() => { b.controls.dismissForkError(); b.controls.forkFailed('unavailable') })
-    expect(screen.getByRole('alert')).not.toBe(first)
-    act(() => { b.controls.forkFailed('failed') })
-    expect(screen.getByRole('alert').textContent).toBe(messages['shortcut.forkFailed'])
-    act(() => { b.controls.dismissForkError() })
-    expect(screen.queryByRole('alert')).toBeNull()
+  it.each(['workspace', 'flat', 'ungrouped'] as const)('passes the standard menu factory through the %s list', (mode) => {
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupBy(mode === 'flat' ? 'flat' : 'workspace')
+    preferences.actions.setGroupExpanded(mode === 'ungrouped' ? UNGROUPED_KEY : 'alpha', true)
+    const renderFactorySlot = vi.fn(renderMenuButton)
+    mount({
+      useSessions: hook(sessionState([summary('session-one', 10)])),
+      useWorkspaces: hook(workspaceState(mode === 'ungrouped' ? [] : [workspace('alpha', ['session-one'])])),
+      renderFactorySlot,
+    })
+    expect(renderFactorySlot).toHaveBeenCalledWith('contextMenu.button', {
+      target: { kind: 'session', value: { sessionId: sid('session-one'), displayTitle: 'session-one' } },
+      label: '会话“session-one”的操作', size: 'row', opener: expect.any(String) as string,
+    })
+    if (mode === 'workspace') {
+      expect(renderFactorySlot).toHaveBeenCalledWith('contextMenu.button', {
+        target: { kind: 'workspace', value: { workspaceId: wid('alpha'), path: '/projects/alpha', displayTitle: 'alpha' } },
+        label: '工作区“alpha”的操作', size: 'row', opener: expect.any(String) as string,
+      })
+    }
+  })
+
+  it('binds the list area as the section scroller only while the sidebar is wide', () => {
+    const bindScrollerRef = vi.fn()
+    const browser = mount({ useSectionScroller: () => ({ bindScrollerRef }) })
+    const list = browser.view.container.querySelector<HTMLElement>('[data-sidebar-list-area]')!
+    expect(bindScrollerRef).toHaveBeenLastCalledWith(list)
+    rerender(browser, { wide: false })
+    // React 19's development build detaches a callback ref with extra undefined arguments after null.
+    expect(bindScrollerRef.mock.lastCall?.[0]).toBeNull()
+    expect(browser.view.container.querySelector('[data-sidebar-list-area]')).toBe(list)
+    rerender(browser, { wide: true })
+    expect(bindScrollerRef).toHaveBeenLastCalledWith(list)
+    browser.view.unmount()
+    expect(bindScrollerRef.mock.lastCall?.[0]).toBeNull()
   })
 
   it.each(['workspace', 'flat', 'ungrouped'] as const)('keeps %s recency independent of arrival order and saved manual positions', (mode) => {
@@ -277,7 +350,7 @@ describe('WorkspaceBrowser', () => {
     const current = screen.getByText('current').closest('[role="treeitem"]')
     expect(current?.getAttribute('aria-selected')).toBe('false')
     fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-    const input = screen.getByPlaceholderText('搜索会话名称')
+    const input = screen.getByPlaceholderText('搜索会话')
     expect(document.activeElement).toBe(input)
     fireEvent.click(screen.getByRole('button', { name: '清除搜索' }))
     const add = screen.getByRole('button', { name: '添加工作区' })
@@ -302,6 +375,27 @@ describe('WorkspaceBrowser', () => {
         useHostInfo: selector => selector({ home: '/home/u', isLoopback: true }),
       })
       fireEvent.pointerEnter(screen.getByRole('treeitem').parentElement as HTMLElement)
+      act(() => { vi.advanceTimersByTime(800) })
+      expect(screen.getByText('~/Documents/project')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['workspace', 'flat', 'ungrouped'] as const)('%s Session hover card shows the Session directory with home as ~', (mode) => {
+    vi.useFakeTimers()
+    try {
+      localStorage.clear()
+      const preferences = createWorkspaceViewStore().create()
+      preferences.actions.setGroupBy(mode === 'flat' ? 'flat' : 'workspace')
+      preferences.actions.setGroupExpanded(mode === 'ungrouped' ? UNGROUPED_KEY : 'alpha', true)
+      localStorage.setItem('dsh.workspace.view.v5', JSON.stringify(preferences.getSnapshot()))
+      mount({
+        useSessions: hook(sessionState([summary('located', 1, { cwd: '/home/u/Documents/project' })])),
+        useWorkspaces: hook(workspaceState(mode === 'ungrouped' ? [] : [workspace('alpha', ['located'])])),
+        useHostInfo: selector => selector({ home: '/home/u', isLoopback: true }),
+      })
+      fireEvent.pointerEnter(screen.getByText('located').closest('[role="treeitem"]')?.parentElement as HTMLElement)
       act(() => { vi.advanceTimersByTime(800) })
       expect(screen.getByText('~/Documents/project')).toBeTruthy()
     } finally {
@@ -433,12 +527,12 @@ describe('WorkspaceBrowser', () => {
         useWorkspaces: hook(workspaceState([workspace('alpha', ['alive', 'gone'])], [sid('gone')])),
       })
       expect(b.store.getSnapshot().archivedFilter).toBeUndefined()
-      expect(screen.getByText('alive')).toBeTruthy()
-      expect(screen.queryByText('gone')).toBeNull()
+      expect(screen.getByText(shown('alive'))).toBeTruthy()
+      expect(screen.queryByText(shown('gone'))).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
       fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
       expect(b.store.getSnapshot().archivedFilter).toBe('show')
-      expect(screen.getByText('gone')).toBeTruthy()
+      expect(screen.getByText(shown('gone'))).toBeTruthy()
     } finally {
       cleanup()
       if (previous === null) localStorage.removeItem(key)
@@ -730,16 +824,20 @@ describe('WorkspaceBrowser', () => {
       open,
     })
     fireEvent.click(screen.getByText('alpha'))
+    fireEvent.mouseDown(screen.getByText('Alpha session'), { detail: 1 })
+    fireEvent.mouseDown(screen.getByText('Alpha session'), { detail: 2 })
     fireEvent.doubleClick(screen.getByText('Alpha session'))
     expect(requestSessionRename).toHaveBeenCalledWith(sid('alpha-s'), 'Alpha session')
     expect(open).not.toHaveBeenCalled()
     // The flat list threads the same request.
     act(() => { b.store.actions.setGroupBy('flat') })
+    fireEvent.mouseDown(screen.getByText('Alpha session'), { detail: 1 })
+    fireEvent.mouseDown(screen.getByText('Alpha session'), { detail: 2 })
     fireEvent.doubleClick(screen.getByText('Alpha session'))
     expect(requestSessionRename).toHaveBeenCalledTimes(2)
   })
 
-  it('renders both Session row lists for every visible row in the grouped tree and the flat list', () => {
+  it('renders row actions inline while Session menus belong to the global overlay', () => {
     const rendered = vi.fn()
     const renderSlot: WorkspaceBrowserProps['renderSlot'] = (name: string, owner: object) => {
       rendered(name, owner)
@@ -753,11 +851,11 @@ describe('WorkspaceBrowser', () => {
     expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', expect.anything())
     fireEvent.click(screen.getByText('alpha'))
     const owner = { sessionId: sid('alpha-s'), displayTitle: 'alpha-s' }
-    expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
+    expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
     expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.row.action', owner)
     rendered.mockClear()
     act(() => { b.store.actions.setGroupBy('flat') })
-    expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
+    expect(rendered).not.toHaveBeenCalledWith('sidebar.workspaces.session.menu.item', owner)
     expect(rendered).toHaveBeenCalledWith('sidebar.workspaces.session.row.action', owner)
   })
 
@@ -785,63 +883,115 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByRole('button', { name: '展开其余 2 个会话' })).toBeTruthy()
   })
 
-  it('keeps running sessions outside every batch quota and preserves their order after collapse', () => {
-    const idle = Array.from({ length: 12 }, (_, index) => summary(`idle-${index + 1}`, 12 - index))
-    const first = summary('running-first', 14, { running: true })
-    const last = summary('running-last', 0, { running: true })
-    const blank = summary('blank', 15, { blank: true })
-    const items = [blank, first, ...idle, last]
-    mount({
-      useSessions: hook(sessionState(items, { main: blank.id })),
-      useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
-    })
-    const expectRows = (count: number) => {
-      expect(screen.getAllByRole('treeitem').map(row =>
-        within(row).getByText(/^(alpha|新会话|running-(first|last)|idle-\d+)$/u).textContent)).toEqual([
-        'alpha', '新会话', 'running-first', ...idle.slice(0, count).map(item => item.displayTitle), 'running-last',
-      ])
-    }
-    expectRows(5)
-    fireEvent.click(screen.getByRole('button', { name: '展开其余 7 个会话' }))
-    expectRows(10)
-    fireEvent.click(screen.getByRole('button', { name: '展开其余 2 个会话' }))
-    expectRows(12)
-    fireEvent.click(screen.getByRole('button', { name: '收起' }))
-    expectRows(5)
-    fireEvent.click(screen.getByText('alpha'))
-    fireEvent.click(screen.getByText('alpha'))
-    expectRows(5)
-  })
-
-  it('reveals a hidden session when live running status starts and folds it when the run ends', () => {
+  it('raises the watermark to the last attention row and keeps it after the attention ends', () => {
     const items = Array.from({ length: 12 }, (_, index) => summary(`session-${index + 1}`, 12 - index))
     const b = mount({
       useSessions: hook(sessionState(items)),
       useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
     })
+    const status = (id: string, value: Partial<SessionStatus>) =>
+      hook<SessionStatusSnapshot>(new Map([[sid(id), {
+        running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false, ...value,
+      }]]))
+    const expectVisible = (count: number) => {
+      expect(screen.getAllByRole('treeitem').map(row => within(row).getByText(/^(alpha|session-\d+)$/u).textContent))
+        .toEqual(['alpha', ...items.slice(0, count).map(item => item.displayTitle)])
+    }
     fireEvent.click(screen.getByText('alpha'))
-    expect(screen.queryByText('session-12')).toBeNull()
-    rerender(b, {
-      useSessionStatus: hook<SessionStatusSnapshot>(new Map([[sid('session-12'), {
-        running: true, pendingInteraction: undefined, completionUnread: false,
-      }]])),
-    })
-    expect(screen.getByText('session-12')).toBeTruthy()
-    expect(screen.queryByText('session-6')).toBeNull()
-    expect(screen.getByRole('button', { name: '展开其余 6 个会话' })).toBeTruthy()
-    rerender(b, {
-      useSessionStatus: hook<SessionStatusSnapshot>(new Map([[sid('session-12'), {
-        running: false, pendingInteraction: undefined, completionUnread: true,
-      }]])),
-    })
-    expect(screen.queryByText('session-12')).toBeNull()
-    expect(screen.getByRole('button', { name: '展开其余 7 个会话' })).toBeTruthy()
+    expectVisible(5)
+    rerender(b, { useSessionStatus: status('session-9', { running: true }) })
+    expectVisible(9)
+    expect(screen.getByRole('button', { name: '展开其余 3 个会话' })).toBeTruthy()
+    rerender(b, { useSessionStatus: status('session-9', {}) })
+    expectVisible(9)
+
+    fireEvent.click(screen.getByText('alpha'))
+    fireEvent.click(screen.getByText('alpha'))
+    expectVisible(5)
+    rerender(b, { useSessionStatus: status('session-7', {
+      pendingInteraction: { key: 'question:1', kind: 'plan-review', sessionId: sid('session-7') } as SessionPendingInteraction,
+    }) })
+    expectVisible(7)
+    rerender(b, { useSessionStatus: status('session-8', { completionUnread: true, completionFailed: false }) })
+    expectVisible(8)
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 4 个会话' }))
+    expectVisible(12)
+    fireEvent.click(screen.getByRole('button', { name: '收起' }))
+    expectVisible(8)
   })
 
-  it('keeps a parent with a running child visible outside the idle-session quota', () => {
-    const items = Array.from({ length: 7 }, (_, index) => summary(`session-${index + 1}`, 7 - index))
-    const child = summary('child', 0, { origin: 'subagent', running: true })
+  it('keeps the raised row count, not the Session, when a new Session pushes it down', () => {
+    const items = Array.from({ length: 12 }, (_, index) => summary(`session-${index + 1}`, 20 - index))
+    const b = mount({
+      useSessions: hook(sessionState(items)),
+      useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    const running = (value: boolean) => hook<SessionStatusSnapshot>(new Map([[sid('session-9'), {
+      running: value, pendingInteraction: undefined, completionUnread: false, completionFailed: false,
+    }]]))
+    rerender(b, { useSessionStatus: running(true) })
+    rerender(b, { useSessionStatus: running(false) })
+    expect(screen.getByText('session-9')).toBeTruthy()
+    const newest = summary('newest', 30)
+    rerender(b, {
+      useSessions: hook(sessionState([newest, ...items])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', [newest.id, ...items.map(item => item.id)])])),
+    })
+    expect(screen.getByText('session-8')).toBeTruthy()
+    expect(screen.queryByText('session-9')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开其余 4 个会话' })).toBeTruthy()
+  })
+
+  it('stops automatic raises at 50 rows while Show more continues past them', () => {
+    const items = Array.from({ length: 60 }, (_, index) => summary(`session-${index + 1}`, 60 - index))
+    const b = mount({
+      useSessions: hook(sessionState(items)),
+      useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    const running = (...ids: string[]) => hook<SessionStatusSnapshot>(new Map(ids.map(id => [sid(id), {
+      running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false,
+    }])))
+    rerender(b, {
+      useSessions: hook(sessionState(items, { main: sid('session-53') })),
+      useSessionStatus: hook<SessionStatusSnapshot>(new Map([
+        [sid('session-55'), { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+        [sid('session-56'), { running: false, pendingInteraction: undefined, completionUnread: true, completionFailed: false }],
+        [sid('session-57'), {
+          running: false, completionUnread: false, completionFailed: false,
+          pendingInteraction: { key: 'question:1', kind: 'question', sessionId: sid('session-57') } as SessionPendingInteraction,
+        }],
+      ])),
+    })
+    expect(screen.queryByText('session-6')).toBeNull()
+    for (const id of ['session-53', 'session-55', 'session-56', 'session-57']) expect(screen.queryByText(id)).toBeNull()
+    rerender(b, { useSessionStatus: running('session-50', 'session-55') })
+    expect(screen.getByText('session-50')).toBeTruthy()
+    expect(screen.queryByText('session-51')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 10 个会话' }))
+    expect(screen.getByText('session-55')).toBeTruthy()
+    expect(screen.queryByText('session-56')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 5 个会话' }))
+    expect(screen.getByText('session-60')).toBeTruthy()
+  })
+
+  it('selects the parent row while the main view shows its subagent Session', () => {
+    const child = summary('child', 0, { origin: 'subagent', parentId: sid('parent') })
     mount({
+      useSessions: hook(sessionState([summary('parent', 2), summary('other', 1), child], { main: child.id })),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['parent', 'other'])])),
+    })
+    const selected = (name: string) => screen.getByText(name).closest('[role="treeitem"]')?.getAttribute('aria-selected')
+    expect(selected('parent')).toBe('true')
+    expect(selected('other')).toBe('false')
+    expect(screen.queryByText('child')).toBeNull()
+  })
+
+  it('covers the current session and a parent with a running child', () => {
+    const items = Array.from({ length: 9 }, (_, index) => summary(`session-${index + 1}`, 9 - index))
+    const child = summary('child', 0, { origin: 'subagent', running: true })
+    const b = mount({
       useSessions: hook(sessionState([...items, child], {
         projectionsBySession: {
           [sid('session-7')]: {
@@ -854,8 +1004,11 @@ describe('WorkspaceBrowser', () => {
     })
     fireEvent.click(screen.getByText('alpha'))
     expect(screen.getByText('session-7')).toBeTruthy()
-    expect(screen.queryByText('session-6')).toBeNull()
+    expect(screen.queryByText('session-8')).toBeNull()
     expect(screen.queryByText('child')).toBeNull()
+    rerender(b, { useSessions: hook(sessionState(items, { main: sid('session-8') })) })
+    expect(screen.getByText('session-8')).toBeTruthy()
+    expect(screen.queryByText('session-9')).toBeNull()
     expect(screen.getByRole('button', { name: '展开其余 1 个会话' })).toBeTruthy()
   })
 
@@ -984,6 +1137,7 @@ describe('WorkspaceBrowser', () => {
     const session5 = screen.getByText('session-5').closest('[role="treeitem"]') as HTMLElement
     fireEvent.dragStart(session5, { dataTransfer: dragData() })
     fireDrag(blankRow, 'drop', 205)
+    dragEnd(session5)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha)
       .toEqual(['blank', 'session-5', 'session-1', 'session-2', 'session-3', 'session-4', 'session-6'])
     expect(screen.getByText('session-5')).toBeTruthy()
@@ -1179,10 +1333,10 @@ describe('WorkspaceBrowser', () => {
     })
     act(() => { b.store.actions.setArchivedFilter(filter) })
     fireEvent.click(screen.getByText('alpha'))
-    fireEvent.click(screen.getByText('gone'))
+    fireEvent.click(screen.getByText(shown('gone')))
     expect(open).not.toHaveBeenCalled()
     expect(notifyArchivedNotOpenable).toHaveBeenCalledOnce()
-    expect(screen.getByText('gone').closest('[role="treeitem"]')?.getAttribute('aria-description'))
+    expect(screen.getByText(shown('gone')).closest('[role="treeitem"]')?.getAttribute('aria-description'))
       .toBe('已归档对话暂时无法查看，请取消归档后查看')
   })
 
@@ -1197,7 +1351,7 @@ describe('WorkspaceBrowser', () => {
     })
     act(() => { b.store.actions.setArchivedFilter('show') })
     fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-    const input = screen.getByPlaceholderText('搜索会话名称')
+    const input = screen.getByPlaceholderText('搜索会话')
     fireEvent.change(input, { target: { value: 'gone' } })
     await act(async () => { await Promise.resolve() })
     const row = within(screen.getByRole('tree', { name: '搜索结果' })).getByRole('treeitem')
@@ -1218,11 +1372,11 @@ describe('WorkspaceBrowser', () => {
     fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '全部对话（显示已归档）' }))
     fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'e' } })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'e' } })
     await act(async () => { await Promise.resolve() })
     const tree = screen.getByRole('tree', { name: '搜索结果' })
-    expect(within(tree).getByText('alive')).toBeTruthy()
-    expect(within(tree).getByText('gone')).toBeTruthy()
+    expect(within(tree).getByText(shown('alive'))).toBeTruthy()
+    expect(within(tree).getByText(shown('gone'))).toBeTruthy()
     const unarchive = within(tree).getAllByRole('button', { name: '取消归档' })
     expect(unarchive).toHaveLength(1)
     fireEvent.click(unarchive[0]!)
@@ -1259,18 +1413,15 @@ describe('WorkspaceBrowser', () => {
     expect(startSession).toHaveBeenCalledWith(wid('alpha'))
   })
 
-  it('auto-expands the Ungrouped bucket for a loose current session; its header has no menu and its ＋ is inert', () => {
-    const startSession = vi.fn()
+  it('auto-expands the Ungrouped bucket for a loose current session; its header has neither menu nor ＋', () => {
     mount({
       useSessions: hook(sessionState([summary('loose', 1)], { main: sid('loose') })),
       useWorkspaces: hook(workspaceState([workspace('alpha', [])])),
-      startSession,
     })
     // The loose session's group is UNGROUPED_KEY: expanded by the effect.
     expect(screen.getByText('loose')).toBeTruthy()
     expect(screen.queryByRole('button', { name: '工作区“未分组”的操作' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '在“未分组”中新建会话' }))
-    expect(startSession).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '在“未分组”中新建会话' })).toBeNull()
   })
 
   it('keeps an already-expanded group when the selection moves within it', () => {
@@ -1312,9 +1463,9 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getAllByText('新会话')).toHaveLength(1)
     // Search excludes blank rows entirely — neither the canonical stored
     // title nor the localized display label participates in matching.
-    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'new session' } })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'new session' } })
     expect(screen.queryByText('新会话')).toBeNull()
-    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: '新会话' } })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: '新会话' } })
     expect(screen.queryByText('新会话')).toBeNull()
   })
 
@@ -1396,10 +1547,10 @@ describe('WorkspaceBrowser', () => {
         useWorkspaces: hook(workspaceState([workspace('alpha', ['needle-row', 'other-row'])])),
       })
       fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
       fireEvent.change(input, { target: { value: 'needle' } })
       const resultTree = screen.getByRole('tree', { name: '搜索结果' })
-      expect(screen.getByText('Needle row')).toBeTruthy()
+      expect(screen.getByText(shown('Needle row'))).toBeTruthy()
       expect(screen.queryByText('Other row')).toBeNull()
       const status = screen.getByRole('status')
       expect(status.getAttribute('aria-label')).toBe('正在搜索会话历史…')
@@ -1430,7 +1581,7 @@ describe('WorkspaceBrowser', () => {
     expect(search.getAttribute('aria-expanded')).toBe('false')
 
     fireEvent.click(search)
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: '   ' } })
     fireEvent.click(document.body)
     expect(search.getAttribute('aria-expanded')).toBe('false')
@@ -1442,16 +1593,155 @@ describe('WorkspaceBrowser', () => {
     expect(input.value).toBe('kept')
   })
 
+  it.each(Object.entries({ zh, en, ja, es, fr, de, ru, pt }))('announces pending search without visible footer text in %s', async (_, dictionary) => {
+    vi.useFakeTimers()
+    try {
+      mount({
+        t: makeTranslate(dictionary, commonZh),
+        useSessions: hook(sessionState([summary('one', 1)])),
+        searchSessions: async function* (): AsyncGenerator<SessionSearchFrame> {
+          yield { type: 'matches', items: [contentHit('one', 'needle')] }
+          yield {
+            type: 'done', hasMore: false, available: true, complete: false,
+            progress: { state: 'failed' },
+          }
+        },
+      })
+      fireEvent.change(screen.getByPlaceholderText(dictionary['search.placeholder']), { target: { value: 'needle' } })
+      const status = screen.getByRole('status', { name: dictionary['search.pending'] })
+      expect(status.textContent).toBe('')
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.getByText('needle')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('appends newly indexed matches, then stops at a failed revision without retrying forever', async () => {
+    vi.useFakeTimers()
+    try {
+      let runs = 0
+      const searchSessions = vi.fn(async function* (): AsyncGenerator<SessionSearchFrame> {
+        runs += 1
+        const items = [contentHit('one', 'needle A')]
+        if (runs > 1) items.unshift(contentHit('two', 'needle B'))
+        yield { type: 'matches', items }
+        yield {
+          type: 'done', available: true, complete: false, hasMore: false,
+          progress: { state: runs === 1 ? 'indexing' : 'failed' },
+        }
+      })
+      mount({ useSessions: hook(sessionState([summary('one', 1), summary('two', 2)])), searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getByRole('status', { name: '正在搜索会话历史…' }).childElementCount).toBe(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+        expect.stringContaining('needle A'), expect.stringContaining('needle B'),
+      ])
+      expect(screen.queryByRole('status')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports no matches the same way when archived history waits for restoration', async () => {
+    mount({ searchSessions: async function* (): AsyncGenerator<SessionSearchFrame> {
+      yield { type: 'done', available: true, complete: false, hasMore: false, progress: { state: 'settled' } }
+    } })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+    // An incomplete index with no hits reads like any other empty search.
+    expect(await screen.findByText('无匹配会话')).toBeTruthy()
+  })
+
+  it('expands at the bottom, caches subsequent pages and resets on a new query', async () => {
+    vi.useFakeTimers()
+    try {
+      const rows = Array.from({ length: 60 }, (_, i) => summary(`id-${i}`, i + 1))
+      const hits = rows.map(row => contentHit(row.id, 'needle'))
+      const searchSessions = vi.fn(({ expanded }: { expanded?: boolean }) => searchStream(
+        expanded ? hits.slice(20) : hits.slice(0, 20), !expanded,
+      ))
+      mount({ useSessions: hook(sessionState(rows)), searchSessions })
+      const input = screen.getByPlaceholderText('搜索会话')
+      fireEvent.change(input, { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getAllByRole('treeitem')).toHaveLength(20)
+      const seat = screen.getByRole('tree').closest('[data-sidebar-list-area]')!
+      Object.defineProperties(seat, { clientHeight: { value: 300 }, scrollHeight: { value: 900 } })
+      fireEvent.scroll(seat, { target: { scrollTop: 500 } })
+      expect(searchSessions).toHaveBeenCalledTimes(1)
+      // The page requested at the bottom hides More until it arrives, so a second scroll requests nothing.
+      fireEvent.scroll(seat, { target: { scrollTop: 600 } })
+      fireEvent.scroll(seat, { target: { scrollTop: 600 } })
+      expect(screen.getAllByRole('treeitem')).toHaveLength(20)
+      expect(screen.getByRole('status', { name: '正在搜索会话历史…' }).childElementCount).toBe(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(searchSessions).toHaveBeenLastCalledWith({
+        query: 'needle', archived: 'exclude', expanded: true, continuation: true, seen: rows.slice(0, 20).map(row => row.id),
+      }, expect.any(AbortSignal))
+      expect(screen.getAllByRole('treeitem')).toHaveLength(40)
+      fireEvent.click(screen.getByRole('button', { name: '更多' }))
+      expect(screen.getAllByRole('treeitem')).toHaveLength(60)
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.queryByRole('button', { name: '更多' })).toBeNull()
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      fireEvent.change(input, { target: { value: 'other' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getAllByRole('treeitem')).toHaveLength(20)
+      expect(searchSessions).toHaveBeenLastCalledWith({ query: 'other', archived: 'exclude' }, expect.any(AbortSignal))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('leaves a first page that shows More without scrolling until the list area scrolls', async () => {
+    vi.useFakeTimers()
+    try {
+      const rows = Array.from({ length: 40 }, (_, i) => summary(`id-${i}`, i + 1))
+      const searchSessions = vi.fn(({ expanded }: { expanded?: boolean }) => searchStream(
+        rows.slice(expanded ? 20 : 0, expanded ? 40 : 20).map(row => contentHit(row.id, 'needle')), !expanded,
+      ))
+      mount({ useSessions: hook(sessionState(rows)), searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getByRole('button', { name: '更多' })).toBeTruthy()
+      // The whole first page fits, so the unscrolled list area already shows its bottom.
+      const seat = screen.getByRole('tree').closest('[data-sidebar-list-area]')!
+      Object.defineProperties(seat, { clientHeight: { value: 900, configurable: true }, scrollHeight: { value: 900, configurable: true } })
+      fireEvent.scroll(seat, { target: { scrollTop: 0 } })
+      expect(screen.getAllByRole('treeitem')).toHaveLength(20)
+      expect(searchSessions).toHaveBeenCalledTimes(1)
+      Object.defineProperty(seat, 'scrollHeight', { value: 940 })
+      // Focus scrolls More into view at the bottom; that scroll leaves the next page to an activation.
+      const more = screen.getByRole('button', { name: '更多' })
+      act(() => { more.focus() })
+      fireEvent.scroll(seat, { target: { scrollTop: 40 } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(searchSessions).toHaveBeenCalledTimes(1)
+      act(() => { more.blur() })
+      fireEvent.scroll(seat, { target: { scrollTop: 40 } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      expect(screen.getAllByRole('treeitem')).toHaveLength(40)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('opens a Host content hit, exits search, and reveals its hidden grouped row', async () => {
     createWorkspaceViewStore().create().actions.setGroupBy('workspace-tree')
     createWorkspaceViewStore().create().actions.setGroupExpanded('root', false)
     vi.useFakeTimers()
     try {
       const open = vi.fn()
-      const searchSessions = vi.fn(async () => ({
-        items: [{ sessionId: sid('body-hit'), snippet: '…the waterfall token appears here…' }],
-        hasMore: true,
-      }))
+      const searchSessions = vi.fn(() => searchStream(
+        [contentHit('body-hit', '…the waterfall token appears here…', [{ start: 5, end: 20 }])],
+        true,
+      ))
       const b = mount({
         useSessions: hook(sessionState([
           summary('newest-1', 6),
@@ -1470,18 +1760,19 @@ describe('WorkspaceBrowser', () => {
         open,
         searchSessions,
       })
-      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
       fireEvent.change(input, { target: { value: 'waterfall token' } })
       expect(screen.getByRole('status', { name: '正在搜索会话历史…' })).toBeTruthy()
       expect(screen.queryByText('Research notes')).toBeNull()
 
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
 
-      expect(searchSessions).toHaveBeenCalledWith('waterfall token', expect.any(AbortSignal))
+      expect(searchSessions).toHaveBeenCalledWith({ query: 'waterfall token', archived: 'exclude' }, expect.any(AbortSignal))
       expect(screen.getByText('Research notes')).toBeTruthy()
-      expect(screen.getByText('Research Workspace')).toBeTruthy()
-      expect(screen.getByText('…the waterfall token appears here…')).toBeTruthy()
-      expect(screen.getByText('仅显示前 20 条结果，请缩小搜索范围。')).toBeTruthy()
+      expect(screen.queryByText('Research Workspace')).toBeNull()
+      expect(screen.getByText('waterfall token', { selector: 'mark' }).parentElement?.textContent)
+        .toBe('…the waterfall token appears here…')
+      expect(screen.getByRole('button', { name: '更多' }).textContent).toBe('')
       fireEvent.click(screen.getByRole('treeitem'))
       expect(open).toHaveBeenCalledWith(sid('body-hit'))
       expect(input.value).toBe('')
@@ -1509,7 +1800,7 @@ describe('WorkspaceBrowser', () => {
     ])
     const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
     const b = mount({ useSessions: hook(sessions), useWorkspaces: hook(pending) })
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
@@ -1544,7 +1835,7 @@ describe('WorkspaceBrowser', () => {
       state: 'loading' as const,
     }
     const b = mount({ useSessions: hook(sessions), useWorkspaces: hook(reconnecting) })
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
@@ -1563,28 +1854,40 @@ describe('WorkspaceBrowser', () => {
     expect(b.store.getSnapshot().groupExpansion).not.toHaveProperty('stale')
   })
 
-  it('reveals every session when a search result is beyond the initial five-row quota', () => {
+  it('raises the watermark to a search result beyond the initial five rows', () => {
     const items = Array.from({ length: 17 }, (_, index) => summary(`session-${index + 1}`, 17 - index))
     const b = mount({
       useSessions: hook(sessionState(items)),
       useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
     })
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'session-11' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
     expect(b.props.open).toHaveBeenCalledWith(sid('session-11'))
     expect(input.value).toBe('')
-    for (const item of items) expect(screen.getByText(item.displayTitle)).toBeTruthy()
-    expect(screen.queryByRole('button', { name: /展开其余/ })).toBeNull()
+    expect(screen.getByText('session-11')).toBeTruthy()
+    expect(screen.queryByText('session-12')).toBeNull()
     expect(scrollIntoView.mock.instances.at(-1)).toBe(screen.getByText('session-11').closest('[role="treeitem"]'))
-    fireEvent.click(screen.getByRole('button', { name: '收起' }))
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 6 个会话' }))
+    expect(screen.getByText('session-16')).toBeTruthy()
+    fireEvent.click(screen.getByText('alpha'))
+    fireEvent.click(screen.getByText('alpha'))
     expect(screen.queryByText('session-6')).toBeNull()
-    expect(screen.queryByText('session-11')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '展开其余 12 个会话' }))
-    expect(screen.getByText('session-10')).toBeTruthy()
-    expect(screen.queryByText('session-11')).toBeNull()
-    expect(screen.getByRole('button', { name: '展开其余 7 个会话' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '展开其余 12 个会话' })).toBeTruthy()
+  })
+
+  it('reveals a search result beyond the automatic 50-row limit', () => {
+    const items = Array.from({ length: 60 }, (_, index) => summary(`session-${index + 1}`, 60 - index))
+    mount({
+      useSessions: hook(sessionState(items)),
+      useWorkspaces: hook(workspaceState([workspace('alpha', items.map(item => item.id))])),
+    })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'session-58' } })
+    fireEvent.click(screen.getByRole('treeitem'))
+    expect(screen.getByText('session-58')).toBeTruthy()
+    expect(screen.queryByText('session-59')).toBeNull()
+    expect(screen.getByRole('button', { name: '展开其余 2 个会话' })).toBeTruthy()
   })
 
   it('keeps the bounded group projection when the revealed result is already within it', () => {
@@ -1600,7 +1903,7 @@ describe('WorkspaceBrowser', () => {
       useSessions: hook(sessions),
       useWorkspaces: hook(workspaceState([workspace('research', [...sessions.ids])])),
     })
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
@@ -1614,7 +1917,7 @@ describe('WorkspaceBrowser', () => {
     const sessions = sessionState([summary('target', 1, { displayTitle: 'Needle session' })])
     const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
     const b = mount({ useSessions: hook(sessions), useWorkspaces: hook(pending) })
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
@@ -1638,7 +1941,7 @@ describe('WorkspaceBrowser', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
-    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.click(screen.getByRole('treeitem'))
 
@@ -1655,9 +1958,9 @@ describe('WorkspaceBrowser', () => {
   it('bounds programmatic search input to a schema-valid request without splitting an astral character', async () => {
     vi.useFakeTimers()
     try {
-      const searchSessions = vi.fn(async () => ({ items: [], hasMore: false }))
+      const searchSessions = vi.fn(() => searchStream())
       mount({ searchSessions })
-      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
       expect(input.maxLength).toBe(500)
       fireEvent.change(input, { target: { value: 'y'.repeat(501) } })
       expect(input.value).toBe('y'.repeat(500))
@@ -1671,7 +1974,32 @@ describe('WorkspaceBrowser', () => {
       expect(input.value).not.toContain('\0')
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
       expect(searchSessions).toHaveBeenCalledOnce()
-      expect(searchSessions).toHaveBeenCalledWith(expected, expect.any(AbortSignal))
+      expect(searchSessions).toHaveBeenCalledWith({ query: expected, archived: 'exclude' }, expect.any(AbortSignal))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows the metadata-only search scope only as an empty state', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = async function* (): AsyncGenerator<SessionSearchFrame> {
+        yield { type: 'done', available: false, complete: true, hasMore: false }
+      }
+      mount({
+        useSessions: hook(sessionState([summary('local', 1, { displayTitle: 'Needle title' })])),
+        searchSessions,
+      })
+      const input = screen.getByPlaceholderText('搜索会话')
+      for (const query of ['needle', 'absent']) {
+        fireEvent.change(input, { target: { value: query } })
+        expect(screen.getByRole('status', { name: '正在搜索会话历史…' })).toBeTruthy()
+        await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+        expect(screen.queryByRole('status')).toBeNull()
+        expect(screen.queryByText('仅搜索会话标题、工作区和会话 ID') !== null).toBe(query === 'absent')
+        expect(screen.queryByText('无匹配会话')).toBeNull()
+        expect(screen.queryByRole('treeitem') !== null).toBe(query === 'needle')
+      }
     } finally {
       vi.useRealTimers()
     }
@@ -1680,7 +2008,8 @@ describe('WorkspaceBrowser', () => {
   it('keeps local matches without a warning when Host search fails', async () => {
     vi.useFakeTimers()
     try {
-      const searchSessions = vi.fn(async () => { throw new Error('index unavailable') })
+      const held = heldSearchStream()
+      const searchSessions = vi.fn(() => held.stream)
       mount({
         useSessions: hook(sessionState([
           summary('local-hit', 1, { displayTitle: 'Needle title' }),
@@ -1688,14 +2017,36 @@ describe('WorkspaceBrowser', () => {
         useWorkspaces: hook(workspaceState([workspace('alpha', ['local-hit'])])),
         searchSessions,
       })
-      fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), {
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), {
         target: { value: 'needle' },
       })
-      expect(screen.getByText('Needle title')).toBeTruthy()
-      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
-      expect(screen.getByText('Needle title')).toBeTruthy()
+      expect(screen.getByText(shown('Needle title'))).toBeTruthy()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250)
+        held.fail(new Error('index unavailable'))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByText(shown('Needle title'))).toBeTruthy()
       expect(screen.queryByText('内容搜索暂不可用，仅显示名称匹配。')).toBeNull()
       expect(screen.queryByText('无匹配会话')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('says no sessions match when Host search fails and nothing matches locally', async () => {
+    vi.useFakeTimers()
+    try {
+      const held = heldSearchStream()
+      mount({ searchSessions: vi.fn(() => held.stream) })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'absent' } })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+        held.fail(new Error('index unavailable'))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.queryByRole('status')).toBeNull()
+      expect(screen.getByText('无匹配会话')).toBeTruthy()
     } finally {
       vi.useRealTimers()
     }
@@ -1704,20 +2055,10 @@ describe('WorkspaceBrowser', () => {
   it('aborts a superseded request and ignores its stale result', async () => {
     vi.useFakeTimers()
     try {
-      let resolveFirst!: (value: {
-        items: { sessionId: SessionId; snippet: string }[]
-        hasMore: boolean
-      }) => void
-      const first = new Promise<{
-        items: { sessionId: SessionId; snippet: string }[]
-        hasMore: boolean
-      }>((resolve) => { resolveFirst = resolve })
-      const searchSessions = vi.fn((query: string, _signal: AbortSignal) => query === 'first'
-        ? first
-        : Promise.resolve({
-          items: [{ sessionId: sid('second-hit'), snippet: 'second excerpt' }],
-          hasMore: false,
-        }))
+      const first = heldSearchStream()
+      const searchSessions = vi.fn((request: { query: string }, _signal: AbortSignal) => request.query === 'first'
+        ? first.stream
+        : searchStream([contentHit('second-hit', 'second excerpt')]))
       mount({
         useSessions: hook(sessionState([
           summary('first-hit', 2, { displayTitle: 'Old result' }),
@@ -1725,7 +2066,7 @@ describe('WorkspaceBrowser', () => {
         ])),
         searchSessions,
       })
-      const input = screen.getByPlaceholderText('搜索会话名称')
+      const input = screen.getByPlaceholderText('搜索会话')
       fireEvent.change(input, { target: { value: 'first' } })
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
       const firstSignal = searchSessions.mock.calls[0]?.[1] as AbortSignal
@@ -1737,11 +2078,11 @@ describe('WorkspaceBrowser', () => {
       expect(screen.getByText('Fresh result')).toBeTruthy()
 
       await act(async () => {
-        resolveFirst({
-          items: [{ sessionId: sid('first-hit'), snippet: 'stale excerpt' }],
-          hasMore: false,
-        })
-        await Promise.resolve()
+        first.release([
+          { type: 'matches', items: [contentHit('first-hit', 'stale excerpt')] },
+          { type: 'done', hasMore: false, available: true, complete: true },
+        ])
+        await vi.advanceTimersByTimeAsync(0)
       })
       expect(screen.queryByText('Old result')).toBeNull()
       expect(screen.getByText('Fresh result')).toBeTruthy()
@@ -1753,20 +2094,17 @@ describe('WorkspaceBrowser', () => {
   it('ignores a rejected request after it has been superseded', async () => {
     vi.useFakeTimers()
     try {
-      let rejectFirst!: (reason: Error) => void
-      const first = new Promise<never>((_resolve, reject) => { rejectFirst = reject })
-      const searchSessions = vi.fn((query: string) => query === 'first'
-        ? first
-        : Promise.resolve({ items: [], hasMore: false }))
+      const first = heldSearchStream()
+      const searchSessions = vi.fn((request: { query: string }) => request.query === 'first' ? first.stream : searchStream())
       mount({ searchSessions })
-      const input = screen.getByPlaceholderText('搜索会话名称')
+      const input = screen.getByPlaceholderText('搜索会话')
       fireEvent.change(input, { target: { value: 'first' } })
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
 
       fireEvent.change(input, { target: { value: 'second' } })
       await act(async () => {
-        rejectFirst(new Error('stale failure'))
-        await Promise.resolve()
+        first.fail(new Error('stale failure'))
+        await vi.advanceTimersByTimeAsync(0)
       })
       expect(screen.queryByText('内容搜索暂不可用，仅显示名称匹配。')).toBeNull()
     } finally {
@@ -1774,6 +2112,217 @@ describe('WorkspaceBrowser', () => {
     }
   })
 
+  it('shows streamed hits before the search finishes and keeps them when the stream fails', async () => {
+    vi.useFakeTimers()
+    try {
+      const gate = Promise.withResolvers<undefined>()
+      const searchSessions = vi.fn(async function* (): AsyncGenerator<SessionSearchFrame> {
+        yield { type: 'matches', items: [contentHit('early', 'early excerpt')] }
+        await gate.promise
+        throw new Error('connection lost')
+      })
+      mount({
+        useSessions: hook(sessionState([summary('early', 1, { displayTitle: 'Early result' })])),
+        searchSessions,
+      })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'excerpt' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getByText('Early result')).toBeTruthy()
+      expect(screen.getByRole('status', { name: '正在搜索会话历史…' })).toBeTruthy()
+
+      await act(async () => {
+        gate.resolve(undefined)
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByText('Early result')).toBeTruthy()
+      expect(screen.queryByRole('status', { name: '正在搜索会话历史…' })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([false, true])('stops incomplete searches while collapsed, then resumes the query (wide layout: %s)', async (wide) => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(async function* (_request: { query: string }, _signal: AbortSignal): AsyncGenerator<SessionSearchFrame> {
+        yield { type: 'done', hasMore: false, available: true, complete: false }
+      })
+      const b = mount({ searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      rerender(b, { wide, collapsed: true })
+      expect(searchSessions.mock.calls[0]?.[1].aborted).toBe(true)
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(searchSessions).toHaveBeenCalledOnce()
+      rerender(b, { wide: true, collapsed: false })
+      expect(screen.getByPlaceholderText<HTMLInputElement>('搜索会话').value).toBe('needle')
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      expect(searchSessions).toHaveBeenLastCalledWith({ query: 'needle', archived: 'exclude' }, expect.any(AbortSignal))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('repeats an incomplete search after pauses that double up to 30 seconds', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(async function* (): AsyncGenerator<SessionSearchFrame> {
+        yield { type: 'done', hasMore: false, available: true, complete: false }
+      })
+      mount({ searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      const calls: number[] = []
+      for (const pause of [2000, 4000, 8000, 16_000, 30_000, 30_000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(pause - 1) })
+        calls.push(searchSessions.mock.calls.length)
+        await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      }
+      expect(calls).toEqual([1, 2, 3, 4, 5, 6])
+      expect(searchSessions).toHaveBeenCalledTimes(7)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('repeats an incomplete search only after the synced pauses arrive', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(async function* (): AsyncGenerator<SessionSearchFrame> {
+        yield { type: 'done', hasMore: false, available: true, complete: false }
+      })
+      const b = mount({
+        searchSessions,
+        useSearchRetryMs: selector => selector(undefined),
+        useSearchRetryMaxMs: selector => selector(undefined),
+      })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150 + 60_000) })
+      expect(searchSessions).toHaveBeenCalledOnce()
+      rerender(b, { useSearchRetryMs: selector => selector(1000), useSearchRetryMaxMs: selector => selector(30_000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(searchSessions).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows a skeleton after partial results and repeats the search until the Host index covers every Session', async () => {
+    vi.useFakeTimers()
+    try {
+      let runs = 0
+      const searchSessions = vi.fn(async function* (): AsyncGenerator<SessionSearchFrame> {
+        runs += 1
+        yield { type: 'matches', items: [contentHit(runs === 1 ? 'recent' : 'older', 'needle')] }
+        if (runs === 2) {
+          // A refresh that fails keeps the hits already shown.
+          throw new Error('connection lost')
+        }
+        yield { type: 'done', hasMore: false, available: true, complete: runs >= 3 }
+      })
+      mount({
+        useSessions: hook(sessionState([
+          summary('recent', 2, { displayTitle: 'Recent title' }),
+          summary('older', 1, { displayTitle: 'Older title' }),
+        ])),
+        searchSessions,
+      })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getByText('Recent title')).toBeTruthy()
+      expect(screen.getByRole('status', { name: '正在搜索会话历史…' }).childElementCount).toBe(1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('Recent title')).toBeTruthy()
+      // A failed refresh stops retries and removes the skeleton.
+      expect(screen.queryByRole('status')).toBeNull()
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needles' } })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(screen.getByText('Older title')).toBeTruthy()
+      expect(screen.queryByRole('status')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(searchSessions).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['default', 'exclude'],
+    ['show', 'include'],
+    ['only', 'only'],
+  ] as const)('asks the Host for archived Sessions per the %s archived filter', async (filter, archived) => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(() => searchStream())
+      const b = mount({ searchSessions })
+      act(() => { b.store.actions.setArchivedFilter(filter) })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(searchSessions).toHaveBeenCalledExactlyOnceWith({ query: 'needle', archived }, expect.any(AbortSignal))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('searches again when the archive set changes unless archived Sessions are included either way', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(() => searchStream())
+      const b = mount({ searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      // Unarchiving a Session elsewhere can add a content match that the first search left out.
+      rerender(b, { useWorkspaces: hook(workspaceState([], [sid('old')])) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      act(() => { b.store.actions.setArchivedFilter('show') })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      rerender(b, { useWorkspaces: hook(workspaceState([], [])) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      expect(searchSessions).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('marks every matched range and moves a long lead before the leading match out of view', async () => {
+    vi.useFakeTimers()
+    try {
+      const lead = 'x'.repeat(80)
+      const snippet = `${lead} alpha and beta here`
+      const searchSessions = vi.fn(() => searchStream([
+        contentHit('marked', snippet, [
+          { start: 81, end: 86 },
+          { start: 83, end: 90 },
+          { start: 91, end: 95 },
+          { start: 95, end: 95 },
+          { start: 95, end: 100 },
+          { start: 100, end: 110 },
+        ]),
+        contentHit('plain', 'no match ranges'),
+      ]))
+      mount({
+        useSessions: hook(sessionState([
+          summary('marked', 2, { displayTitle: 'Marked row' }),
+          summary('plain', 1, { displayTitle: 'Plain row' }),
+        ])),
+        searchSessions,
+      })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'alpha beta' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+      const excerpt = screen.getByText('alpha', { selector: 'mark' }).parentElement
+      expect([...excerpt?.querySelectorAll('mark') ?? []].map(mark => mark.textContent)).toEqual(['alpha', 'beta', ' here'])
+      expect(excerpt?.textContent).toBe(`…${'x'.repeat(15)} alpha and beta here`)
+      expect(screen.getByText('no match ranges').querySelector('mark')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('shows the no-sessions empty state in both modes and resolves an empty search', async () => {
     vi.useFakeTimers()
     try {
@@ -1782,11 +2331,114 @@ describe('WorkspaceBrowser', () => {
       b.store.actions.setGroupBy('flat')
       rerender(b, {})
       expect(screen.getByText('暂无会话')).toBeTruthy()
-      fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'x' } })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'x' } })
       // No matches yet, so the empty list shows two skeleton rows.
       expect(screen.getByRole('status', { name: '正在搜索会话历史…' }).childElementCount).toBe(2)
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
       expect(screen.getByText('无匹配会话')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['clear', 'escape', 'outside'] as const)('animates %s search dismissal without carrying spacing motion through the rail', (dismissal) => {
+    vi.useFakeTimers()
+    try {
+      const b = mount()
+      const add = screen.getByRole('button', { name: '添加工作区' })
+      const header = add.closest('[class*="sectionHeader"]')!
+      // jsdom observes the motion opt-in; the browser suite measures the resulting transitions.
+      const motionEnabled = () => header.className.includes('searchSpacingMotion')
+      expect(motionEnabled()).toBe(false)
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      expect(motionEnabled()).toBe(true)
+      rerender(b, { wide: false })
+      expect(motionEnabled()).toBe(false)
+      rerender(b, { wide: true })
+      expect(motionEnabled()).toBe(false)
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
+      if (dismissal === 'clear') {
+        fireEvent.change(input, { target: { value: 'query' } })
+        fireEvent.click(screen.getByRole('button', { name: '清除搜索' }))
+      } else if (dismissal === 'escape') {
+        fireEvent.change(input, { target: { value: 'query' } })
+        fireEvent.keyDown(input, { key: 'Escape' })
+      } else fireEvent.click(document.body)
+      expect(motionEnabled()).toBe(true)
+      expect(input.value).toBe('')
+      expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('false')
+      expect(screen.getByRole('button', { name: '添加工作区' })).toBe(add)
+      expect(add.closest('[class*="sectionHeader"]')).toBe(header)
+      rerender(b, { wide: false })
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      rerender(b, { wide: true })
+      expect(motionEnabled()).toBe(false)
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(document.activeElement).toBe(screen.getByPlaceholderText('搜索会话'))
+      expect(screen.getByRole('button', { name: '添加工作区' })).toBe(add)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves the add button and its open directory flow across rail layout changes', () => {
+    const b = mount({ wide: false })
+    const add = screen.getByRole('button', { name: '添加工作区' })
+    fireEvent.click(add)
+    const flow = screen.getByTestId('directory-flow')
+    for (const wide of [true, false, true]) {
+      rerender(b, { wide })
+      expect(screen.getByRole('button', { name: '添加工作区' })).toBe(add)
+      expect(screen.getByTestId('directory-flow')).toBe(flow)
+    }
+  })
+
+  it.each([false, true])('commits rail search intent before synchronously expanding the shell (prior search: %s)', (usedSearch) => {
+    const layout = createSnapshotStore({ wide: usedSearch })
+    const useLayout = bindSnapshotSelector(layout)
+    const b = mount({ wide: false, expandSidebar: () => { layout.set({ wide: true }) } })
+    const committedSearchStates: boolean[] = []
+    function Shell() {
+      return <WorkspaceBrowser {...b.props} wide={useLayout(state => state.wide)} />
+    }
+    b.view.rerender(<Profiler id="rail-search" onRender={() => {
+      // The shell's external-store update can commit before state queued by a passive effect.
+      if (screen.queryByPlaceholderText('搜索会话') === null) return
+      committedSearchStates.push(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded') === 'true')
+    }}><Shell /></Profiler>)
+    if (usedSearch) {
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      fireEvent.keyDown(screen.getByPlaceholderText('搜索会话'), { key: 'Escape' })
+      act(() => { layout.set({ wide: false }) })
+    }
+    committedSearchStates.length = 0
+    fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+    expect(committedSearchStates.length).toBeGreaterThan(0)
+    expect(committedSearchStates.every(Boolean)).toBe(true)
+    expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('treats a new shortcut source with no request as idle', () => {
+    const b = mount()
+    fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+    fireEvent.keyDown(screen.getByPlaceholderText('搜索会话'), { key: 'Escape' })
+    const controls = createWorkspaceShortcutControls()
+    rerender(b, { useWorkspaceShortcuts: bindSnapshotSelector(controls.state), requestSearch: controls.search })
+    expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('false')
+    act(() => { controls.search() })
+    expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('expands an inert drawer with retained wide content before focusing search', () => {
+    vi.useFakeTimers()
+    try {
+      const expandSidebar = vi.fn(() => { b.view.container.removeAttribute('inert') })
+      const b = mount({ wide: true, expandSidebar })
+      b.view.container.setAttribute('inert', '')
+      act(() => { b.controls.search() })
+      expect(expandSidebar).toHaveBeenCalledOnce()
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(document.activeElement).toBe(screen.getByPlaceholderText('搜索会话'))
     } finally {
       vi.useRealTimers()
     }
@@ -1799,15 +2451,17 @@ describe('WorkspaceBrowser', () => {
       const b = mount({ wide: false, expandSidebar })
       // No wide chrome in rail state.
       expect(screen.queryByText('工作区')).toBeNull()
-      expect(screen.queryByPlaceholderText('搜索会话名称')).toBeNull()
+      expect(screen.queryByPlaceholderText('搜索会话')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
       expect(expandSidebar).toHaveBeenCalledTimes(1)
-      // The wide flip mounts the input and focuses it after the slide.
+      // The input accepts typing during the slide and does not reclaim focus afterward.
       rerender(b, { wide: true })
-      const input = screen.getByPlaceholderText('搜索会话名称')
-      act(() => { vi.advanceTimersByTime(300) })
+      const input = screen.getByPlaceholderText('搜索会话')
       expect(document.activeElement).toBe(input)
-      // Wide search button is decorative (tabIndex -1, no expand call).
+      const clear = screen.getByRole('button', { name: '清除搜索' })
+      clear.focus()
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(document.activeElement).toBe(clear)
       fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
       expect(expandSidebar).toHaveBeenCalledTimes(1)
     } finally {
@@ -1815,26 +2469,13 @@ describe('WorkspaceBrowser', () => {
     }
   })
 
-  it('keeps the rail-opened search expanded when the initiating click reaches document', () => {
-    vi.useFakeTimers()
-    try {
-      const b = mount({ wide: false })
-      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-      rerender(b, { wide: true })
-      // In the browser the rail click keeps bubbling to document after the
-      // wide flip mounted the outside-click listener, with the unmounted rail
-      // button as its target — outside searchRoot. It must not dismiss the
-      // search it just opened.
-      fireEvent.click(document.body)
-      expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('true')
-      act(() => { vi.advanceTimersByTime(300) })
-      expect(document.activeElement).toBe(screen.getByPlaceholderText('搜索会话名称'))
-      // The gesture has settled: outside clicks dismiss the search again.
-      fireEvent.click(document.body)
-      expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('false')
-    } finally {
-      vi.useRealTimers()
-    }
+  it('dismisses a rail-opened search on the next outside click without a timer', () => {
+    const b = mount({ wide: false })
+    fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+    rerender(b, { wide: true })
+    expect(document.activeElement).toBe(screen.getByPlaceholderText('搜索会话'))
+    fireEvent.click(document.body)
+    expect(screen.getByRole('button', { name: '搜索会话' }).getAttribute('aria-expanded')).toBe('false')
   })
 
   it('rail add-workspace raises the directory flow in place, with no menu and no expansion', () => {
@@ -1933,7 +2574,7 @@ describe('WorkspaceBrowser', () => {
     Object.defineProperty(outsideDrop, 'dataTransfer', { value: dragData() })
     fireEvent(document.body, outsideDrop)
     expect(outsideDrop.defaultPrevented).toBe(true)
-    fireEvent.dragEnd(source)
+    dragEnd(source)
     expect(insertWorkspaceBefore).toHaveBeenCalledWith(wid('tail'), wid('beta'))
   })
 
@@ -1994,6 +2635,7 @@ describe('WorkspaceBrowser', () => {
     fireEvent.dragStart(two, { dataTransfer: dragData() })
     fireDrag(one, 'dragOver', 105)
     fireDrag(one, 'drop', 105)
+    dragEnd(two)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(['three', 'two', 'one', 'four'])
     expect(screen.getAllByRole('treeitem').slice(1).map(row => row.textContent)).toEqual([
       expect.stringContaining('two'), expect.stringContaining('one'),
@@ -2032,14 +2674,14 @@ describe('WorkspaceBrowser', () => {
     fireEvent.dragStart(one, { dataTransfer: dragData() })
     fireDrag(two, 'dragOver', 105)
     fireDrag(two, 'drop', 105)
-    fireEvent.dragEnd(one)
+    dragEnd(one)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(before)
 
     // …and an unpinned source ignores pinned targets.
     fireEvent.dragStart(two, { dataTransfer: dragData() })
     fireDrag(one, 'dragOver', 105)
     fireDrag(one, 'drop', 105)
-    fireEvent.dragEnd(two)
+    dragEnd(two)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(before)
   })
 
@@ -2068,7 +2710,7 @@ describe('WorkspaceBrowser', () => {
     rerender(b, {
       useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two', 'three'])], [], [sid('one')])),
     })
-    fireEvent.dragEnd(screen.getByText('one').closest('[role="treeitem"]') as HTMLElement)
+    dragEnd(within(b.view.container).getByText('one').closest('[role="treeitem"]') as HTMLElement)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(before)
 
     // The source unpins in flight.
@@ -2083,7 +2725,7 @@ describe('WorkspaceBrowser', () => {
     rerender(b, {
       useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two', 'three'])], [], [sid('two')])),
     })
-    fireEvent.dragEnd(screen.getByText('one').closest('[role="treeitem"]') as HTMLElement)
+    dragEnd(within(b.view.container).getByText('one').closest('[role="treeitem"]') as HTMLElement)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(before)
   })
 
@@ -2114,7 +2756,7 @@ describe('WorkspaceBrowser', () => {
     fireEvent.dragStart(three, { dataTransfer: dragData() })
     fireDrag(one, 'dragOver', 105)
     fireDrag(one, 'drop', 105)
-    fireEvent.dragEnd(three)
+    dragEnd(three)
     expect(b.store.getSnapshot().sessionOrderByAccount[FLAT_SESSION_ORDER_KEY])
       .toEqual(['two', 'one', 'three'])
   })
@@ -2135,6 +2777,7 @@ describe('WorkspaceBrowser', () => {
       })
       fireEvent.dragStart(source, { dataTransfer: dragData() })
       fireDrag(target, 'drop', 180)
+      dragEnd(source)
     }
 
     dragAfter('one', 'three')
@@ -2199,7 +2842,7 @@ describe('WorkspaceBrowser', () => {
     })
     const dataTransfer = dragData()
     fireEvent.dragStart(one, { dataTransfer })
-    fireEvent.dragEnd(one)
+    dragEnd(one)
     // The drag ended: rows no longer accept drops.
     fireDrag(two, 'drop', 180)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toBeUndefined()
@@ -2227,99 +2870,49 @@ describe('WorkspaceBrowser', () => {
     Object.defineProperty(outsideDrop, 'dataTransfer', { value: dragData() })
     fireEvent(document.body, outsideDrop)
     expect(outsideDrop.defaultPrevented).toBe(true)
-    fireEvent.dragEnd(one)
+    dragEnd(one)
     expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toEqual(['two', 'one'])
   })
 
+  it('discards the last Session marker when another drop target claims the Session as a copy', () => {
+    const b = mount({
+      useSessions: hook(sessionState([summary('one', 2), summary('two', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two'])])),
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    const [one, two] = screen.getAllByRole('treeitem').slice(1) as [HTMLElement, HTMLElement]
+    const rect = () => ({
+      top: 150, bottom: 184, left: 0, right: 200, width: 200, height: 34, x: 0, y: 150, toJSON: () => ({}),
+    })
+    two.getBoundingClientRect = rect
+    fireEvent.dragStart(one, { dataTransfer: dragData() })
+    fireDrag(two, 'dragOver', 180)
+    dragEnd(one, 'copy')
+    expect(b.store.getSnapshot().sessionOrderByAccount.alpha).toBeUndefined()
+
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const flatOne = screen.getByText('one').closest('[role="treeitem"]') as HTMLElement
+    const flatTwo = screen.getByText('two').closest('[role="treeitem"]') as HTMLElement
+    flatTwo.getBoundingClientRect = rect
+    fireEvent.dragStart(flatOne, { dataTransfer: dragData() })
+    fireDrag(flatTwo, 'dragOver', 180)
+    dragEnd(flatOne, 'copy')
+    expect(b.store.getSnapshot().sessionOrderByAccount[FLAT_SESSION_ORDER_KEY]).toBeUndefined()
+    // The marker is gone: an ordinary drag end afterwards commits nothing.
+    dragEnd(flatOne)
+    expect(b.store.getSnapshot().sessionOrderByAccount[FLAT_SESSION_ORDER_KEY]).toBeUndefined()
+  })
+
   it('labels an unrenamed default Workspace in the reader’s language and every other title verbatim', () => {
-    const renameWorkspace = vi.fn(async () => {})
     mount({
       useWorkspaces: hook(workspaceState([
         workspace('alpha', [], 'default-workspace'),
         workspace('beta', [], 'default-workspace backup'),
       ])),
-      renameWorkspace,
     })
     expect(screen.getByRole('button', { name: '工作区“默认工作区”的操作' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '工作区“default-workspace backup”的操作' })).toBeTruthy()
-    // The dialog edits the text on screen, and the stored title — not that
-    // text — decides whether confirming saves. So confirming the untouched
-    // prefill pins the localized name and the row stops following the language.
-    fireEvent.click(screen.getByRole('button', { name: '工作区“默认工作区”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-    expect(screen.getByLabelText<HTMLInputElement>('工作区名称').value).toBe('默认工作区')
-    expect(screen.queryByRole('alert')).toBeNull()
-    const confirm = screen.getByRole<HTMLButtonElement>('button', { name: '重命名' })
-    expect(confirm.disabled).toBe(false)
-    fireEvent.click(confirm)
-    expect(renameWorkspace).toHaveBeenCalledWith(wid('alpha'), '默认工作区')
-  })
-
-  it('renames a workspace through the row menu dialog', async () => {
-    let resolveRename!: () => void
-    const renameWorkspace = vi.fn(() => new Promise<void>((resolve) => { resolveRename = resolve }))
-    mount({
-      useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Alpha'), workspace('beta', [], 'Beta')])),
-      renameWorkspace,
-    })
-    fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-    const input = screen.getByLabelText<HTMLInputElement>('工作区名称')
-    expect(input.value).toBe('Alpha')
-    // Unchanged and blank names stay blocked.
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重命名' }).disabled).toBe(true)
-    fireEvent.change(input, { target: { value: '   ' } })
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重命名' }).disabled).toBe(true)
-    // A duplicate of another workspace's title shows the inline conflict.
-    fireEvent.change(input, { target: { value: ' Beta ' } })
-    expect(screen.getByRole('alert').textContent).toBe('已存在名为“Beta”的工作区。')
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重命名' }).disabled).toBe(true)
-    fireEvent.change(input, { target: { value: 'Gamma' } })
-    fireEvent.click(screen.getByRole('button', { name: '重命名' }))
-    expect(renameWorkspace).toHaveBeenCalledWith(wid('alpha'), 'Gamma')
-    // While renaming: input disabled, close blocked, Enter ignored.
-    expect(input.disabled).toBe(true)
-    fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.getByRole('dialog')).toBeTruthy()
-    await act(async () => { resolveRename() })
-    expect(screen.queryByRole('dialog')).toBeNull()
-  })
-
-  it('rename via Enter, failure surfaces the error, Cancel closes', async () => {
-    const renameWorkspace = vi.fn(async () => { throw new Error('rename conflict') })
-    mount({
-      useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Alpha')])),
-      renameWorkspace,
-    })
-    fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-    const input = screen.getByLabelText<HTMLInputElement>('工作区名称')
-    // Enter with a blocked draft (unchanged) does nothing.
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(renameWorkspace).not.toHaveBeenCalled()
-    fireEvent.change(input, { target: { value: 'Renamed' } })
-    fireEvent.keyDown(input, { key: 'a' })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    expect(renameWorkspace).toHaveBeenCalledWith(wid('alpha'), 'Renamed')
-    await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('rename conflict') })
-    // The dialog stays for retry; typing clears the error; Cancel closes.
-    fireEvent.change(input, { target: { value: 'Renamed2' } })
-    expect(screen.queryByRole('alert')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '取消' }))
-    expect(screen.queryByRole('dialog')).toBeNull()
-  })
-
-  it('reports non-Error rename failures as text', async () => {
-    const renameWorkspace = vi.fn(async () => { throw 'denied' })
-    mount({
-      useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Alpha')])),
-      renameWorkspace,
-    })
-    fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
-    fireEvent.change(screen.getByLabelText('工作区名称'), { target: { value: 'Other' } })
-    fireEvent.click(screen.getByRole('button', { name: '重命名' }))
-    await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('denied') })
   })
 
   it('confirms Workspace deletion, explains retention, and blocks duplicate submission', async () => {
@@ -2329,14 +2922,15 @@ describe('WorkspaceBrowser', () => {
       useWorkspaces: hook(workspaceState([workspace('alpha', ['session'], 'Alpha')])),
       deleteWorkspace,
     })
-    fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+    browser.openDeleteDialog(wid('alpha'), 'Alpha')
     const dialog = screen.getByRole('dialog', { name: '删除工作区' })
+    // The removal is a warning: its title carries the warning mark.
+    expect(within(dialog).getByRole('heading', { name: '删除工作区' }).querySelector('svg')).not.toBeNull()
     expect(dialog.textContent).toContain('将把“Alpha”从工作区列表中移除')
     expect(dialog.textContent).toContain('文件夹与会话记录会保留')
     expect(dialog.textContent).toContain('其会话将显示在“未分组”下')
 
-    const confirm = screen.getByRole<HTMLButtonElement>('button', { name: '删除工作区' })
+    const confirm = screen.getByRole<HTMLButtonElement>('button', { name: '删除' })
     fireEvent.click(confirm)
     fireEvent.click(confirm)
     expect(deleteWorkspace).toHaveBeenCalledOnce()
@@ -2360,16 +2954,15 @@ describe('WorkspaceBrowser', () => {
     const deleteWorkspace = vi.fn()
       .mockRejectedValueOnce(new Error('storage unavailable'))
       .mockRejectedValueOnce('denied')
-    mount({
+    const browser = mount({
       useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Alpha')])),
       deleteWorkspace,
     })
-    fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '删除工作区' }))
-    fireEvent.click(screen.getByRole('button', { name: '删除工作区' }))
+    browser.openDeleteDialog(wid('alpha'), 'Alpha')
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
     await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('storage unavailable') })
     expect(screen.getByRole('dialog', { name: '删除工作区' })).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '删除工作区' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
     await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('denied') })
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
     expect(screen.queryByRole('dialog', { name: '删除工作区' })).toBeNull()
@@ -2377,13 +2970,12 @@ describe('WorkspaceBrowser', () => {
 
   it('Cancel, Escape, and Close dismiss deletion without calling the action', () => {
     const deleteWorkspace = vi.fn(async () => {})
-    mount({
+    const browser = mount({
       useWorkspaces: hook(workspaceState([workspace('alpha', [], 'Alpha')])),
       deleteWorkspace,
     })
     const open = () => {
-      fireEvent.click(screen.getByRole('button', { name: '工作区“Alpha”的操作' }))
-      fireEvent.click(screen.getByRole('menuitem', { name: '删除工作区' }))
+      browser.openDeleteDialog(wid('alpha'), 'Alpha')
     }
     open()
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
@@ -2401,8 +2993,8 @@ describe('WorkspaceBrowser', () => {
       useSessions: hook(sessions),
       useWorkspaces: hook(workspaceState([workspace('alpha', ['needle-a'])])),
     })
-    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'needle' } })
-    const row = screen.getByText('Needle A').closest('[role="treeitem"]') as HTMLElement
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'needle' } })
+    const row = screen.getByText(shown('Needle A')).closest('[role="treeitem"]') as HTMLElement
     expect(row.hasAttribute('draggable')).toBe(false)
   })
 })
@@ -2417,7 +3009,7 @@ describe('Workspace tree grouping', () => {
   const child = { ...workspace('child', ['child-session'], 'Child'), path: '/projects/team/child' }
   const section = (title: string) => screen.getByText(title).closest<HTMLElement>('[class*="groupSection"]')!
 
-  it('adopts a parent directory and opens its Session without confirmation', async () => {
+  it('adopts a parent directory and preserves its existing draft without confirmation', async () => {
     const b = mount({
       useWorkspaces: hook(workspaceState([child])),
       createWorkspace: vi.fn(async () => root),
@@ -2426,11 +3018,60 @@ describe('Workspace tree grouping', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: '添加工作区' }))
     fireEvent.click(screen.getByRole('button', { name: 'Pick directory' }))
-    await waitFor(() => { expect(b.props.startSession).toHaveBeenCalledWith(wid('root')) })
+    await waitFor(() => { expect(b.props.startSession).toHaveBeenCalledWith(wid('root'), { clearPreviousDraft: false }) })
     expect(b.props.createWorkspace).toHaveBeenCalledWith({ path: '/projects' })
     expect(screen.queryByRole('dialog')).toBeNull()
     rerender(b, { useWorkspaces: hook(workspaceState([child, root])) })
     expect(within(section('Projects')).getByText('Child')).toBeTruthy()
+  })
+
+  it('folding a parent Workspace resets descendant watermarks', () => {
+    const rootItems = Array.from({ length: 7 }, (_, index) => summary(`root-${index + 1}`, 30 - index))
+    const childItems = Array.from({ length: 7 }, (_, index) => summary(`child-${index + 1}`, 20 - index))
+    mount({
+      useSessions: hook(sessionState([...rootItems, ...childItems])),
+      useWorkspaces: hook(workspaceState([
+        { ...root, sessionIds: rootItems.map(item => item.id) },
+        { ...child, sessionIds: childItems.map(item => item.id) },
+      ])),
+    })
+    fireEvent.click(screen.getByText('Child'))
+    fireEvent.click(within(section('Child')).getByRole('button', { name: '展开其余 2 个会话' }))
+    fireEvent.click(within(section('Projects')).getAllByRole('button', { name: '展开其余 2 个会话' })[0]!)
+    expect(screen.getByText('child-7')).toBeTruthy()
+    expect(screen.getByText('root-7')).toBeTruthy()
+    fireEvent.click(screen.getByText('Child'))
+    fireEvent.click(screen.getByText('Child'))
+    expect(screen.queryByText('child-6')).toBeNull()
+    expect(screen.getByText('root-7')).toBeTruthy()
+    fireEvent.click(within(section('Child')).getByRole('button', { name: '展开其余 2 个会话' }))
+    fireEvent.click(screen.getByText('Projects'))
+    fireEvent.click(screen.getByText('Projects'))
+    expect(screen.queryByText('root-6')).toBeNull()
+    expect(screen.queryByText('child-6')).toBeNull()
+  })
+
+  it('does not raise a nested watermark while a folded ancestor hides it', () => {
+    const rootItems = [summary('root-1', 30)]
+    const childItems = Array.from({ length: 8 }, (_, index) => summary(`child-${index + 1}`, 20 - index))
+    const b = mount({
+      useSessions: hook(sessionState([...rootItems, ...childItems])),
+      useWorkspaces: hook(workspaceState([
+        { ...root, sessionIds: rootItems.map(item => item.id) },
+        { ...child, sessionIds: childItems.map(item => item.id) },
+      ])),
+    })
+    fireEvent.click(screen.getByText('Child'))
+    fireEvent.click(screen.getByText('Projects'))
+    const status = (running: boolean) => hook<SessionStatusSnapshot>(new Map([[sid('child-8'), {
+      running, pendingInteraction: undefined, completionUnread: false, completionFailed: false,
+    }]]))
+    rerender(b, { useSessionStatus: status(true) })
+    rerender(b, { useSessionStatus: status(false) })
+    fireEvent.click(screen.getByText('Projects'))
+    expect(screen.getByText('child-5')).toBeTruthy()
+    expect(screen.queryByText('child-6')).toBeNull()
+    expect(screen.queryByText('child-8')).toBeNull()
   })
 
   it('nests newly registered ancestors and children while retaining each Workspace session', () => {
@@ -2482,7 +3123,7 @@ describe('Workspace tree grouping', () => {
     fireEvent.dragStart(source, { dataTransfer: dragData() })
     fireDrag(section('Child'), 'dragOver', 190)
     fireDrag(section('Child'), 'drop', 190)
-    fireEvent.dragEnd(source)
+    dragEnd(source)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledExactlyOnceWith(wid('outside'), wid('tail'))
   })
 
@@ -2496,7 +3137,7 @@ describe('Workspace tree grouping', () => {
     const source = screen.getByText('Projects').closest('[role="treeitem"]')!
     fireEvent.dragStart(source, { dataTransfer: dragData() })
     fireDrag(section('outside'), 'drop', 10)
-    fireEvent.dragEnd(source)
+    dragEnd(source)
     expect(b.props.insertWorkspaceBefore).not.toHaveBeenCalled()
   })
 
@@ -2507,7 +3148,7 @@ describe('Workspace tree grouping', () => {
     const source = screen.getByText('Projects').closest('[role="treeitem"]')!
     fireEvent.dragStart(source, { dataTransfer: dragData() })
     fireDrag(section('outside'), 'drop', 100)
-    fireEvent.dragEnd(source)
+    dragEnd(source)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledExactlyOnceWith(root.workspaceId, undefined)
     rerender(b, { useWorkspaces: hook(workspaceState([team, child, other, outside, root])) })
     expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual([
@@ -2532,7 +3173,7 @@ describe('Workspace tree grouping', () => {
       useWorkspaces: hook(workspaceState([root, team, child])),
       useSessions: hook(sessionState([summary('child-session', 1)])),
     })
-    fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'child-session' } })
+    fireEvent.change(screen.getByPlaceholderText('搜索会话'), { target: { value: 'child-session' } })
     fireEvent.click(screen.getByRole('treeitem'))
     expect(b.store.getSnapshot().groupExpansion).toEqual({ child: true })
     expect(screen.getByText('child-session')).toBeTruthy()
@@ -2550,16 +3191,284 @@ describe('Workspace tree grouping', () => {
     fireDrag(beta.parentElement as HTMLElement, 'dragOver', 100)
     fireDrag(outside.parentElement as HTMLElement, 'dragOver', 100)
     fireDrag(outside.parentElement as HTMLElement, 'drop', 100)
-    fireEvent.dragEnd(alpha)
+    dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).not.toHaveBeenCalled()
     fireEvent.dragStart(beta, { dataTransfer: dragData() })
     fireDrag(alpha.parentElement as HTMLElement, 'drop', 100)
-    fireEvent.dragEnd(beta)
+    dragEnd(beta)
     expect(b.props.insertWorkspaceBefore).not.toHaveBeenCalled()
     fireEvent.dragStart(alpha, { dataTransfer: dragData() })
     fireDrag(beta.parentElement as HTMLElement, 'drop', 100)
-    fireEvent.dragEnd(alpha)
+    dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledOnce()
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+  })
+})
+
+describe('Sidebar header actions', () => {
+  const header = (): HTMLElement => document.querySelector<HTMLElement>('[data-sidebar-workspace-header]')!
+  const cluster = (): HTMLElement => screen.getByRole('button', { name: '视图选项' }).closest<HTMLElement>('[class*="headerActions"]')!
+  const tags = (): string[] => [...header().children].map(child => child.tagName.toLowerCase())
+  const buttons = (): string[] => [...header().querySelectorAll('button')].map(button => button.getAttribute('aria-label') ?? button.textContent)
+  /** The header's markup without the ids React generates for each mount. */
+  const markup = (): string => header().outerHTML.replace(/_r_[0-9a-z]+_/gu, '_r_')
+
+  /**
+   * The slots as a composition with one header action renders them: the action is a button that adds a fixed
+   * directory, and the directory flow shows a way to pick and a way to fail while it is open.
+   */
+  function withAction() {
+    const owners: WorkspaceHeaderActionOwnerProps[] = []
+    const outcomes: boolean[] = []
+    const rendered: string[] = []
+    const renderSlot = ((name: string, owner: object) => {
+      rendered.push(name)
+      if (name === 'sidebar.workspaces.header.action') {
+        const action = owner as WorkspaceHeaderActionOwnerProps
+        owners.push(action)
+        return (
+          <button
+            type="button"
+            aria-label="Add from elsewhere"
+            disabled={action.busy}
+            onClick={() => { void action.addWorkspace('/elsewhere/project').then((added) => { outcomes.push(added) }) }}
+          />
+        )
+      }
+      const flow = owner as DirectoryFlowOwnerProps
+      if (name !== 'sidebar.workspaces.directoryFlow' || !flow.open) return null
+      return (
+        <div data-testid="directory-flow">
+          <button onClick={() => { flow.onPicked('/projects/picked') }}>Pick directory</button>
+          <button onClick={() => { flow.onError('the chooser is missing') }}>Fail flow</button>
+        </div>
+      )
+    }) as WorkspaceBrowserProps['renderSlot']
+    return { owners, outcomes, rendered, renderSlot, action: () => screen.getByRole<HTMLButtonElement>('button', { name: 'Add from elsewhere' }) }
+  }
+  const counted = (count: number): WorkspaceBrowserProps['useHeaderActionCount'] => select => select(count)
+
+  it('leaves the header as it is while no action is registered: the list is not rendered and nothing makes room for it', () => {
+    const slots = withAction()
+    mount({ renderSlot: slots.renderSlot })
+    expect(slots.rendered).not.toContain('sidebar.workspaces.header.action')
+    // The label, the search seat, the cluster of the two buttons the header always had, and the add menu's root.
+    expect(tags()).toEqual(['span', 'div', 'div', 'span'])
+    expect(buttons()).toEqual(['搜索会话', '视图选项', '添加工作区'])
+    expect(cluster().childElementCount).toBe(2)
+    expect(header().querySelector('[style*="workspace-header-action-count"]')).toBeNull()
+    // An entry that registers adds one element to the header; when it unregisters, the header is as it was.
+    const before = markup()
+    cleanup()
+    const b = mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(1) })
+    expect(tags()).toEqual(['span', 'div', 'div', 'div', 'span'])
+    rerender(b, { useHeaderActionCount: counted(0) })
+    expect(markup()).toBe(before)
+  })
+
+  it('renders the actions immediately after the add button, and makes room for each in the cluster', () => {
+    const slots = withAction()
+    mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(2) })
+    // The actions follow the add button in the layout and in the focus order.
+    expect(buttons()).toEqual(['搜索会话', '视图选项', '添加工作区', 'Add from elsewhere'])
+    // They have a cluster of their own, the element after the one that ends with the add button, which is told
+    // how many buttons it holds.
+    const list = slots.action().parentElement!
+    expect(list.previousElementSibling).toBe(cluster())
+    expect(cluster().lastElementChild).toBe(screen.getByRole('button', { name: '添加工作区' }))
+    expect(list.style.getPropertyValue('--workspace-header-action-count')).toBe('2')
+    expect(slots.owners.at(-1)).toMatchObject({ busy: false })
+    // The expanded search hides both clusters, which takes their controls out of the focus order.
+    const hidden = (element: Element): boolean => element.className.includes('headerActionsHidden')
+    expect([hidden(cluster()), hidden(list)]).toEqual([false, false])
+    fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+    expect([hidden(cluster()), hidden(list)]).toEqual([true, true])
+  })
+
+  it('adds a workspace for the directory an action obtained, as for a picked one, and is busy meanwhile', async () => {
+    let answer!: (workspace: WorkspaceView) => void
+    const created = workspace('elsewhere', [], 'Elsewhere')
+    const slots = withAction()
+    const b = mount({
+      renderSlot: slots.renderSlot, useHeaderActionCount: counted(1),
+      createWorkspace: vi.fn(() => new Promise<WorkspaceView>((resolve) => { answer = resolve })),
+    })
+    fireEvent.click(slots.action())
+    expect(b.props.createWorkspace).toHaveBeenCalledWith({ path: '/elsewhere/project' })
+    // The region is busy as while it adopts a pick of its own: the action is disabled, and so is the add command.
+    await waitFor(() => { expect(slots.action().disabled).toBe(true) })
+    expect(b.controls.state.getSnapshot().directoryBusy).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '添加工作区' }))
+    expect(screen.queryByTestId('directory-flow')).toBeNull()
+
+    await act(async () => { answer(created); await Promise.resolve() })
+    await waitFor(() => { expect(slots.outcomes).toEqual([true]) })
+    // The Workspace opens with a new Session, and its draft stays, as after a picked directory.
+    expect(b.props.startSession).toHaveBeenCalledWith(created.workspaceId, { clearPreviousDraft: false })
+    await waitFor(() => { expect(slots.action().disabled).toBe(false) })
+    expect(b.controls.state.getSnapshot().directoryBusy).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('disables an action while the directory flow is open', async () => {
+    const slots = withAction()
+    mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(1) })
+    fireEvent.click(screen.getByRole('button', { name: '添加工作区' }))
+    expect(screen.getByTestId('directory-flow')).toBeTruthy()
+    // One interaction that adds a workspace at a time: the flow may be a system chooser, which leaves the page usable.
+    await waitFor(() => { expect(slots.action().disabled).toBe(true) })
+  })
+
+  it('refuses a second request before the first is answered, so one request adds one workspace', async () => {
+    let answer!: (workspace: WorkspaceView) => void
+    const slots = withAction()
+    const b = mount({
+      renderSlot: slots.renderSlot, useHeaderActionCount: counted(1),
+      createWorkspace: vi.fn(() => new Promise<WorkspaceView>((resolve) => { answer = resolve })),
+    })
+    const { addWorkspace } = slots.owners.at(-1)!
+    // Both requests arrive in one step, before the header has rendered the first as busy.
+    let first!: Promise<boolean>
+    let second!: Promise<boolean>
+    act(() => {
+      first = addWorkspace('/elsewhere/one')
+      second = addWorkspace('/elsewhere/two')
+    })
+    await expect(second).resolves.toBe(false)
+    expect(b.props.createWorkspace).toHaveBeenCalledTimes(1)
+    expect(b.props.createWorkspace).toHaveBeenCalledWith({ path: '/elsewhere/one' })
+    await act(async () => {
+      answer(workspace('one', []))
+      await first
+    })
+    await expect(first).resolves.toBe(true)
+    expect(b.props.startSession).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // Once the first is answered, the next request is taken.
+    let third!: Promise<boolean>
+    act(() => { third = addWorkspace('/elsewhere/three') })
+    expect(b.props.createWorkspace).toHaveBeenLastCalledWith({ path: '/elsewhere/three' })
+    await act(async () => {
+      answer(workspace('three', []))
+      await third
+    })
+    expect(b.props.startSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses a request while the directory flow is open, and leaves the flow open', async () => {
+    const slots = withAction()
+    const b = mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(1) })
+    fireEvent.click(screen.getByRole('button', { name: '添加工作区' }))
+    expect(screen.getByTestId('directory-flow')).toBeTruthy()
+    // An action's own dialog can ask although the action's button is disabled.
+    let outcome!: Promise<boolean>
+    act(() => { outcome = slots.owners.at(-1)!.addWorkspace('/elsewhere/project') })
+    await expect(outcome).resolves.toBe(false)
+    expect(b.props.createWorkspace).not.toHaveBeenCalled()
+    expect(b.props.startSession).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    // The flow is still open, and its own pick is adopted.
+    fireEvent.click(within(screen.getByTestId('directory-flow')).getByRole('button', { name: 'Pick directory' }))
+    await waitFor(() => { expect(b.props.startSession).toHaveBeenCalledWith(wid('created'), { clearPreviousDraft: false }) })
+    expect(b.props.createWorkspace).toHaveBeenCalledWith({ path: '/projects/picked' })
+  })
+
+  it('shows an action\'s failure in the folder-error dialog without the retry, which only the directory flow can serve', async () => {
+    const slots = withAction()
+    const b = mount({
+      renderSlot: slots.renderSlot, useHeaderActionCount: counted(1),
+      createWorkspace: vi.fn(async () => { throw new Error('the directory is gone') }),
+    })
+    fireEvent.click(slots.action())
+    await waitFor(() => { expect(slots.outcomes).toEqual([false]) })
+    const dialog = screen.getByRole('dialog', { name: '无法打开文件夹' })
+    expect(within(dialog).getByRole('alert').textContent).toBe('the directory is gone')
+    expect(within(dialog).queryByRole('button', { name: '重新选择' })).toBeNull()
+    expect(b.props.startSession).not.toHaveBeenCalled()
+    // The outcome and the busy state settle in separate updates, so wait for the button rather than race the render.
+    await waitFor(() => { expect(slots.action().disabled).toBe(false) })
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // A failure of the directory flow, of its interaction or of the adoption of its pick, still offers the retry.
+    fireEvent.click(screen.getByRole('button', { name: '添加工作区' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Fail flow' }))
+    expect(within(screen.getByRole('dialog')).getByRole('alert').textContent).toBe('the chooser is missing')
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '重新选择' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Pick directory' }))
+    await waitFor(() => { expect(within(screen.getByRole('dialog')).getByRole('alert').textContent).toBe('the directory is gone') })
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: '重新选择' })).toBeTruthy()
+  })
+
+  it('asks before an action adds a workspace inside the installation directory, and reports the answer as the outcome', async () => {
+    const slots = withAction()
+    const refusal = Object.assign(new Error('withheld'), {
+      name: 'WorkspaceCreateError',
+      rpcError: { code: 'workspace/installation-directory', message: 'withheld', details: { path: '/elsewhere/project' } },
+    })
+    const createWorkspace = vi.fn(async (input: { acceptInstallationDirectory?: boolean }) => {
+      if (input.acceptInstallationDirectory !== true) throw refusal
+      return workspace('created', [])
+    })
+    const b = mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(1), createWorkspace })
+    fireEvent.click(slots.action())
+    // No directory flow picked this directory, so the dialog offers Cancel where the flow's retry would be.
+    const dialog = await screen.findByRole('dialog', { name: '建议在其他位置添加工作区' })
+    expect(within(dialog).queryByRole('button', { name: '重新选择' })).toBeNull()
+    expect(slots.outcomes).toEqual([])
+    expect(slots.action().disabled).toBe(true)
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: '取消' })) })
+    await waitFor(() => { expect(slots.outcomes).toEqual([false]) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(b.props.startSession).not.toHaveBeenCalled()
+
+    await waitFor(() => { expect(slots.action().disabled).toBe(false) })
+    fireEvent.click(slots.action())
+    const proceed = await screen.findByRole('button', { name: '仍要添加' })
+    await act(async () => { fireEvent.click(proceed) })
+    await waitFor(() => { expect(slots.outcomes).toEqual([false, true]) })
+    expect(createWorkspace).toHaveBeenLastCalledWith({ path: '/elsewhere/project', acceptInstallationDirectory: true })
+    expect(b.props.startSession).toHaveBeenCalledWith(wid('created'), { clearPreviousDraft: false })
+
+    // A region that goes away under the open dialog still answers the action.
+    await waitFor(() => { expect(slots.action().disabled).toBe(false) })
+    createWorkspace.mockRejectedValueOnce(refusal)
+    fireEvent.click(slots.action())
+    await screen.findByRole('dialog', { name: '建议在其他位置添加工作区' })
+    b.view.unmount()
+    await waitFor(() => { expect(slots.outcomes).toEqual([false, true, false]) })
+  })
+
+  it('keeps an action where the page has no directory flow, so the header offers it alone', async () => {
+    const slots = withAction()
+    const b = mount({
+      renderSlot: slots.renderSlot, useHeaderActionCount: counted(1),
+      useDirectoryFlow: bindSnapshotSelector({ getSnapshot: () => false, subscribe: () => () => {} }),
+    })
+    expect(buttons()).toEqual(['搜索会话', '视图选项', 'Add from elsewhere'])
+    fireEvent.click(slots.action())
+    await waitFor(() => { expect(slots.outcomes).toEqual([true]) })
+    expect(b.props.startSession).toHaveBeenCalledWith(wid('created'), { clearPreviousDraft: false })
+  })
+
+  it('adds nothing for an action that answers after the region is gone', async () => {
+    const slots = withAction()
+    const b = mount({ renderSlot: slots.renderSlot, useHeaderActionCount: counted(1) })
+    const { addWorkspace } = slots.owners.at(-1)!
+    b.view.unmount()
+    await expect(addWorkspace('/elsewhere/project')).resolves.toBe(false)
+    expect(b.props.createWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('renders no action in the collapsed rail, whose header keeps the add button alone', () => {
+    const slots = withAction()
+    const plain = mount({ renderSlot: slots.renderSlot, wide: false })
+    const before = markup()
+    plain.view.unmount()
+    mount({ renderSlot: slots.renderSlot, wide: false, useHeaderActionCount: counted(1) })
+    expect(slots.rendered).not.toContain('sidebar.workspaces.header.action')
+    expect(markup()).toBe(before)
+    expect(buttons()).toEqual(['添加工作区'])
   })
 })

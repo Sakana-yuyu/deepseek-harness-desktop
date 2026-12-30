@@ -1,0 +1,11 @@
+- insert:
+    - id: exec-host
+      name: '@deepseek-ai/dsh-exec-host'
+    - id: snapshot-build-environment
+      name: './build-environment.ts'
+    - id: exec-host-policy
+      name: '@deepseek-ai/dsh-exec-host-policy'
+      config:
+        style: switch
+    - id: snapshot-allow-hosts
+      name: './allow-hosts.ts'

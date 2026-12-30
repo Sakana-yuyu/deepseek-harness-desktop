@@ -1,23 +1,26 @@
 - banner:
   - navigation "Session hierarchy": Reply with a one-sentence description
-  - text: Standard mode
+  - text: Legacy mode
+  - button "Session panel"
   - button "More actions"
   - button "Open right sidebar"
   - tablist:
     - tab "Chat" [selected]
     - tab "Trajectory"
+  - button "More conversation views"
 - text: Reply with a one-sentence description of event sourcing, then stop. {{clock}}
 - button "Copy"
 - status: Failed
 - button "Failed" [disabled] [expanded]
-- group:
-  - status: Retried model request (2/2) · {{duration}}
+- button "Injected context"
+- status: Retried model request (2/2) · {{duration}}
+- button "Retried model request (2/2) {{duration}}"
 - status:
-  - text: This turn failedupstream 503
-  - code: SERVER
+  - text: This turn failedThe model service had a temporary error. Try again later.
+  - button "Details"
 - textbox "Message or run a task, / commands, @ files or sessions"
 - button "Add files or run commands"
 - 'button "Access mode, current: Workspace Write"': Workspace Write
 - button "Select model, current DeepSeek-V4-Flash": DeepSeek-V4-Flash
-- button "Send message" [disabled]
+- button "Continue generating"
 - text: 1 turns 1 steps

@@ -1,0 +1,64 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write apps/desktop/packaging/README.md
+/:
+  en: 3d86b7fda0dde566
+  zh: 14a637f797e22505
+/desktop-packaging:
+  en: b35e10c88ade04fe
+  zh: a2d09add03407b91
+/desktop-packaging/summary:
+  en: e14684546258a021
+  zh: 45d3ad907ac991e5
+/desktop-packaging/table-of-contents:
+  en: b0f12f6df70ce59e
+  zh: ebdce941d926e9f3
+/desktop-packaging/choose-a-build-path:
+  en: e265dc8301fbee0a
+  zh: 03ca888f5feab3db
+/desktop-packaging/release-versions:
+  en: 6d0c3cad939711e6
+  zh: a33673892a46dd64
+/desktop-packaging/configuration-and-local-builds:
+  en: 2aa0145692041b62
+  zh: 3dadf6b75d3ebc06
+/desktop-packaging/linux-runner-vm-operations:
+  en: 7e46eb98e5a1a8a6
+  zh: 5db278b0e061a739
+/desktop-packaging/windows-actions-packaging:
+  en: 505d2b936a02de36
+  zh: 7a78efd993b56bc0
+/desktop-packaging/linux-packaging-vm-recovery:
+  en: dc66c51b8bee10e9
+  zh: 3c424f1ccabfce11
+/desktop-packaging/macos-self-hosted-packaging:
+  en: f8a1186317de0afa
+  zh: 28ce3d7591520843
+/desktop-packaging/unsigned-windows-test-installer:
+  en: a1e28f287f369742
+  zh: 1af2562e17ed639e
+/desktop-packaging/local-macos-dmg-without-release-signing:
+  en: 1146bbc11be43960
+  zh: 7c13543a0513c059
+/desktop-packaging/macos-release-signing-and-diagnostics:
+  en: 5112146456cbf925
+  zh: 17ed5833357559f3
+/desktop-packaging/directory-builds-and-preparation:
+  en: 5860c306375ddd63
+  zh: a76e3cdbbe25c79e
+/desktop-packaging/local-official-bundles-from-a-loopback-registry:
+  en: b42f103358d0dfd7
+  zh: a534164ad9eb00da
+/desktop-packaging/runtime-file-selection-and-installation-checks:
+  en: e1bc9c0fe3674170
+  zh: 32d98507f1a297fe
+/desktop-packaging/desktop-runtime-preparation:
+  en: 2fb2d2d68b2beab2
+  zh: 01cf75eb56f8051b
+/desktop-packaging/installation-and-release-verification:
+  en: 641d23eb85707224
+  zh: 361c3732a0421c74
+/desktop-packaging/dev-note:
+  en: 691194744993dfaa
+  zh: e5798faf99546ff8

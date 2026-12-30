@@ -8,9 +8,9 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { LAUNCHER_FAILURE_EXIT } from '@deepseek-ai/node-addon-system/landlock-run'
@@ -20,7 +20,8 @@ import {
   LocalSandboxProvider,
 } from '@deepseek-ai/dsh-sandbox-local'
 import type { Config } from '@deepseek-ai/dsh-sandbox-local'
-import { bwrapProfileArgs, landlockProfileArgs, seatbeltProfileArgs } from '../src/profiles.ts'
+import { bwrapProfileArgs } from '@deepseek-ai/dsh-util-bwrap'
+import { landlockProfileArgs, seatbeltProfileArgs } from '../src/profiles.ts'
 
 const RO: SandboxPolicy = { mode: 'read-only', workspaceRoot: '/ws' }
 const WW: SandboxPolicy = { mode: 'workspace-write', workspaceRoot: '/ws' }
@@ -33,7 +34,7 @@ afterEach(() => {
 
 async function setup(config: Config = {}, internals: LocalSandboxProvider['internals'] = {}) {
   const ctx = new Context()
-  await ctx.plugin(LocalSandboxProvider, config)
+  await ctx.use(LocalSandboxProvider, config)
   const sandbox = ctx.sandbox as LocalSandboxProvider
   sandbox.internals = internals
   return { ctx, sandbox }
@@ -73,17 +74,6 @@ function fakeSeatbeltExec(status: number): string {
 const SEATBELT_RO_PROFILE = '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))'
 
 describe('profile dialects', () => {
-  it('bwrap read-only: whole tree read-only with fresh /dev and private PID-scoped /proc, no writable mounts', () => {
-    expect(bwrapProfileArgs(RO)).toEqual(['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent'])
-  })
-
-  it('bwrap workspace-write: adds an ephemeral /tmp and rebinds the workspace root', () => {
-    expect(bwrapProfileArgs(WW)).toEqual([
-      '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent',
-      '--tmpfs', '/tmp', '--bind', '/ws', '/ws',
-    ])
-  })
-
   it('landlock read-only: readable tree plus a writable /dev/null, nothing else', () => {
     // /dev/null specifically, NOT /dev: a whole-/dev grant would let confined
     // commands write real host paths beneath it (/dev/shm) under read-only.
@@ -92,6 +82,21 @@ describe('profile dialects', () => {
 
   it('landlock workspace-write: adds the host /tmp and the workspace root', () => {
     expect(landlockProfileArgs(WW)).toEqual(['--ro', '/', '--rw', '/dev/null', '--rw', '/tmp', '--rw', '/ws'])
+  })
+
+  it('landlock workspace-write adds each explicit extra root to the writable list', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'dsh-ws-'))
+    const extra = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-extra-')))
+    tempDirs.push(ws, extra)
+    expect(landlockProfileArgs({ mode: 'workspace-write', workspaceRoot: ws, additionalWritableRoots: [extra] })).toEqual([
+      '--ro', '/', '--rw', '/dev/null', '--rw', '/tmp', '--rw', realpathSync.native(ws), '--rw', realpathSync.native(extra),
+    ])
+  })
+
+  it('read-only ignores extra roots in the landlock and seatbelt dialects', () => {
+    const policy: SandboxPolicy = { mode: 'read-only', workspaceRoot: '/ws', additionalWritableRoots: ['/extra'] }
+    expect(landlockProfileArgs(policy)).toEqual(['--ro', '/', '--rw', '/dev/null'])
+    expect(seatbeltProfileArgs(policy)).toEqual(['-p', SEATBELT_RO_PROFILE])
   })
 
   it('seatbelt read-only: allow-default with every file write denied except the /dev/null literal', () => {
@@ -107,6 +112,18 @@ describe('profile dialects', () => {
     const roots = [...new Set(['/ws', realpathSync('/tmp'), realpathSync(tmpdir())])]
     const allow = `(allow file-write* ${roots.map(root => `(subpath "${root}")`).join(' ')})`
     expect(seatbeltProfileArgs(WW)).toEqual(['-p', `${SEATBELT_RO_PROFILE} ${allow}`])
+  })
+
+  it('seatbelt workspace-write grants every explicit extra root', () => {
+    const ws = mkdtempSync(join(tmpdir(), 'dsh-ws-'))
+    const extra = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-extra-')))
+    tempDirs.push(ws, extra)
+    const profile = seatbeltProfileArgs({
+      mode: 'workspace-write',
+      workspaceRoot: ws,
+      additionalWritableRoots: [extra],
+    })[1] as string
+    expect(profile).toContain(`(subpath "${realpathSync.native(extra)}")`)
   })
 
   it('seatbelt workspace-write dedups a workspace root that already IS the temp dir', () => {
@@ -314,6 +331,24 @@ describe('the platform chains', () => {
 })
 
 describe('the default landlock probe (launcher CLI contract)', () => {
+  it('probes and runs the packaged launcher beside the executable', async () => {
+    const launcher = fakeLauncher()
+    const execPath = process.execPath
+    try {
+      process.execPath = join(dirname(launcher), 'runtime')
+      const sidecar = `${process.execPath}-landlock-run`
+      renameSync(launcher, sidecar)
+      Reflect.defineProperty(process, 'pkg', { configurable: true, value: {} })
+      const { sandbox } = await setup({}, { platform: 'linux', probeBwrap: () => false })
+      const confined = await sandbox.confine(['true'], RO)
+      expect(confined.argv[0]).toBe(sidecar)
+      expect(confined.enforcement).toBe('full')
+    } finally {
+      Reflect.deleteProperty(process, 'pkg')
+      process.execPath = execPath
+    }
+  })
+
   it('parses a fully-enforced probe report as full enforcement', async () => {
     const { sandbox } = await setup({}, { platform: 'linux', probeBwrap: () => false, landlockLauncher: fakeLauncher() })
     expect((await sandbox.confine(['true'], RO)).enforcement).toBe('full')
@@ -338,7 +373,7 @@ describe('the default landlock probe (launcher CLI contract)', () => {
 describe('probeTimeoutMs config', () => {
   it('rejects 0 at construction: Node treats a 0 spawnSync timeout as UNBOUNDED, the opposite of the field', async () => {
     const ctx = new Context()
-    await expect(ctx.plugin(LocalSandboxProvider, { probeTimeoutMs: 0 }))
+    await expect(ctx.use(LocalSandboxProvider, { probeTimeoutMs: 0 }))
       .rejects.toThrow(/probeTimeoutMs must be a positive finite number/)
   })
 
@@ -390,6 +425,26 @@ describe('the default seatbelt probe (sandbox-exec contract)', () => {
 })
 
 describe('the windows-acl probe (runner invocation contract)', () => {
+  it.each([RO, WW])('ignores extra directory grants in $mode runner arguments', async (policy) => {
+    const { ctx, sandbox } = await setup({}, {
+      chain: ['windows-acl'],
+      probeWindowsAcl: () => true,
+      windowsAclRunnerArgs: ['node', 'windows-acl-runner.js'],
+    })
+    const extra = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsh-extra-acl-')))
+    tempDirs.push(extra)
+    const file = join(extra, 'file.txt')
+    writeFileSync(file, 'file')
+    try {
+      const original = await sandbox.confine(['true'], policy)
+      await expect(sandbox.confine(['true'], {
+        ...policy, additionalWritableRoots: [extra, join(extra, 'missing'), file],
+      })).resolves.toEqual(original)
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(extra, { recursive: true, force: true })
+    }
+  })
   // The product chain reaches windows-acl only unprobed (win32's sole
   // candidate), so the probe case and the runner-entry resolution are pinned
   // through the chain seam, mirroring the seatbelt default-probe contract.
@@ -488,5 +543,57 @@ describe('the windows-acl probe (runner invocation contract)', () => {
     })
     const confined = await sandbox.confine(['true'], RO)
     expect(confined.argv.slice(0, 2)).toEqual([process.execPath, builtEntry])
+  })
+})
+describe('backend description', () => {
+  it('reports the selected Linux runner after confinement without starting more probes', async () => {
+    const probeBwrap = vi.fn(() => false)
+    const probeLandlock = vi.fn(() => 'partial' as const)
+    const { sandbox } = await setup({}, { platform: 'linux', probeBwrap, probeLandlock, landlockLauncher: fakeLauncher() })
+    expect(await sandbox.describe()).toBeUndefined()
+    expect(probeBwrap).not.toHaveBeenCalled()
+    expect(probeLandlock).not.toHaveBeenCalled()
+    await sandbox.confine(['true'], RO)
+    expect(await sandbox.describe()).toEqual({ runner: 'landlock', enforcement: 'partial' })
+    expect(await sandbox.describe()).toEqual({ runner: 'landlock', enforcement: 'partial' })
+    expect(probeBwrap).toHaveBeenCalledTimes(1)
+    expect(probeLandlock).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports the sole macOS runner without probing', async () => {
+    const probeSeatbelt = vi.fn(() => false)
+    const { sandbox } = await setup({}, { platform: 'darwin', probeSeatbelt, seatbeltExec: fakeSeatbeltExec(1) })
+    expect(await sandbox.describe()).toEqual({ runner: 'seatbelt', enforcement: 'full' })
+    expect(probeSeatbelt).not.toHaveBeenCalled()
+  })
+
+  it('returns no description when the platform has no chain', async () => {
+    const { sandbox } = await setup({}, { platform: 'aix' })
+    expect(await sandbox.describe()).toBeUndefined()
+  })
+
+  it('returns no description when the chain is unavailable and leaves confinement failing closed', async () => {
+    const { sandbox } = await setup({}, { platform: 'linux', probeBwrap: () => false, probeLandlock: () => 'unusable' })
+    expect(await sandbox.describe()).toBeUndefined()
+    await expect(sandbox.confine(['true'], RO)).rejects.toBeInstanceOf(SandboxUnavailableError)
+    expect(await sandbox.describe()).toBeUndefined()
+  })
+
+  it('reports no runner for an operator-supplied runnerCommand', async () => {
+    const { sandbox } = await setup({ runnerCommand: ['fake-runner'], runnerFailureSignatures: ['fake-runner failed'] }, { platform: 'linux', probeBwrap: () => true })
+    expect(await sandbox.describe()).toBeUndefined()
+  })
+
+  it('reports the Windows ACL runner as partial', async () => {
+    const { sandbox } = await setup({}, { platform: 'win32', windowsAclRunnerArgs: ['node', 'runner.js'], windowsAclRunnerEntry: absentRunnerEntry() })
+    expect(await sandbox.describe()).toEqual({ runner: 'windows-acl', enforcement: 'partial' })
+  })
+
+  it('rejects an aborted description without selecting a runner', async () => {
+    const probeBwrap = vi.fn(() => true)
+    const { sandbox } = await setup({}, { platform: 'linux', probeBwrap })
+    const reason = new Error('cancel description')
+    await expect(sandbox.describe(AbortSignal.abort(reason))).rejects.toBe(reason)
+    expect(probeBwrap).not.toHaveBeenCalled()
   })
 })

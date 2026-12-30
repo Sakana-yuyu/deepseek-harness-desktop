@@ -13,7 +13,7 @@
  * evaluates at load, which is why nothing here asserts that a factory is
  * unevaluated.
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createNodeBuiltins, REPLACED_PREFIXES } from '../../src/node/builtins.ts'
 import { WorkerModuleLoader, type WorkerRequire } from '../../src/module-system/module-loader.ts'
 import { MemoryVfs } from '../../src/storage/memory.ts'
@@ -60,6 +60,46 @@ describe('the replacement table', () => {
 })
 
 describe('module identity through the loader', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('computes a SHA-256 HMAC through the Node crypto builtin', () => {
+    const crypto = loaderRequire()('node:crypto') as typeof import('node:crypto')
+    const key = new Uint8Array(20).fill(0x0b)
+    expect(crypto.createHmac('sha256', key).update('Hi ').update('There').digest('hex'))
+      .toBe('b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7')
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(() => crypto.createHmac('md5', key)).toThrow(expect.objectContaining({
+      code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
+      message: 'web-preview: node:crypto.createHmac("md5") is not available in the worker host',
+    }))
+  })
+
+  it('loads the Pi SDK replacement from an empty image and refuses agent operations', () => {
+    const require = loaderRequire()
+    const sdk = require('@earendil-works/pi-coding-agent') as { createAgentSessionServices(): never }
+    expect(require('@earendil-works/pi-coding-agent')).toBe(sdk)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(() => sdk.createAgentSessionServices()).toThrow(expect.objectContaining({
+      code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
+    }))
+  })
+
+  it('resolves REPL imports for image loading and refuses unsupported evaluation', () => {
+    const require = loaderRequire()
+    const repl = require('node:repl') as typeof import('node:repl')
+    expect(require('repl')).toBe(repl)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(() => repl.start()).toThrow(expect.objectContaining({ code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }))
+  })
+
+  it('resolves V8 serialization imports for image loading and refuses serialization', () => {
+    const require = loaderRequire()
+    const v8 = require('node:v8') as typeof import('node:v8')
+    expect(require('v8')).toBe(v8)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(() => v8.serialize({})).toThrow(expect.objectContaining({ code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }))
+  })
+
   it('exposes async and synchronous resolution through the Cordis internal seam', async () => {
     const vfs = new MemoryVfs()
     vfs.seedDirectory('/dsh/node_modules/example')

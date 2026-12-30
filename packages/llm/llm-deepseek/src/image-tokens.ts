@@ -1,13 +1,7 @@
 /**
- * DeepSeek vision-token accounting: the provider's published image-token
- * calculator (api-docs.deepseek.com, Token & Token Usage) ported verbatim in
- * its current `v41` configuration. The provider scales an image below
- * 544×544 total pixels up, aligns it to a 14px-patch grid, downsamples 3:1
- * per axis into token cells, and caps one image at 1024 tokens by solving the
- * largest aspect-preserving grid inside that budget. The count is exact: this
- * configuration has no alignment pad and no aspect-ratio clamp. Actual usage
- * remains authoritative.
- *
+ * Implements DeepSeek's published v41 image-token calculation with a 14-pixel patch grid and 3:1
+ * downsampling per axis. The per-image cap is 1024 tokens. Reported usage remains authoritative.
+ * @see [Streaming with thinking and images](../README.md#streaming-with-thinking-and-images)
  * @module dsh-llm-deepseek/image-tokens
  */
 
@@ -20,7 +14,7 @@ const DOWNSAMPLE_RATIO = 3
 /** Provider cap on tokens for one request image. */
 const MAX_IMAGE_TOKENS = 1024
 /** Total-pixel floor; smaller images are scaled up before grid projection. */
-const MIN_PIXELS = 544 * 544
+export const MIN_IMAGE_PIXELS = 544 * 544
 /** Pixels covered by one token cell along either axis. */
 const CELL_SIZE = PATCH_SIZE * DOWNSAMPLE_RATIO
 
@@ -100,8 +94,8 @@ function resizeOnce(width: number, height: number): GridResize {
   let scaledWidth = width
   let scaledHeight = height
   const pixels = scaledWidth * scaledHeight
-  if (pixels < MIN_PIXELS && pixels > 0) {
-    const scale = Math.sqrt(MIN_PIXELS / pixels)
+  if (pixels < MIN_IMAGE_PIXELS && pixels > 0) {
+    const scale = Math.sqrt(MIN_IMAGE_PIXELS / pixels)
     scaledWidth = Math.trunc(scaledWidth * scale)
     scaledHeight = Math.trunc(scaledHeight * scale)
   }

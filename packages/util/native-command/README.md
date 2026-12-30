@@ -27,6 +27,8 @@ English | [中文](README.zh.md)
 
 Use this runner when a host-side integration must execute one native command and needs its output, its failure, or both — and must never involve a shell.
 
+`isWsl()` distinguishes Linux processes with WSL environment or kernel markers from ordinary Linux and native Windows processes. Detection remains true when Windows interoperation is disabled; callers must check the requested Windows capability separately.
+
 ### Running a command
 
 ```ts
@@ -38,6 +40,12 @@ const { stdout, stderr } = await runNativeCommand('osascript', ['-e', script], s
 ```
 
 On exit 0 the call resolves with captured stdout and stderr. On any failure it rejects with the exit `code` and both captured streams attached, so a caller can tell a missing tool (`ENOENT`), a cancellation (`ABORT_ERR`), and a real command failure apart without re-running the command. The required fourth argument, `window: 'hidden' | 'visible'`, controls Windows startup visibility and has no effect on other platforms. Background commands pass `'hidden'`; GUI launchers pass `'visible'`. The path opener selects `'visible'` for Explorer, including WSL handoffs and file selection, because hiding Explorer also hides its folder window.
+
+### Launching a desktop application
+
+Use `launchDetached(command, args, options)` for a local application that can keep running after the Host exits. Supply a scrubbed `baseEnv` at launch time. The launcher removes inherited `ELECTRON_RUN_AS_NODE` entries case-insensitively, then applies explicit `env` overrides. Set `windowsHide: true` to hide the launcher window on Windows.
+
+The launcher ignores stdio. A spawn error, nonzero exit or signal during `watchMs` rejects the call. Exit zero or a process still running when the observation period ends counts as success. The Host releases its reference to the child in either case.
 
 ### Injecting the command boundary
 
@@ -67,8 +75,8 @@ The command runner is a thin wrapper over Node's `execFile`. The path opener sel
 |---|---|
 | [`src/index.ts`](src/index.ts) | Public command-runner and path-opener exports |
 | [`src/runner.ts`](src/runner.ts) | Shell-free `execFile` adapter |
+| [`src/detached.ts`](src/detached.ts) | Detached desktop launches with an explicit environment and early failure reporting |
 | [`src/path-opener.ts`](src/path-opener.ts) | Desktop detection, open intents, browser preference, and WSL translation |
-| — | No runtime invariant companion is published; each run is one stateless child-process round trip with no owned event stream or mutable runtime data; behavior is enforced by unit tests. |
 
 ### What execFile gives the runner
 

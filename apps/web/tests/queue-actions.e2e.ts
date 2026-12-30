@@ -1,7 +1,8 @@
 // Keyless browser coverage for pending queue actions through the shipped Web
 // composition and real HTTP/SSE wire. Replay overrides park consecutive turns
 // so the page can edit and remove exact occurrences, then stop the active turn
-// while proving the preserved Queue advances in FIFO order.
+// while proving the preserved Queue advances in FIFO order, and hold a reply
+// so the agent takes a row while its edit is still open.
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -29,6 +30,7 @@ const UI_EXPECTED = join(SNAPSHOT_DIR, 'ui.expected.md')
 const SENDING_EXPECTED = join(SNAPSHOT_DIR, 'sending.expected.md')
 const WRITER_HELD_EXPECTED = join(SNAPSHOT_DIR, 'writer-held.expected.md')
 const FAILED_EXPECTED = join(SNAPSHOT_DIR, 'failed.expected.md')
+const GOAL_STOP_EXPECTED = join(SNAPSHOT_DIR, 'goal-stop.expected.md')
 const MODE = webSnapshotMode()
 
 const ACTIVE_PROMPT = 'Reply with a one-sentence description of event sourcing, then stop.'
@@ -42,6 +44,7 @@ const EDITED = 'Edited queue item'
 const TAIL = 'Queue item preserved after stop'
 const WAKE = 'Wake the preserved queue'
 const FAILED = 'Queue submission to retry'
+const DRAFT = 'Draft written while the row was edited'
 
 /** Durable turn-end classifications observed by the scenario. */
 function turnEndReasons(events: readonly SessionEvent[]): string[] {
@@ -123,21 +126,15 @@ describe('web e2e: queue row actions', () => {
       await input.fill(REMOVE)
       await input.press('Enter')
       await received.promise
-      const pending = page.locator('[data-queue-dock] [data-submission-echo]')
-      await pending.getByRole('status').waitFor()
-      expect(await pending.getByRole('status').textContent()).toBe('Sending…')
-      expect(await pending.getByRole('button').count()).toBe(3)
-      expect(await pending.getByRole('button').evaluateAll(buttons =>
-        buttons.every(button => (button as HTMLButtonElement).disabled))).toBe(true)
-      expect(await input.textContent()).toBe('')
-      expect(await input.getAttribute('contenteditable')).toBe('true')
+      // The composer keeps the message, read-only, until the Host accepts it; the queue shows nothing yet.
+      const sendingButton = page.getByRole('button', { name: 'Sending message', exact: true })
+      await sendingButton.waitFor()
+      expect(await sendingButton.getAttribute('aria-busy')).toBe('true')
+      expect(await input.textContent()).toBe(REMOVE)
+      expect(await input.getAttribute('contenteditable')).toBe('false')
+      expect(await page.locator('[data-queue-dock] [data-submission-echo]').count()).toBe(0)
       const sending = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
       await compareOrRefreshGolden(SENDING_EXPECTED, sending, MODE)
-      await page.setViewportSize({ width: 390, height: 1000 })
-      await page.locator('[data-sidebar-collapsed="true"]').waitFor()
-      await expect.poll(() => pending.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
-      await page.setViewportSize({ width: 1680, height: 1000 })
-      await page.locator('[data-sidebar-collapsed="true"]').waitFor({ state: 'detached' })
     } finally {
       release.resolve(undefined)
     }
@@ -147,6 +144,8 @@ describe('web e2e: queue row actions', () => {
     expect(await page.locator('[data-queue-dock]').getByRole('status').count()).toBe(0)
     await input.fill(EDIT)
     await input.press('Enter')
+    // The Host queue row can arrive before the prompt reply that clears the composer.
+    await expect.poll(() => input.textContent(), { timeout: 10_000 }).toBe('')
     const queueHeader = page.getByRole('button', { name: '2 queued messages' })
     await expect.poll(() => queueHeader.getAttribute('aria-expanded'), { timeout: 10_000 })
       .toBe('false')
@@ -303,8 +302,11 @@ describe('web e2e: queue row actions', () => {
     await expect.poll(() => page.getByRole('button', { name: 'Remove queued message' }).count())
       .toBe(2)
 
-    // The disabled Send button must dismiss the active Stop tooltip without mouseleave.
-    await expect.poll(() => page.getByRole('tooltip').count()).toBe(0)
+    // The Stop tooltip must not outlive Stop. A click dismisses it; after a keyboard Stop the
+    // still-hovered primary button shows the Resume queue tooltip instead.
+    await expect.poll(() => page.getByRole('tooltip', { name: 'Stop generating Esc Esc', exact: true }).count()).toBe(0)
+    if (method === 'button') await expect.poll(() => page.getByRole('tooltip').count()).toBe(0)
+    else await page.getByRole('tooltip', { name: 'Resume queue', exact: true }).waitFor()
     const preservedSnapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
     await compareOrRefreshGolden(PRESERVED_EXPECTED, preservedSnapshot, MODE)
     const expanded = await captureExpandedTurnProcessAria(
@@ -364,10 +366,11 @@ describe('web e2e: queue row actions', () => {
     await page.locator('[data-testid="todo-panel"]').waitFor({ timeout: 10_000 })
 
     for (const text of ['Layout queue first', 'Layout queue second']) {
-      // A just-submitted composer is read-only for the prompt round-trip.
       await page.locator('[data-composer-input][contenteditable="true"]').first().waitFor({ timeout: 10_000 })
       await input.fill(text)
       await input.press('Enter')
+      // The composer keeps a sent message, still editable, until the Host accepts it.
+      await expect.poll(() => input.textContent(), { timeout: 10_000 }).toBe('')
     }
     const queueHeader = page.getByRole('button', { name: '2 queued messages' })
     await expect.poll(() => queueHeader.getAttribute('aria-expanded'), { timeout: 10_000 })
@@ -421,6 +424,199 @@ describe('web e2e: queue row actions', () => {
     expect(tripwire.warnings).toEqual([])
   }, 120_000)
 
+  it.skipIf(MODE === 'record')('runs a prompt sent after Stop when a Goal round was queued behind stopped work', async () => {
+    overrideDir = await mkdtemp(join(tmpdir(), 'dsh-web-goal-stop-'))
+    const roundReady = join(overrideDir, '.round-ready')
+    const humanReady = join(overrideDir, '.human-ready')
+    const overridePath = join(overrideDir, 'replay.override.json')
+    const recorded = deriveReplayScript(parseSessionLog(await readFile(FIXTURE, 'utf8')))
+    await writeFile(overridePath, JSON.stringify([
+      { kind: 'hang', readyFile: roundReady },
+      { kind: 'hang', readyFile: humanReady },
+      recorded[0]!,
+    ] satisfies ReplayEntry[]))
+
+    const sessionEvents: SessionEvent[] = []
+    // The snapshot includes throughput, which needs a positive decode duration.
+    scaffold = await launchWebScaffold({
+      replayFixture: FIXTURE, replayOverride: overridePath, compareReplaySession: false, paceMs: 5,
+    })
+    scaffold.ctx.on('session/event', (_session, event: SessionEvent) => { sessionEvents.push(event) })
+    browser = await chromium.launch()
+    page = await newEnglishPage(browser)
+    const tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await connectFreshWorkspace(page, scaffold.workspaceCwd)
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-goal-stop'))
+
+    const input = page.locator('[data-composer-input]').first()
+    const editable = page.locator('[data-composer-input][contenteditable="true"]').first()
+    const stop = page.getByRole('button', { name: 'Stop generating', exact: true })
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill('/goal Keep working after Stop')
+    await input.press('Enter')
+    await expect.poll(() => existsSync(roundReady), { timeout: 15_000 }).toBe(true)
+
+    // Human work queued behind the running round survives the first Stop.
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill(REMOVE)
+    await input.press('Enter')
+    await page.getByRole('button', { name: 'Remove queued message', disabled: false }).waitFor({ timeout: 10_000 })
+    await stop.click()
+    await page.getByRole('button', { name: 'Resume goal' }).waitFor({ timeout: 10_000 })
+
+    // Resuming queues the next round behind that human prompt, which runs first.
+    await page.getByRole('button', { name: 'Resume goal' }).click()
+    await expect.poll(() => existsSync(humanReady), { timeout: 15_000 }).toBe(true)
+    await expect.poll(() => page.locator('[data-queue-dock] li', { hasText: '<goal_round>' }).count(), { timeout: 10_000 })
+      .toBe(1)
+    await stop.click()
+    await expect.poll(() => stop.count(), { timeout: 10_000 }).toBe(0)
+    await expect.poll(() => page.locator('[data-queue-dock]').count(), { timeout: 10_000 }).toBe(0)
+
+    const settled = scaffold.whenTurnSettled()
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill(WAKE)
+    await input.press('Enter')
+    await settled
+    await expect.poll(() => turnEndReasons(sessionEvents), { timeout: 15_000 })
+      .toEqual(['aborted', 'aborted', 'completed'])
+    expect(sessionEvents.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'user'
+      ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+      : [])).toEqual([REMOVE, WAKE])
+    expect(sessionEvents.some(event => event.type === 'agent/inbox/spliced' && event.data.target === 'next-turn'
+      && event.data.outcome === 'canceled')).toBe(true)
+    await expect.poll(() => stop.count(), { timeout: 10_000 }).toBe(0)
+    const snapshot = await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd)
+    await compareOrRefreshGolden(GOAL_STOP_EXPECTED, snapshot, MODE)
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  }, 120_000)
+
+  it.skipIf(MODE === 'record')('keeps a message sent after Stop in the queue dock while the preserved Queue runs first', async () => {
+    overrideDir = await mkdtemp(join(tmpdir(), 'dsh-web-queue-after-stop-'))
+    const firstReady = join(overrideDir, '.first-ready')
+    const secondReady = join(overrideDir, '.second-ready')
+    const overridePath = join(overrideDir, 'replay.override.json')
+    await writeFile(overridePath, JSON.stringify([
+      { kind: 'hang', readyFile: firstReady },
+      { kind: 'hang', readyFile: secondReady },
+    ] satisfies ReplayEntry[]))
+
+    scaffold = await launchWebScaffold({
+      replayFixture: FIXTURE, replayOverride: overridePath, compareReplaySession: false,
+    })
+    browser = await chromium.launch()
+    page = await newEnglishPage(browser)
+    const tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await connectFreshWorkspace(page, scaffold.workspaceCwd)
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-queue-after-stop'))
+
+    const input = page.locator('[data-composer-input]').first()
+    const editable = page.locator('[data-composer-input][contenteditable="true"]').first()
+    const stop = page.getByRole('button', { name: 'Stop generating', exact: true })
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill(ACTIVE_PROMPT)
+    await input.press('Enter')
+    await expect.poll(() => existsSync(firstReady), { timeout: 15_000 }).toBe(true)
+
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill(TAIL)
+    await input.press('Enter')
+    await expect.poll(
+      () => page.locator('[data-queue-dock] li', { hasText: TAIL }).getByRole('button', { name: 'Edit queued message' }).isEnabled(),
+      { timeout: 10_000 },
+    ).toBe(true)
+
+    await stop.click()
+    await expect.poll(() => stop.count(), { timeout: 10_000 }).toBe(0)
+    await expect.poll(() => page.locator('[data-queue-dock] li', { hasText: TAIL }).count(), { timeout: 10_000 }).toBe(1)
+
+    // Sending while idle wakes the preserved row first; the new prompt stays editable and removable in QueueDock.
+    await editable.waitFor({ timeout: 10_000 })
+    await input.fill(WAKE)
+    await input.press('Enter')
+    await expect.poll(() => existsSync(secondReady), { timeout: 15_000 }).toBe(true)
+    const wakeRow = page.locator('[data-queue-dock] li', { hasText: WAKE })
+    await expect.poll(() => wakeRow.count(), { timeout: 10_000 }).toBe(1)
+    await expect.poll(() => wakeRow.getByRole('button', { name: 'Edit queued message' }).isEnabled(), { timeout: 10_000 }).toBe(true)
+    await expect.poll(() => wakeRow.getByRole('button', { name: 'Remove queued message' }).isEnabled(), { timeout: 10_000 }).toBe(true)
+    expect(await page.locator('[data-chat-flow]', { hasText: WAKE }).count()).toBe(0)
+    expect(await page.locator('[data-chat-flow]', { hasText: TAIL }).count()).toBe(1)
+
+    await wakeRow.getByRole('button', { name: 'Remove queued message' }).click()
+    await expect.poll(() => page.locator('[data-queue-dock]').count(), { timeout: 10_000 }).toBe(0)
+    await stop.click()
+    await expect.poll(() => stop.count(), { timeout: 10_000 }).toBe(0)
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  }, 120_000)
+
+  it.skipIf(MODE === 'record')('appends an unsaved edit to the composer draft when the agent takes its row first', async () => {
+    overrideDir = await mkdtemp(join(tmpdir(), 'dsh-web-queue-edit-race-'))
+    const overridePath = join(overrideDir, 'replay.override.json')
+    const recorded = deriveReplayScript(parseSessionLog(await readFile(FIXTURE, 'utf8')))
+    await writeFile(overridePath, JSON.stringify([recorded[0]!, recorded[0]!] satisfies ReplayEntry[]))
+
+    const sessionEvents: SessionEvent[] = []
+    scaffold = await launchWebScaffold({ replayFixture: FIXTURE, replayOverride: overridePath, compareReplaySession: false })
+    scaffold.ctx.on('session/event', (_session, event: SessionEvent) => { sessionEvents.push(event) })
+    // The first reply holds after its first delta, so the queued row waits while the page edits it.
+    const release = Promise.withResolvers<undefined>()
+    let streams = 0
+    scaffold.ctx.on('llm/stream', async function* (_options, next) {
+      let held = streams++ !== 0
+      for await (const chunk of next()) {
+        if (!held && chunk.type === 'text-delta') {
+          held = true
+          await release.promise
+        }
+        yield chunk
+      }
+    })
+    browser = await chromium.launch()
+    page = await newEnglishPage(browser)
+    const tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await connectFreshWorkspace(page, scaffold.workspaceCwd)
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-queue-edit-race'))
+
+    const input = page.locator('[data-composer-input]').first()
+    const editor = page.getByRole('textbox', { name: 'Edit queued message' })
+    let settled: Promise<unknown> | undefined
+    try {
+      await input.fill(ACTIVE_PROMPT)
+      await input.press('Enter')
+      await page.getByRole('button', { name: 'Stop generating' }).waitFor({ timeout: 15_000 })
+      await input.fill(EDIT)
+      await input.press('Enter')
+      await expect.poll(() => input.textContent(), { timeout: 10_000 }).toBe('')
+      await input.fill(DRAFT)
+      const row = page.locator('[data-queue-dock] li', { hasText: EDIT })
+      await row.getByRole('button', { name: 'Edit queued message', disabled: false }).click()
+      await editor.fill(EDITED)
+      settled = scaffold.whenTurnSettled()
+    } finally {
+      // A failed step must not leave the held reply blocking teardown.
+      release.resolve(undefined)
+    }
+    await editor.waitFor({ state: 'detached', timeout: 15_000 })
+    // The edit follows the draft the user was writing as a new paragraph.
+    await expect.poll(() => input.locator('p').allInnerTexts(), { timeout: 10_000 }).toEqual([DRAFT, EDITED])
+    await settled
+    await expect.poll(() => turnEndReasons(sessionEvents), { timeout: 15_000 }).toEqual(['completed', 'completed'])
+    expect(sessionEvents.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'user'
+      ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+      : [])).toEqual([ACTIVE_PROMPT, EDIT])
+    expect(await input.locator('p').allInnerTexts()).toEqual([DRAFT, EDITED])
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  }, 120_000)
+
   it.skipIf(MODE === 'record')('keeps its snapshot inventory closed', async () => {
     await assertFixtureInventory(
       SNAPSHOT_DIR,
@@ -428,6 +624,7 @@ describe('web e2e: queue row actions', () => {
         'collapsed.expected.md', 'editing.expected.md', 'layout.expected.md',
         'preserved.expected.md', 'preserved-expanded.expected.md', 'ui.expected.md',
         'sending.expected.md', 'failed.expected.md', 'writer-held.expected.md',
+        'goal-stop.expected.md',
       ],
     )
   })

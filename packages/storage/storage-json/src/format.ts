@@ -1,11 +1,10 @@
 /**
- * On-disk JSON unit format: the file is always the current net state, kept
- * human-readable (pretty-printed, stable key order from insertion) — that
- * legibility is this backend's reason to exist. `single`-layout units are
- * one document with a unit header; `per-record`-layout units are a directory
- * with one version-stamped document per record (`<table>/<key>.json`) plus a
- * `global.json` for the global slot, so a write rewrites one record instead
- * of the whole unit.
+ * On-disk JSON unit format: the file is always the current net state as
+ * readable JSON with stable key order from insertion. `single`-layout units
+ * are one pretty-printed document with a unit header; `per-record`-layout
+ * units are a directory with one compact, version-stamped document per record
+ * (`<table>/<key>.json`) plus a `global.json` for the global slot, so a write
+ * rewrites one record instead of the whole unit.
  * @module @deepseek-ai/dsh-storage-json/src/format
  */
 
@@ -41,7 +40,7 @@ export function serialize(name: string, state: UnitState): string {
 /**
  * Parse file content into unit state, validating shape and version.
  * @param text - Raw file content.
- * @param descriptor - Expected identity; version mismatch rejects.
+ * @param descriptor - Expected identity and accepted current or compatible versions.
  * @returns the parsed state.
  */
 export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
@@ -63,10 +62,10 @@ export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
     throw new StorageError('malformed-medium', `unit '${descriptor.name}': missing or foreign unit header`)
   }
   const version = (unit as Record<string, unknown>)['version'] as number
-  if (version !== descriptor.version) {
+  if (version !== descriptor.version && !descriptor.compatibleVersions?.includes(version)) {
     throw new StorageError(
       'version-mismatch',
-      `unit '${descriptor.name}': stored version ${version} != expected ${descriptor.version}`,
+      `unit '${descriptor.name}': stored version ${version} is not accepted by version ${descriptor.version}`,
     )
   }
   // `typeof` alone admits an array: reading one as a table map reports every
@@ -92,13 +91,15 @@ export function parse(text: string, descriptor: KvUnitDescriptor): UnitState {
 
 /**
  * Serialize one per-record document: the unit's version stamp plus the
- * record value, pretty-printed like the whole-unit document.
+ * record value as compact JSON, which keeps the documents that `loadAll`
+ * reads and parses at open small. {@link parseRecord} also accepts indented
+ * documents.
  * @param version - Unit format version, stamped into the header.
  * @param value - The record value (or the global singleton value).
- * @returns pretty-printed JSON document with a trailing newline.
+ * @returns compact JSON document with a trailing newline.
  */
 export function serializeRecord(version: number, value: unknown): string {
-  return `${JSON.stringify({ version, record: value }, null, 2)}\n`
+  return `${JSON.stringify({ version, record: value })}\n`
 }
 
 /**

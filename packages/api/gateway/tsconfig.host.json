@@ -6,6 +6,7 @@
     "tsBuildInfoFile": "lib/tsconfig.host.tsbuildinfo"
   },
   "files": [
+    "src/access.ts",
     "src/index.ts",
     "src/remote-error-codes.ts",
     "src/stream-protocol.ts",
@@ -29,7 +30,10 @@
       "path": "../../client/connection/tsconfig.host.json"
     },
     {
-      "path": "../../host/webserver"
+      "path": "../remote-access/tsconfig.host.json"
+    },
+    {
+      "path": "../../host/webserver/tsconfig.host.json"
     },
     {
       "path": "../../typert/protocol"
@@ -39,6 +43,9 @@
     },
     {
       "path": "../../util/timeout"
+    },
+    {
+      "path": "../../util/values"
     }
   ]
 }

@@ -18,6 +18,8 @@ export interface DshPackageManifest {
   private?: boolean
   /** Packages installed alongside this package. */
   dependencies?: Record<string, string>
+  /** Packages that may be absent when installation or platform checks skip them. */
+  optionalDependencies?: Record<string, string>
   /** Compatible versions of packages supplied by the consuming project. */
   peerDependencies?: Record<string, string>
   /** Runtime requirements; DSH compatibility is declarative until a reader enforces it. */
@@ -47,7 +49,7 @@ export interface PluginLocalizedMeta {
   readonly title?: LocalizedText
   /** Display introduction after locale and package-field fallback. */
   readonly description?: LocalizedText
-  /** Base64 image data URL read from the manifest's icon file; render as an image, not inline markup. */
+  /** Base64 image data URL from a package root's manifest icon or an exported `<specifier>/icon`; render as an image, not inline markup. */
   readonly icon?: string
   /** Unmodified local metadata diagnostic; the plugin remains manageable. */
   readonly error?: string
@@ -67,8 +69,12 @@ export interface DshEnginesManifest {
 
 /** The configuration layer exported by a bundle package. */
 export interface DshBundleManifest {
+  /** Supported Node Host platform names; omission allows every operating system. */
+  platforms?: string[]
   /** One patch file path, or an ordered list applied in sequence, each relative to the declaring package root. */
   patch: string | string[]
+  /** Allow listing in Plugins and recommendation catalogs before the profile enables or installs the bundle. Defaults to true. */
+  listedByDefault?: boolean
 }
 
 /** The bundle composition declared by a profile directory. */

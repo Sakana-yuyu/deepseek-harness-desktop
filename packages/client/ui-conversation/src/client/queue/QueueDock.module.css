@@ -41,6 +41,7 @@
   z-index: -1;
   inset: 0;
   border-radius: inherit;
+  corner-shape: inherit;
   background: var(--dsw-specific-menu);
   backdrop-filter: var(--dsw-menu-backdrop-filter);
   content: '';
@@ -54,6 +55,7 @@
   /* The input card's own top border closes the shape below. */
   border-bottom: none;
   border-radius: inherit;
+  corner-shape: inherit;
   content: '';
   pointer-events: none;
 }
@@ -194,46 +196,19 @@
   object-fit: cover;
 }
 
-.preview,
-.editor {
+.preview {
   flex: 1 1 auto;
   min-width: 0;
   font: var(--dsw-font-xs-13);
   font-family: Inter, var(--dsw-font-family);
-}
-
-.preview {
-  overflow: hidden;
   color: var(--dsw-alias-label-primary-dimmed);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  word-break: break-word;
-}
-
-.editor {
-  box-sizing: border-box;
-  min-height: 28px;
-  /* Six 20px text lines plus padding and border, then the editor scrolls. */
-  max-height: 127px;
-  padding: 3px 8px;
-  border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: var(--dsw-radius-sm);
-  outline: none;
-  background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-primary);
-  overflow-y: auto;
-  resize: none;
-}
-
-.editor:focus {
-  border-color: var(--dsw-alias-state-business-primary);
 }
 
 .actions {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .status {
@@ -258,8 +233,10 @@
   cursor: pointer;
 }
 
-.action:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .action:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .action:focus-visible {

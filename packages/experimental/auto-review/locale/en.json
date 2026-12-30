@@ -1,6 +1,7 @@
 {
   "meta": {
-    "title": "Auto Authorization Review",
-    "description": "Add an Auto review permission mode that uses the model to assess authorization before each tool call."
+    "title": "Auto permission mode",
+    "description": "Adds Auto mode, which uses a model to automatically judge whether the agent’s actions are dangerous before they run.",
+    "detail": "docs/DETAIL.md"
   }
 }

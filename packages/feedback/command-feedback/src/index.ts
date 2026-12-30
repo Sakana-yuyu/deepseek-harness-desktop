@@ -9,33 +9,20 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/types'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { TypertRemoteService, Remote } from '@deepseek-ai/dsh-typert-protocol'
 import type {
-  FeedbackCategory,
   FeedbackRecord,
   SessionFeedbackRecordRequest,
   SessionFeedbackRecordResult,
 } from './types.ts'
 
+export { FEEDBACK_CATEGORIES } from './categories.ts'
 export type * from './types.ts'
-
-/**
- * Every feedback category in the order product surfaces present them; each
- * surface owns its localized labels.
- */
-export const FEEDBACK_CATEGORIES = [
-  'task-result',
-  'instruction-following',
-  'product-interaction',
-  'service-stability',
-  'resource-cost',
-  'security-privacy-permission',
-  'other',
-] as const satisfies readonly FeedbackCategory[]
 
 export const name = 'command-feedback'
 export const inject = ['commands']
@@ -115,9 +102,9 @@ export class SessionFeedbackService extends TypertRemoteService {
  * @param ctx - Host context.
  */
 export function apply(ctx: Context): void {
-  ctx.plugin(SessionFeedbackService)
+  ctx.use(SessionFeedbackService)
   ctx.commands.register({
-    definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-feedback'),
+    definitionId: brandString<CommandDefinitionId>('@deepseek-ai/dsh-command-feedback'),
     name: 'feedback',
     description: 'Record feedback about this session',
     input: { hint: '<text>' },

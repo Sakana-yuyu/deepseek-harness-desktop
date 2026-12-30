@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { collectLogEvents } from './gen-persistence-catalog.ts'
 import { extractPersistenceSchema } from './persistence-schema.ts'
 import { classifyPersistenceChange, parsePersistenceSnapshot } from './persistence-changes.ts'
-import { canonicalizeSchema, isArbitraryJsonSchema, schemaDigest, type PersistenceSchemaInventory } from './persistence-schema-model.ts'
+import { canonicalizeSchema, encodePersistenceSnapshot, isArbitraryJsonSchema, schemaDigest, type PersistenceSchemaInventory } from './persistence-schema-model.ts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -61,9 +61,9 @@ describe('persistent source type extraction', () => {
     const inventory = extractPersistenceSchema(root)
     expect(inventory.types.flatMap(type => type.names).every(name => name.includes('#'))).toBe(true)
     expect(inventory.types.some(type => type.names.includes('packages/domain/payload/src/types.ts#Section'))).toBe(true)
-    expect(inventory.types.some(type => type.names.length === 0 && type.sources.includes('packages/domain/payload/src/types.ts:2'))).toBe(true)
+    expect(inventory.types.some(type => type.names.length === 0 && type.sources.includes('packages/domain/payload/src/types.ts'))).toBe(true)
     expect(inventory.types.some(type => type.schema.nodes[0]?.kind === 'array' && type.names.length === 0)).toBe(true)
-    expect(parsePersistenceSnapshot(inventory)).toEqual(inventory)
+    expect(parsePersistenceSnapshot(encodePersistenceSnapshot(inventory))).toEqual(inventory)
   })
 
   it('ignores alias names, files, documentation, readonly, brands and property order', () => {
@@ -264,7 +264,7 @@ interface SessionEventMap {
     put(root, 'packages/domain/payload/src/detail.ts', '/** Detailed payload. */\nexport interface Detail { code: string; done: true }\n')
     const model = extractPersistenceSchema(root)
     const detail = model.types.find(item => item.names.includes('packages/domain/payload/src/detail.ts#Detail'))
-    expect(detail?.sources).toEqual(['packages/domain/payload/src/detail.ts:2'])
+    expect(detail?.sources).toEqual(['packages/domain/payload/src/detail.ts'])
   })
 
   it('keeps shared scalar declaration metadata at real aliases and omits plain property references', () => {
@@ -284,9 +284,9 @@ interface SessionEventMap {
     const literal = model.types.find(item => item.schema.nodes[0]?.kind === 'literal' && item.schema.nodes[0].value === 'done')
     const number = model.types.find(item => item.schema.nodes[0]?.kind === 'primitive' && item.schema.nodes[0].type === 'number')
     expect(string?.names).toEqual(['packages/domain/payload/src/types.ts#Label'])
-    expect(string?.sources).toEqual(['packages/domain/payload/src/types.ts:1'])
+    expect(string?.sources).toEqual(['packages/domain/payload/src/types.ts'])
     expect(literal?.names).toEqual(['packages/domain/payload/src/types.ts#Done'])
-    expect(literal?.sources).toEqual(['packages/domain/payload/src/types.ts:2'])
+    expect(literal?.sources).toEqual(['packages/domain/payload/src/types.ts'])
     expect(number?.names).toEqual([])
     expect(number?.sources).toEqual([])
   })
@@ -298,7 +298,7 @@ interface SessionEventMap {
       const node = item.schema.nodes[0]
       return node?.kind === 'object' && node.properties.length === 1 && node.properties[0]?.name === 'code'
     })
-    expect(detail?.sources).toEqual(['packages/domain/payload/src/types.ts:3'])
+    expect(detail?.sources).toEqual(['packages/domain/payload/src/types.ts'])
   })
 
   it.each([
@@ -346,7 +346,7 @@ describe('explicitly reserved JSON properties', () => {
     const before = extractedEvent('export interface Payload { id: string;\n/** @persistenceReserved */\ntool?: never }')
     const after = extractedEvent('export interface Payload { id: string; tool?: string }')
     expect(classifyPersistenceChange(before, after)).toEqual([expect.objectContaining({
-      path: 'event:test/record.data.tool', kind: 'type-changed', requiresVersionBump: true,
+      path: 'event:test/record.data.tool', kind: 'type-changed', requiresCompatibilityReview: true,
     })])
   })
 
@@ -420,8 +420,8 @@ describe('source compatibility authoring', () => {
     expect(property.compatibility).toEqual({ version: 1, policy: 'session-source-attribution', binding: `session.${role}-message.source`,
       discriminator: 'kind', unknownKinds: 'preserve', attributionKinds: ['attribution'] })
     expect(classifyPersistenceChange(before.roots.find(root => root.kind === 'event')!, root))
-      .toEqual([expect.objectContaining({ kind: 'attribution-kind-added', requiresVersionBump: false })])
-    expect(parsePersistenceSnapshot({ ...after, types: [] })).toEqual({ ...after, types: [] })
+      .toEqual([expect.objectContaining({ kind: 'attribution-kind-added', requiresCompatibilityReview: false })])
+    expect(parsePersistenceSnapshot(encodePersistenceSnapshot({ ...after, types: [] }))).toEqual({ ...after, types: [] })
   })
 
   it('binds inherited source declarations only on explicitly eligible required roles', () => {
@@ -502,18 +502,18 @@ declare module './message.js' {
 }`)
     const after = extractPersistenceSchema(root)
     expect(classifyPersistenceChange(before.roots.find(root => root.kind === 'event')!, after.roots.find(root => root.kind === 'event')!))
-      .toEqual([expect.objectContaining({ kind: 'attribution-kind-added', requiresVersionBump: false })])
+      .toEqual([expect.objectContaining({ kind: 'attribution-kind-added', requiresCompatibilityReview: false })])
   })
 
   it('does not qualify unmarked additions or structurally equal unbound fields', () => {
     const before = sourceFixture('')
     const after = sourceFixture("unmarked: {kind: 'new'}")
     expect(classifyPersistenceChange(extractPersistenceSchema(before).roots.find(root => root.kind === 'event')!,
-      extractPersistenceSchema(after).roots.find(root => root.kind === 'event')!).some(change => change.requiresVersionBump)).toBe(true)
+      extractPersistenceSchema(after).roots.find(root => root.kind === 'event')!).some(change => change.requiresCompatibilityReview)).toBe(true)
     const left = fixture("export interface Payload { source: {kind: 'old'} }")
     const right = fixture("export interface Payload { source: {kind: 'old'} | {kind: 'new'} }")
     expect(classifyPersistenceChange(extractPersistenceSchema(left).roots.find(root => root.kind === 'event')!,
-      extractPersistenceSchema(right).roots.find(root => root.kind === 'event')!).some(change => change.requiresVersionBump)).toBe(true)
+      extractPersistenceSchema(right).roots.find(root => root.kind === 'event')!).some(change => change.requiresCompatibilityReview)).toBe(true)
   })
 
   it.each([

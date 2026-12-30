@@ -11,6 +11,8 @@
     "src/types.ts"
   ],
   "references": [
+    { "path": "../../llm/auxiliary-model" },
+    { "path": "../../team/agent-team" },
     { "path": "../../client/product-analytics/tsconfig.client.json" },
     {
       "path": "../../../vendor/cordis"
@@ -28,10 +30,16 @@
       "path": "../../credentials/credentials"
     },
     {
-      "path": "../../context/file-reference"
+      "path": "../../context/file-reference/tsconfig.client.json"
     },
     {
       "path": "../../context/session-reference"
+    },
+    {
+      "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../extensions/cordis-host-runner"
@@ -100,13 +108,28 @@
       "path": "../../boot/plugin-manager"
     },
     {
-      "path": "../../document/office-to-pdf"
+      "path": "../../mcp/mcp-manager"
     },
     {
-      "path": "../account-controller"
+      "path": "../../boot/plugin-market"
     },
     {
-      "path": "../../credentials/deepseek-account"
+      "path": "../../interaction/action-cards"
+    },
+    {
+      "path": "../../extensions/plugin-recommendations"
+    },
+    {
+      "path": "../../document/office-kit"
+    },
+    {
+      "path": "../../account/deepseek-account"
+    },
+    {
+      "path": "../../account/deepseek-account-notifications"
+    },
+    {
+      "path": "../../web/web"
     }
   ]
 }

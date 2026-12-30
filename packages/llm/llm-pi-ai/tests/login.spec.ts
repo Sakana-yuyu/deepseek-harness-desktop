@@ -20,6 +20,7 @@ vi.mock('../src/models.ts', async importOriginal => ({
 }))
 
 const { credentialStoreFrom, authContextFrom, recordKeyFor } = await import('../src/auth.ts')
+const { catalogProvider } = await import('../src/catalog.ts')
 const { registerPiAiFlows } = await import('../src/login.ts')
 
 const CODEX = recordKeyFor('openai-codex')
@@ -30,8 +31,8 @@ async function harness(): Promise<Context> {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-pi-login-'))
   dirs.push(dir)
   const ctx = new Context()
-  await ctx.plugin(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
-  await ctx.plugin(AuthorizationService)
+  await ctx.use(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
+  await ctx.use(AuthorizationService)
   registerPiAiFlows(ctx, { credentials: credentialStoreFrom(ctx), authContext: authContextFrom(ctx) })
   return ctx
 }
@@ -96,6 +97,11 @@ describe('pi-ai login flows', () => {
     // through its own prompt rather than leaving it to the settings form.
     expect(offered.find(entry => entry.key === recordKeyFor('deepseek'))?.methods.map(one => one.id))
       .toEqual(['api-key'])
+    // pi-ai ships Sign in with ChatGPT for `openai`, which needs an
+    // installation ID the harness does not supply; only the key login is offered.
+    expect(catalogProvider('openai')?.auth.oauth?.loginLabel).toBe('Sign in with ChatGPT')
+    expect(offered.find(entry => entry.key === recordKeyFor('openai'))?.methods.map(one => one.id))
+      .toEqual(['api-key'])
   })
 
   it('runs the pi-ai auth type the chosen method names', async () => {
@@ -127,6 +133,12 @@ describe('pi-ai login flows', () => {
       { type: 'auth_url', url: 'https://auth.example/start', instructions: 'Approve in the tab' },
       { type: 'auth_url', url: 'https://auth.example/plain' },
       { type: 'device_code', userCode: 'WXYZ-1234', verificationUri: 'https://device.example' },
+      {
+        type: 'device_code',
+        userCode: 'WXYZ-1234',
+        verificationUri: 'https://device.example',
+        verificationUriComplete: 'https://device.example/?user_code=WXYZ-1234',
+      },
       { type: 'progress', message: 'Exchanging the code' },
       // pi-ai's event union is open; an unrecognised member must still show
       // the human that something is happening.
@@ -146,6 +158,11 @@ describe('pi-ai login flows', () => {
       {
         message: 'Enter this code on the verification page to finish signing in.',
         url: 'https://device.example',
+        code: 'WXYZ-1234',
+      },
+      {
+        message: 'Enter this code on the verification page to finish signing in.',
+        url: 'https://device.example/?user_code=WXYZ-1234',
         code: 'WXYZ-1234',
       },
       { message: 'Exchanging the code' },

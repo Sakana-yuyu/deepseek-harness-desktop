@@ -1,13 +1,15 @@
 /**
  * Direct-child and recursive descendant discovery from parent-owned catalogs.
- * Each catalog read releases its Session observation before the next branch.
+ * Listing treats the stored catalog, including an empty one, as the parent's complete membership.
  * @module @deepseek-ai/dsh-subagent
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentListEntry } from './control-types.ts'
 import { SubagentError } from './error.ts'
+import { isAgentName, joinAgentPath } from './names.ts'
 import type { SubagentCatalogEntry } from './projection-types.ts'
 
 export type { SubagentListEntry } from './control-types.ts'
@@ -18,13 +20,15 @@ export type SubagentDescendantListEntry = SubagentListEntry & {
   readonly parentId: SessionId
   /** Edge distance from the requested root; direct children are `1`. */
   readonly depth: number
+  /** Slash-separated names from the requested root; absent when this child or an ancestor below the root has no name. */
+  readonly path?: string
 }
 
 /**
- * Read one parent's durable catalog through a live-preferred Session observation.
- * @param ctx - context carrying the Session query service.
+ * Read the parent's live or cached catalog, observing the Session on a miss.
+ * @param ctx - context carrying the Session store, projections, and optional persistence and query services.
  * @param parentSessionId - parent whose direct children are requested.
- * @param signal - cancellation forwarded to the Session observation.
+ * @param signal - cancellation for stored reads.
  * @returns direct-child rows in parent catalog event order.
  * @throws {@link SubagentError} when query or catalog projection is unavailable.
  */
@@ -33,6 +37,12 @@ export async function listChildren(
   parentSessionId: SessionId,
   signal?: AbortSignal,
 ): Promise<SubagentCatalogEntry[]> {
+  const options = signal === undefined ? {} : { signal }
+  // An unreadable projection falls back to the observation's normal Session diagnostics.
+  const projected = await catalogProjection(ctx, parentSessionId, options).catch(() => undefined)
+  if (!signal?.aborted && projected?.values.subagentCatalog !== undefined && !('error' in projected)) {
+    return projected.values.subagentCatalog
+  }
   const query = ctx.get('sessionQuery')
   if (query === undefined) {
     throw new SubagentError(
@@ -40,9 +50,7 @@ export async function listChildren(
       'SUBAGENT_CONTROL_QUERY_UNAVAILABLE',
     )
   }
-  using parent = await query.observeSession(parentSessionId, {
-    ...signal === undefined ? {} : { signal },
-  })
+  using parent = await query.observeSession(parentSessionId, options)
   const entries = parent.projections?.values.subagentCatalog
   if (entries === undefined) {
     throw new SubagentError(
@@ -51,6 +59,17 @@ export async function listChildren(
     )
   }
   return entries
+}
+
+/** Read only the catalog key. A Session attached during the header lookup takes precedence. */
+async function catalogProjection(ctx: Context, id: SessionId, options: { signal?: AbortSignal }): Promise<ProjectionSnapshot | undefined> {
+  const sessions = ctx.get('sessions')
+  let live = sessions?.get(id)
+  const stored = live === undefined ? await ctx.get('sessionPersistence')?.stat(id, options) : undefined
+  live ??= sessions?.get(id)
+  if (live !== undefined) return ctx.sessionProjections.getProjections(live, ['subagentCatalog'])
+  if (stored?.header.id === id) return ctx.sessionProjections.getProjectionsFromCache(stored.header, ['subagentCatalog'])
+  return undefined
 }
 
 /**
@@ -69,7 +88,7 @@ export async function listDescendants(
   const sessions = ctx.get('sessions')
   if (sessions === undefined) {
     throw new SubagentError(
-      'listing subagents requires the session store (load @deepseek-ai/dsh-session)',
+      'listing subagents requires the session store (load @deepseek-ai/dsh-session-store)',
       'SUBAGENT_CONTROL_SESSION_STORE_UNAVAILABLE',
     )
   }
@@ -85,44 +104,76 @@ export async function listDescendants(
     assertListingNotCancelled(signal)
     return children
   }
-  const stack = (await readChildren(rootSessionId))
-    .map(entry => ({ entry, parentId: rootSessionId, depth: 1 }))
+  type Position = { entry: SubagentCatalogEntry; parentId: SessionId; depth: number; parentPath: string | undefined }
+  const stack: Position[] = (await readChildren(rootSessionId))
+    .map(entry => ({ entry, parentId: rootSessionId, depth: 1, parentPath: '' }))
     .reverse()
   const visited = new Set<SessionId>([rootSessionId])
   const result: SubagentDescendantListEntry[] = []
   for (let position = stack.pop(); position !== undefined; position = stack.pop()) {
-    const { entry, parentId, depth } = position
+    const { entry, parentId, depth, parentPath } = position
     if (visited.has(entry.id)) continue
     visited.add(entry.id)
+    const path = joinAgentPath(parentPath, 'name' in entry ? entry.name : undefined)
+    const at = { parentId, depth, ...path === undefined ? {} : { path } }
     let children: SubagentCatalogEntry[]
     try {
-      children = await readChildren(entry.id)
+      children = entry.mode === 'external' ? [] : await readChildren(entry.id)
     } catch (error) {
       if (error instanceof SubagentError) throw error
       const code = error instanceof Error && 'code' in error ? error.code : undefined
       result.push({
-        kind: 'diagnostic', id: entry.id, parentId, depth,
+        kind: 'diagnostic', id: entry.id, ...at,
         reason: code === 'SESSION_QUERY_CORRUPT_SESSION' || code === 'SESSION_QUERY_SOURCE_CONFLICT'
           ? 'corrupt' : 'unavailable',
       })
       continue
     }
     if (entry.mode === 'unknown') {
-      result.push({ kind: 'diagnostic', id: entry.id, parentId, depth, reason: 'unsupported' })
+      result.push({ kind: 'diagnostic', id: entry.id, ...at, reason: 'unsupported' })
     } else {
       const { createdAt: _createdAt, ...identity } = entry
       result.push({
-        ...identity, kind: 'child', parentId, depth,
+        ...identity, kind: 'child', ...at,
         activity: sessions.get(entry.id) === undefined ? 'inactive' : 'running',
         hasChildren: children.length > 0,
       })
     }
     // Catalog event order defines siblings; the stack visits the first one next.
     for (const child of [...children].reverse()) {
-      stack.push({ entry: child, parentId: entry.id, depth: depth + 1 })
+      stack.push({ entry: child, parentId: entry.id, depth: depth + 1, parentPath: path })
     }
   }
   return result
+}
+
+/**
+ * Resolve a slash-separated name by reading only the catalogs along its path.
+ * @param ctx - context carrying the Session query service.
+ * @param rootSessionId - tree root whose catalog holds the first name.
+ * @param name - candidate full name relative to the root.
+ * @param signal - cancellation forwarded to each catalog read.
+ * @returns the named member's Session id, or undefined when the text is not a name in this tree.
+ * @throws {@link SubagentError} when a catalog dependency is unavailable; Session read failures propagate.
+ */
+export async function resolveAgentPath(
+  ctx: Context,
+  rootSessionId: SessionId,
+  name: string,
+  signal: AbortSignal,
+): Promise<SessionId | undefined> {
+  const segments = name.split('/')
+  if (!segments.every(isAgentName)) return undefined
+  let current = rootSessionId
+  for (const [index, segment] of segments.entries()) {
+    const children = await listChildren(ctx, current, signal)
+    const child = children.find(entry => 'name' in entry && entry.name === segment)
+    if (child === undefined) return undefined
+    // External and unknown children own no local Session, so they are the last segment too.
+    if (index < segments.length - 1 && child.mode !== 'continuable' && child.mode !== 'one-shot') return undefined
+    current = child.id
+  }
+  return current
 }
 
 /** Stop the complete traversal when its caller cancels. */

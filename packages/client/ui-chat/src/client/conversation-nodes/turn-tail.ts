@@ -74,19 +74,6 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
     .filter((candidate): candidate is Readonly<FinalAssistantChatData> => candidate.finalNode !== undefined)
     .sort((left, right) => left.finalNode.seq - right.finalNode.seq)
   const closing = finalized.findLast(hasText) ?? null
-  let latestTranscriptSeq = finalized.at(-1)?.finalNode.seq
-  for (const match of context.matches) {
-    const event = match.event
-    const candidate = event.type === 'tool/call'
-      || (event.type === 'tool/result' && event.surfaceOp === 'append')
-      || (event.type === 'turn/end' && event.data.reason.kind === 'error')
-      || event.type === 'llm/retry'
-      ? event.seq
-      : undefined
-    if (candidate !== undefined && (latestTranscriptSeq === undefined || candidate > latestTranscriptSeq)) {
-      latestTranscriptSeq = candidate
-    }
-  }
   const tokenUsage = context.start?.event.type === 'turn/start'
     ? deriveTurnTokenUsage(context.matches.map(match => match.event).filter(isSessionEvent))
     : undefined
@@ -95,7 +82,7 @@ function tailData(context: ConversationNodeContext<TurnTailState>): TurnTailChat
     seq: end.event.seq,
     time: end.event.time,
     closing,
-    branchUnavailable: closing === null || latestTranscriptSeq !== closing.finalNode.seq,
+    branchUnavailable: closing === null || end.event.data.reason.kind === 'interrupted',
     ...tokenUsage === undefined ? {} : { tokenUsage },
   }
 }
@@ -135,7 +122,7 @@ export const turnTailDefinition: ConversationNodeDefinition<TurnTailState> = {
   buildViewNode: (context) => {
     const turn = turnLocation(context)
     const data = turn?.data.get('turn-tail')
-    return data === undefined ? null : chatNode(context, 'turn-tail', data.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.finalizedFollowup, data)
+    return data === undefined ? null : chatNode(context, 'turn-tail', data.seq + CHAT_SYNTHETIC_SEQ_OFFSETS.finalizedFollowup, data, { groupTree: 'turn' })
   },
 }
 
@@ -144,5 +131,21 @@ export const turnTailDefinition: ConversationNodeDefinition<TurnTailState> = {
  * @param ctx - owning UI Conversation context.
  */
 export function registerTurnTailConversationNode(ctx: Context): void {
-  ctx.uiConversation.events.register(turnTailDefinition)
+  const match = turnTailDefinition.match.bind(turnTailDefinition)
+  ctx.uiConversation.events.register({
+    ...turnTailDefinition,
+    match: {
+      'turn/start': match,
+      'turn/end': match,
+      'tool/call': match,
+      'tool/result': match,
+      'assistant/message': match,
+      'assistant/attempt': match,
+      'assistant/live-chunk': match,
+      'step/start': match,
+      'step/end': match,
+      'llm/retry': match,
+      'llm/retry-started': match,
+    },
+  })
 }

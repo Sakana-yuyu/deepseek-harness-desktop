@@ -1,0 +1,64 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/session/session-persistence-sqlite/README.md
+/:
+  en: 47a4a4ff4edc9d6c
+  zh: beebb58d51fc9310
+/deepseek-ai-dsh-session-persistence-sqlite:
+  en: 22cf683fb8ec6976
+  zh: c4c0244b1b7340bd
+/deepseek-ai-dsh-session-persistence-sqlite/summary:
+  en: 6a6aecf4c61c6453
+  zh: 92cda27f4e80af37
+/deepseek-ai-dsh-session-persistence-sqlite/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 3a2f21ff0dc3420d
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package:
+  en: e9211101131a5db2
+  zh: 0d34955cfaadbbeb
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/minimal-configuration:
+  en: ba3e9beb0182a0c3
+  zh: a094ed7def7325d6
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/query-the-database:
+  en: 257f7dce19e36fa2
+  zh: 3f88a6899aa3c5d0
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/opening-existing-history:
+  en: 3e7d7dbce6e73c05
+  zh: caf1844290efeda4
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/archiving-idle-sessions:
+  en: 1f97962dd63424c3
+  zh: beb6cd34b242c700
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/compact-the-store:
+  en: b907467e8fb17ea6
+  zh: 1ddd845b3909d0a5
+/deepseek-ai-dsh-session-persistence-sqlite/use-this-package/durability-and-shutdown:
+  en: c9adc0dab479e1a6
+  zh: 53d323222a1535ea
+/deepseek-ai-dsh-session-persistence-sqlite/understand-the-implementation:
+  en: 3e46f301bc53771b
+  zh: a5c5b81d0781738b
+/deepseek-ai-dsh-session-persistence-sqlite/further-exploration:
+  en: 6c9f517924d25414
+  zh: 0a8400a08ec55dbf
+/deepseek-ai-dsh-session-persistence-sqlite/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-session-persistence-sqlite/model-experience/restored-history:
+  en: af9a6e2fdfb3eb09
+  zh: 5cee3d5d560a6df8
+/deepseek-ai-dsh-session-persistence-sqlite/model-experience/restored-history/what-the-model-sees:
+  en: 37ef7b6c32cafb45
+  zh: a0b53fe40abc64de
+/deepseek-ai-dsh-session-persistence-sqlite/model-experience/restored-history/token-effect:
+  en: 9f80b2e96a1c9c01
+  zh: 23c96e7f02d087be
+/deepseek-ai-dsh-session-persistence-sqlite/model-experience/restored-history/kv-cache-effect:
+  en: 3a849c807fae4040
+  zh: cb3a122553040b79
+/deepseek-ai-dsh-session-persistence-sqlite/known-limitations-and-deferred-work:
+  en: d03eb882b2c3972b
+  zh: cdba8348333c39cd
+/deepseek-ai-dsh-session-persistence-sqlite/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: e88aeb617ffb74ea

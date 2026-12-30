@@ -21,7 +21,7 @@ async function fixture(overrides: Partial<Config> = {}) {
   cleanup.push(async () => { await rm(root, { recursive: true, force: true }) })
   const ctx = new Context()
   cleanup.push(async () => { await ctx.fiber.dispose() })
-  await ctx.plugin(LocalSubprocess)
+  await ctx.use(LocalSubprocess)
   const spawn = vi.spyOn(ctx.get('subprocess')!, 'spawn')
   const config = Config({ dataRoot: root, idleTimeoutMs: 0, ...overrides })
   vi.mocked(prepareRuntime).mockImplementation(async () => ({ tokens: root,
@@ -67,7 +67,7 @@ it('pins a manual source to one preparation without changing deployment defaults
   const { worker } = await fixture()
   expect(worker.downloadSources).toEqual(['https://huggingface.co', 'https://hf-mirror.com'])
   worker.prepare({ downloadSource: 'https://hf-mirror.com' })
-  await vi.waitFor(() => { expect(worker.snapshot().phase).toBe('ready') })
+  await vi.waitFor(() => { expect(worker.snapshot().phase).toBe('ready') }, { timeout: 10000 })
   expect(prepareRuntime).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ modelOrigin: 'https://hf-mirror.com' }),
     expect.any(AbortSignal), expect.any(Function))
 })

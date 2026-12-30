@@ -4,25 +4,28 @@
 #   pnpm run verify-translation-pairing --write docs/api-gateway.md
 /api-gateway:
   en: 735eb4f22d5f6f71
-  zh: 1ca2759961efdc06
+  zh: 697eef269b133039
 /api-gateway/programming-model:
-  en: ea12b64211f0d377
-  zh: 032e5c0d799c7529
+  en: 1b6f29bfc0d3ea79
+  zh: 775d95e4d245df8a
 /api-gateway/component-responsibilities:
-  en: e29f1d7026291075
-  zh: 15e361e797d44fce
+  en: 7dc0f7a59a05a512
+  zh: c6aaef66bb707a71
 /api-gateway/strict-generation-pipeline:
-  en: cb8da81a92acfa52
-  zh: be5f3c268f8571df
+  en: a9ef453c4fab32e6
+  zh: 04f460a3b2d6897c
 /api-gateway/runtime-invocation:
-  en: 2a2fed340aaa926c
-  zh: 46bb1f500c870a76
+  en: 37b4858fa48a61b6
+  zh: 9a296a2171f1ab7d
 /api-gateway/src-development-fallback:
   en: 9570ffe7a348e5ac
   zh: 2b70b61b1ff1fbb0
 /api-gateway/development-mode:
-  en: ba090d76471dd663
-  zh: fcddcb232de98248
+  en: 56f37b64ddd8ab68
+  zh: e1cbf07fb425bb85
 /api-gateway/boundaries:
-  en: e6befc5f8c90f97b
-  zh: 3ade08102542a894
+  en: a5a6fcbe0b105818
+  zh: fce50a98b7ab94fe
+/api-gateway/boundaries/business-ownership:
+  en: 980ef04e501a3896
+  zh: d2f6db14e5135b68

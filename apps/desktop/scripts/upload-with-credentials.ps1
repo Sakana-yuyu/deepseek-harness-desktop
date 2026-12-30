@@ -14,8 +14,12 @@ Deployment that owns the credential pair; never inferred from the filename.
 Completed Desktop target to upload when Upload is explicitly selected.
 .PARAMETER Bucket
 COS bucket for an explicit upload. Not needed for the local credential check.
+.PARAMETER Latest
+Publish only the installer at its fixed download URL. Requires Upload.
 .PARAMETER Upload
 Authorize the existing target upload entry. Omit to check credentials locally.
+.PARAMETER PurgeOnly
+Submit a purge for the production fixed download without uploading. Requires Upload and Latest.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Check')]
 param(
@@ -25,14 +29,18 @@ param(
     [ValidateSet('test', 'production')]
     [string]$Environment,
     [Parameter(ParameterSetName = 'Publish', Mandatory = $true)]
-    [ValidateSet('win-x64', 'mac-x64', 'mac-arm64')]
+    [ValidateSet('win-x64', 'win-arm64', 'mac-x64', 'mac-arm64')]
     [string]$Target,
     [Parameter(ParameterSetName = 'Publish', Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [ValidatePattern('^[a-z0-9-]+$')]
     [string]$Bucket,
     [Parameter(ParameterSetName = 'Publish', Mandatory = $true)]
-    [switch]$Upload
+    [switch]$Upload,
+    [Parameter(ParameterSetName = 'Publish')]
+    [switch]$Latest,
+    [Parameter(ParameterSetName = 'Publish')]
+    [switch]$PurgeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +52,11 @@ $secretKey = $null
 $credentials = $null
 $startInfo = $null
 $stage = 'decrypt-file'
+
+if ($PurgeOnly -and (-not $Latest -or $Environment -ne 'production')) {
+    Write-Output 'desktop credentials: invalid arguments; PurgeOnly requires Latest and production.'
+    exit 1
+}
 
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -87,7 +100,13 @@ try {
     if ($Upload) {
         $startInfo.EnvironmentVariables["${prefix}_BUCKET"] = $Bucket
         $startInfo.Arguments = "--import tsx/esm apps/desktop/scripts/upload-target.ts $Target --credential-launcher --environment $Environment --bucket $Bucket"
-        Write-Output "desktop credentials: uploading $Target to $Environment; release validation runs before network writes."
+        if ($Latest) { $startInfo.Arguments += " --latest" }
+        if ($PurgeOnly) { $startInfo.Arguments += " --purge-only" }
+        if ($PurgeOnly) {
+            Write-Output "desktop credentials: submitting a cache purge for $Target in $Environment; no installer upload."
+        } else {
+            Write-Output "desktop credentials: uploading $Target to $Environment; release validation runs before network writes."
+        }
     } else {
         $probe = "const id=process.env.${prefix}_SECRET_ID;const key=process.env.${prefix}_SECRET_KEY;process.exit(id?.trim()&&key?.trim()?0:1)"
         $startInfo.Arguments = "-e `"$probe`""

@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for frontend.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/core-guidelines/frontend.md
+/f-frontend:
+  en: 7292cbefb8931e00
+  zh: 5a2631d96784a7e4
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration:
+  en: 61c6399b05f4f35a
+  zh: 89bdfef0ebd1c636
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/reason:
+  en: 2002b6df71409447
+  zh: 7b6db999a8a77489
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/example-bad:
+  en: ad71b1fe48006480
+  zh: e6ba21a94e77a6fb
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/example:
+  en: ac1aa6c2584074b4
+  zh: 4e9ffc1a29c91479
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/alternative:
+  en: cdee42aefa70b06f
+  zh: 3dda346dccca108e
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/exception:
+  en: 40c1da51455d546f
+  zh: 5b89862318489fa0
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/note:
+  en: 29af6b0c765e0a12
+  zh: 32db61ac8ae63350
+/f-frontend/f-1-use-css-and-browser-mechanisms-for-layout-and-animation-instead-of-real-time-js-calibration/enforcement:
+  en: c01f1aa004e5cf76
+  zh: ab77d4bb08abaaba
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes:
+  en: 600297545c9bd389
+  zh: 516c6be46bfd1578
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes/reason:
+  en: 6d045427448ad9df
+  zh: c16b2ef996a22b98
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes/example-bad:
+  en: 489398ca5510481f
+  zh: e24b22181175a132
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes/example:
+  en: 0fb66fbea48caf27
+  zh: 15bba2ef5181d94a
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes/alternative:
+  en: 86b8d36f8d541638
+  zh: 3c698b490f4cd9ac
+/f-frontend/f-2-limit-style-recalculation-to-what-the-interaction-changes/enforcement:
+  en: 4509372e18945201
+  zh: 21b4103197cc7f59

@@ -1,45 +1,26 @@
 - heading "插件" [level=1]
-- text: 安装、启用和配置插件
-- button "插件说明"
 - button "刷新"
-- button "添加插件"
-- heading "官方" [level=3]
-- text: "8"
-- list:
-  - listitem:
-    - button "查看 智能体团队": 智能体团队
-    - text: 实验性 启用团队协作、团队工具、成员列表和共享任务看板。
-    - switch "启用 智能体团队"
-  - listitem:
-    - button "查看 自动授权审查": 自动授权审查
-    - text: 实验性 提供自动审查权限模式，由模型在每次工具调用前判断是否授权。
-    - switch "启用 自动授权审查"
-  - listitem:
-    - button "查看 自动化任务": 自动化任务
-    - text: 实验性 按设定的时间或周期，在会话中自动执行任务。
-    - switch "启用 自动化任务"
-  - listitem:
-    - button "查看 语音输入": 语音输入
-    - text: 实验性 在本机使用 SenseVoice 转写录音，首次使用需安装依赖。
-    - switch "启用 语音输入"
-  - listitem:
-    - button "查看 终端": 终端
-    - text: 限制每条命令最多能跑多久、最多输出多少内容。
-  - listitem:
-    - button "查看 Agent 循环": Agent 循环
-    - text: 控制 Agent 派发工具调用的方式。
-  - listitem:
-    - button "查看 子智能体": 子智能体
-    - text: 设置子智能体的递归层级、数量和模型。
-  - listitem:
-    - button "查看 网页搜索": 网页搜索
-    - text: 设置 DeepSeek 的搜索提供方。
-- heading "已安装" [level=3]
-- text: "2"
-- list:
-  - listitem:
-    - button "查看 @fixture/live-client": "@fixture/live-client"
-    - switch "启用 @fixture/live-client"
-  - listitem:
-    - button "查看 dsh-web-scaffold-defaults": dsh-web-scaffold-defaults
-    - switch "启用 dsh-web-scaffold-defaults" [checked]
+- group "添加插件":
+  - button "添加插件"
+  - button "选择添加插件方式"
+- navigation "插件导航":
+  - searchbox "搜索插件名称"
+  - heading "已安装" [level=2]
+  - button "@fixture/live-client"
+  - button "dsh-web-scaffold-defaults"
+  - heading "内置" [level=2]
+  - button "子智能体"
+  - button "网页搜索与获取"
+  - button "Agent 循环"
+  - button "终端"
+  - heading "实验性" [level=2]
+  - button "语音输入"
+  - button "语音朗读"
+  - button "自定义插件索引"
+  - button "自动权限模式"
+  - button "变更请求与工作树"
+  - button "连接器"
+  - button "展开其余 10 项"
+- separator "调整插件侧边栏宽度"
+- heading "管理和配置你的插件" [level=2]
+- paragraph: 在这里配置官方插件，安装和管理其他插件

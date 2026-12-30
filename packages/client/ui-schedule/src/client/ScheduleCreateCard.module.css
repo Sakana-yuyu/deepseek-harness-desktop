@@ -1,11 +1,8 @@
-/* schedule_create transcript card: clock, task title, frequency, open action.
-   The box is the delivery card's (ui-deliverables Deliverables.module.css
-   `.file`): the same fill/hover pair, 60px row, 8/10 padding, and 18px corner,
-   with one inset overlay button making the whole row open the task. */
+/* Created-task cards follow the file-card treatment in docs/ui-radius.md. */
 
 .card {
-  --card-fill: var(--dsw-static-neutral-50);
-  --card-hover: var(--dsw-static-neutral-100);
+  --card-fill: var(--dsw-alias-card-fill);
+  --card-hover: var(--dsw-alias-card-fill-hover);
   position: relative;
   box-sizing: border-box;
   display: flex;
@@ -15,20 +12,17 @@
   padding: 8px 10px;
   overflow: hidden;
   border: 0.5px solid var(--dsw-alias-border-l1);
-  border-radius: 18px;
+  border-radius: var(--dsw-radius-lg);
   background: var(--card-fill);
   color: var(--dsw-alias-label-primary);
   transition: background-color 120ms ease;
 }
 
-:global(body[data-ds-dark-theme]) .card {
-  --card-fill: var(--dsw-static-neutral-850);
-  --card-hover: var(--dsw-static-neutral-800);
-}
-
 /* Only a card whose whole row opens the task answers hover. */
-.card:has(.cardOpen):hover {
-  background: var(--card-hover);
+@media (hover: hover) {
+  .card:has(.cardOpen):hover {
+    background: var(--card-hover);
+  }
 }
 
 .cardOpen {
@@ -39,6 +33,7 @@
   padding: 0;
   border: 0;
   border-radius: inherit;
+  corner-shape: inherit;
   background: transparent;
   cursor: pointer;
 }
@@ -59,8 +54,6 @@
   pointer-events: none;
 }
 
-/* The clock glyph sits in the delivery card's icon frame (`.fileIcon`): a
-   40px bordered 10px-corner square on the card's own fill. */
 .leading {
   display: grid;
   flex: none;
@@ -68,9 +61,9 @@
   box-sizing: border-box;
   width: 40px;
   height: 40px;
-  border: 0.5px solid var(--dsw-alias-border-l2);
-  border-radius: 10px;
-  background: var(--card-fill);
+  border: 0.5px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-card-tile-fill);
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -118,7 +111,7 @@
   white-space: nowrap;
 }
 
-/* The open control keeps the primitive's outlined capsule geometry and stays
+/* The open control keeps the primitive's compact outlined geometry and stays
    its own target over the row-wide overlay. */
 .openButton {
   flex: none;

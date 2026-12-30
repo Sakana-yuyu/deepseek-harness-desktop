@@ -7,12 +7,14 @@
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
-  Session,
+  type Session,
   SessionSeq,
   snapshotSessionEvent,
   type SessionId,
   type SessionSeq as SessionSeqType,
 } from '@deepseek-ai/dsh-session'
+import { validateSessionLog } from '@deepseek-ai/dsh-session-store'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import type { SessionTitleSnapshot } from '@deepseek-ai/dsh-session-title'
 import type {
@@ -32,6 +34,7 @@ import type {
   SessionSearchExecContext,
   SessionSearchHit,
   SessionSearchPage,
+  SessionListMetadata,
   SessionSearchRequest,
   SessionSurfaceSnapshot,
   SessionTitleObservation,
@@ -45,6 +48,7 @@ import {
   type Config,
 } from './config.ts'
 import { SessionCorpus } from './corpus.ts'
+import { sessionListMetadataDefinition } from './list-metadata.ts'
 import {
   SessionObservationReader,
   type SessionObservation,
@@ -96,9 +100,10 @@ declare module '@deepseek-ai/cordis' {
  * generations, and query execution on the same `ctx.sessionQuery` service.
  */
 export abstract class SessionQueryEngine extends Service {
-  static inject = ['sessions']
+  static inject = ['sessions', 'sessionProjections']
 
   private readonly _readWindowMax: number
+  private _listMetadata!: ProjectionHandle<SessionListMetadata>
   private readonly _corpus: SessionCorpus
   private readonly _observations: SessionObservationReader
 
@@ -129,6 +134,20 @@ export abstract class SessionQueryEngine extends Service {
     }
     this._corpus = new SessionCorpus(ctx, persistedReadConcurrency)
     this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize)
+  }
+
+  /** Register the Session-list metadata projection for this service's lifetime. */
+  protected async [Service.init](): Promise<void> {
+    this._listMetadata = await this.ctx.sessionProjections.register(sessionListMetadataDefinition)
+  }
+
+  /**
+   * Read the metadata that summarizes one live or prepared Session in a Session list.
+   * @param session - live or prepared Session to summarize.
+   * @returns whether the Session has no turn, and its latest human-authored prompt time.
+   */
+  getListMetadata(session: Session): SessionListMetadata {
+    return this._listMetadata.stateOf(session)
   }
 
   /**
@@ -183,11 +202,11 @@ export abstract class SessionQueryEngine extends Service {
    */
   async readSession(sessionId: SessionId): Promise<SessionLogSnapshot> {
     const loaded = await this._corpus.load(sessionId)
-    Session.create(
-      sessionId,
-      loaded.events,
+    validateSessionLog(
       loaded.header,
+      loaded.events,
       loaded.inheritedEventCount,
+      undefined,
       currentSessionMessageProjections,
     )
     return {
@@ -198,7 +217,7 @@ export abstract class SessionQueryEngine extends Service {
   }
 
   /**
-   * Filter the complete logical corpus with provider-independent predicates.
+   * Filter the logical corpus, reading only the specified session headers when an ID filter is present.
    * @param filters - ANDed session metadata and availability clauses.
    * @param signal - optional cancellation for persistence listing.
    * @returns matching cloned records in deterministic newest-first order.
@@ -289,7 +308,9 @@ export abstract class SessionQueryEngine extends Service {
     filters: readonly SessionResultFilter[],
     signal?: AbortSignal,
   ): Promise<SessionRecord[]> {
-    return filterSessionResults(await this._corpus.listSessions(signal), filters)
+    const ids = filters.find(filter => filter.kind === 'id')?.values
+    const records = await this._corpus.listSessions(signal, ids === undefined ? undefined : new Set(ids))
+    return filterSessionResults(records, filters)
   }
 
   private async _filterEvents(

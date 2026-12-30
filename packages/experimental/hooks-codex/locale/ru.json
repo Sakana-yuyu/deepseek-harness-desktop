@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Хуки Codex",
+    "description": "Запускает в точках перехвата Harness хуки Codex из файла hooks.json."
+  }
+}

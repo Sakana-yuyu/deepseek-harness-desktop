@@ -1,5 +1,5 @@
 /** Pure search-card derivation from raw grep/glob result metadata. @module */
-import type { SearchBlockProps, SearchFileGroup } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SearchBlockProps, SearchFileGroup } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ToolCallBlock } from './tool-call-model.ts'
 import { parsedToolCall } from './raw-tool-call.ts'
 
@@ -30,7 +30,7 @@ function validSearchCall(block: ToolCallBlock): 'grep' | 'glob' | null {
   if (path !== undefined && (typeof path !== 'string' || path.trim() === '')) return null
   if (call.name === 'grep') {
     const { include } = call.args
-    if (include !== undefined && (typeof include !== 'string' || !validInclude(include))) return null
+    if (include !== undefined && include !== '' && (typeof include !== 'string' || !validInclude(include))) return null
   }
   return call.name
 }

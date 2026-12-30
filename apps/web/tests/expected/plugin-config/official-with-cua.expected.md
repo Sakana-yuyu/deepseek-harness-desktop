@@ -1,0 +1,27 @@
+- heading "插件" [level=1]
+- button "刷新"
+- group "添加插件":
+  - button "添加插件"
+  - button "选择添加插件方式"
+- navigation "插件导航":
+  - searchbox "搜索插件名称"
+  - heading "已安装" [level=2]
+  - button "@fixture/live-client"
+  - button "dsh-web-scaffold-defaults"
+  - heading "内置" [level=2]
+  - button "子智能体"
+  - button "网页搜索与获取"
+  - button "Agent 循环"
+  - button "终端"
+  - button "自动电脑操作"
+  - heading "实验性" [level=2]
+  - button "语音输入"
+  - button "语音朗读"
+  - button "自定义插件索引"
+  - button "自动权限模式"
+  - button "变更请求与工作树"
+  - button "连接器"
+  - button "展开其余 10 项"
+- separator "调整插件侧边栏宽度"
+- heading "管理和配置你的插件" [level=2]
+- paragraph: 在这里配置官方插件，安装和管理其他插件

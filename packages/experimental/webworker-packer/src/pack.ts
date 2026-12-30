@@ -1,30 +1,25 @@
 /**
- * VFS image packer: turns one composed profile plus a package index into the single
- * gzip-compressed tar the browser runtime inflates and mounts as its filesystem.
- *
- * Nothing is compiled here. The image carries the repository's real build products,
- * so a preview deployment debugs exactly what the served deployment ships. What the
- * pass does add is the pack-time module transform and the manifest that records the
- * wrapper contract it was transformed against.
- *
- * This module holds no repository knowledge: paths, globs, and the composition come
- * in as parameters, so the same library packs a different tree by being called
- * differently. Locating those inputs is the CLI's job.
+ * Packs built artifacts into a gzip image and lazy archives. Record the module transform version in the
+ * manifest. Leave bundle composition to the worker so it uses the same profile logic as the launcher.
+ * @see [Use this package](../README.md#use-this-package)
  * @module @deepseek-ai/dsh-experimental-webworker-packer/src/pack
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 import {
   lowerModuleSource, MemoryVfs, packTar, WorkerModuleLoader,
-  DEFAULT_ROOT, IMAGE_CONFIG_PATH, IMAGE_EMPTY_DIRECTORIES, IMAGE_MANIFEST_PATH,
+  DEFAULT_ROOT, IMAGE_EMPTY_DIRECTORIES, IMAGE_HOME_DIRECTORY, IMAGE_LAZY_DIRECTORY, IMAGE_MANIFEST_PATH,
   IMAGE_OVERLAY_DIRECTORIES,
   MODULE_PROXIES, MODULE_PROXY_PREFIXES, REPLACED_EXTERNAL_PACKAGES,
+  type ImageLazyArchive, type ImageManifest,
 } from '@deepseek-ai/dsh-experimental-webworker-runtime'
 import picomatch from 'picomatch'
-import yaml from 'js-yaml'
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
+import { parseEntryYaml, stringifyEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import { PROFILE_PATCH_FILENAME, PROFILES_DIR } from '@deepseek-ai/dsh-app-boot'
+import { CLIENT_CHUNK_FILE } from '@deepseek-ai/dsh-client-modules/src/chunks.ts'
 import { WRAPPER_CONTRACT, type ImageFiles, type TransformOutcome } from './transform-image.ts'
 import { EXCLUDE, EXCLUDE_WORKSPACE, IMAGE_ENTRY_SEEDS, PAGE_ASSETS } from './rules.ts'
 
@@ -33,15 +28,18 @@ export { DEFAULT_ROOT } from '@deepseek-ai/dsh-experimental-webworker-runtime'
 /** Image path of the manifest; the layout contract's name, re-exported for callers. */
 export const MANIFEST_PATH: string = IMAGE_MANIFEST_PATH
 
-/** Image path of the composed profile; the layout contract's name, re-exported for callers. */
-export const CONFIG_PATH: string = IMAGE_CONFIG_PATH
+/** Image path of the home patch: `$DSH_HOME/cordis.patch.yml` under the Worker home. */
+export const HOME_PATCH_PATH = `${IMAGE_HOME_DIRECTORY}/${PROFILE_PATCH_FILENAME}`
 
 /**
- * Manifest field the runtime judges the image by: the wrapper contract every packed
- * body was emitted against. The runtime refuses an image whose value is not its own
- * contract, because those bodies assume different wrapper semantics.
+ * Image path of one profile's patch: `$DSH_HOME/profiles/<profile>/cordis.patch.yml` under the Worker home. The image's
+ * app-boot keeps an existing patch when it initializes the profile, and ConfigEditor writes this file.
+ * @param profile - Profile name.
+ * @returns Image path of the profile patch.
  */
-const CONTRACT_FIELD = 'lowered'
+export function profilePatchPath(profile: string): string {
+  return `${IMAGE_HOME_DIRECTORY}/${PROFILES_DIR}/${profile}/${PROFILE_PATCH_FILENAME}`
+}
 
 /** Exclude matcher over tree-root-relative paths ({@link EXCLUDE}). */
 const excluded = picomatch([...EXCLUDE], { dot: true })
@@ -70,12 +68,25 @@ export interface ConfigTree extends ImageTree {
   readonly scanRoster?: boolean
 }
 
+/** The installation whose manifest alone anchors bundle resolution inside the image. */
+export interface ImageInstallation {
+  /** Package name the manifest is mounted under, `node_modules/<name>/package.json`. */
+  readonly name: string
+  /** Absolute path of the manifest to copy. */
+  readonly manifest: string
+}
+
 /** Everything the packer needs that it cannot know by itself. */
 export interface PackOptions {
-  /** Composed profile, `!!js` intact, as the CLI's `--dump-default-config` produced it. */
-  readonly config: string
-  /** Profile name, recorded in the manifest. */
+  /** Shipped profile template the worker host boots, recorded in the manifest. */
   readonly profile: string
+  /**
+   * Package names whose dependency closures the image materializes: the bundles the
+   * image offers and every package their patch rows name.
+   */
+  readonly roster: readonly string[]
+  /** Installation manifest copied alone, without its package or dependency closure. */
+  readonly installation?: ImageInstallation
   /** Virtual root the image mounts under; defaults to {@link DEFAULT_ROOT}. */
   readonly root?: string
   /** Package name to absolute directory, for workspace and vendored packages. */
@@ -86,6 +97,13 @@ export interface PackOptions {
   readonly configTrees?: readonly ConfigTree[]
   /** Empty directories to create; defaults to `home/`, `workspace/`, `tmp/`. */
   readonly emptyDirectories?: readonly string[]
+  /** Patch rows written to {@link HOME_PATCH_PATH}, which the image's app-boot reads as the home layer. */
+  readonly homePatch?: readonly PatchOptions[]
+  /**
+   * Patch rows written to {@link profilePatchPath} for {@link profile}: the editable profile layer the image's app-boot
+   * reads after the bundle layers and before the home layer.
+   */
+  readonly profilePatch?: readonly PatchOptions[]
   /**
    * Extra sweep roots: image specifiers requested by code outside the image.
    * Defaults to the worker assembly's own entries.
@@ -93,12 +111,24 @@ export interface PackOptions {
   readonly entries?: readonly string[]
 }
 
+/** One lazy chunk archive to write beside the base image. */
+export interface PackedLazyArchive {
+  /** Path relative to the base image, `lazy/<sha256 of image>.tar.gz`; the digest names the archive, and the Worker does not verify it. */
+  readonly name: string
+  /** The gzip-compressed tar archive. */
+  readonly image: Uint8Array
+  /** Image paths the archive carries. */
+  readonly files: readonly string[]
+}
+
 /** What one pack produced, for the caller to report or assert on. */
 export interface PackResult {
   /** The gzip-compressed tar archive to write; the runtime inflates it at mount. */
   readonly image: Uint8Array
-  /** Every entry, before zipping; the manifest is already among them. */
+  /** Every base-image entry, before zipping; the manifest is already among them. */
   readonly files: ImageFiles
+  /** Page chunks moved out of the base image, one archive each, in path order. */
+  readonly lazyArchives: readonly PackedLazyArchive[]
   /** Package name to how many files it contributed, in materialization order. */
   readonly packages: ReadonlyMap<string, number>
   /** How many of them came from the workspace rather than from `node_modules`. */
@@ -145,34 +175,25 @@ function packageNameOf(specifier: string): string {
 }
 
 /**
- * Collect module-specifier `name` fields from parsed entry rows, recursively
- * through nested `config` row lists (groups). Builtin rows (`cordis:group`)
- * and preset metadata documents carry names that are not module specifiers;
- * only names with a scope or a path separator count.
- * @param rows - Parsed YAML value; anything but an entry array is ignored.
+ * Collect package names from entry rows and patch lists, recursively through
+ * `insert` lists and nested `config` row lists (groups). Builtin rows
+ * (`cordis:group`), preset metadata documents, and file-relative entries carry
+ * names that are not package specifiers; only scoped names and bare names
+ * with a subpath count.
+ * @param rows - Parsed YAML value; anything but a row array is ignored.
  * @param names - Package names collected so far.
  */
-function moduleNamesOf(rows: unknown, names: Set<string>): void {
+export function collectModuleNames(rows: unknown, names: Set<string>): void {
   if (!Array.isArray(rows)) return
   for (const row of rows) {
     if (typeof row !== 'object' || row === null) continue
-    const { name, config } = row as { name?: unknown; config?: unknown }
-    if (typeof name === 'string' && (name.startsWith('@') || name.includes('/'))) {
+    const { name, config, insert } = row as { name?: unknown; config?: unknown; insert?: unknown }
+    if (typeof name === 'string' && !name.startsWith('.') && (name.startsWith('@') || name.includes('/'))) {
       names.add(packageNameOf(name))
     }
-    moduleNamesOf(config, names)
+    collectModuleNames(config, names)
+    collectModuleNames(insert, names)
   }
-}
-
-/**
- * Package names the composition names.
- * @param config - Composed profile; `!!js` scalars parse under Include's dialect.
- * @returns Package names, deduplicated.
- */
-function rosterOf(config: string): string[] {
-  const names = new Set<string>()
-  moduleNamesOf(yaml.load(config, { schema: entryListSchema }), names)
-  return [...names]
 }
 
 /**
@@ -190,7 +211,7 @@ function treeRosterOf(root: string): string[] {
         continue
       }
       if (!entry.name.endsWith('.yml') && !entry.name.endsWith('.yaml')) continue
-      moduleNamesOf(yaml.load(readFileSync(absolute, 'utf8'), { schema: entryListSchema }), names)
+      collectModuleNames(parseEntryYaml(readFileSync(absolute, 'utf8')), names)
     }
   }
   walk(root)
@@ -306,15 +327,8 @@ interface SweepOutcome {
 const DANGLING_SOURCE_MAP = /\n\/\/# sourceMappingURL=\S+\s*$/
 
 /**
- * Name one JavaScript entry for the debugger: append the `sourceURL` magic
- * comment V8 stacks and DevTools read, so the entry shows under its
- * repository path instead of as an anonymous VM script (worker `new Function`
- * bodies) or blob entry (page bundles). A trailing `sourceMappingURL` comment
- * is stripped first — its `.map` never ships, and once the script has a name
- * the debugger would resolve the reference against it and report a load
- * failure per script. Only the final line is touched, so every other line
- * keeps its number; evaluation cost stays at pack time, where the names are
- * already deterministic.
+ * Name packed scripts by repository path for debugger stacks. Strip the trailing map reference because
+ * maps do not ship. Preserve every other line number.
  * @param bytes - Entry body as the image would otherwise hold it.
  * @param name - Debugger name for the entry.
  * @param decoder - Shared UTF-8 decoder.
@@ -562,6 +576,72 @@ function materialize(
   return { files, packages, missing }
 }
 
+/**
+ * One relative string literal. The minifier may print it with any quote,
+ * including a template without substitutions.
+ */
+const RELATIVE_LITERAL = /(["'`])\.\/([^"'`]+)\1/g
+
+/**
+ * Request form the dynamic Client build emits for a package-local chunk: a
+ * literal `require.async("./client.<name>.js")`, served by the Host on demand,
+ * optionally followed by `{ deps: ["./client.<name>.js", …] }`, a prefetch hint
+ * naming the other chunks the request downloads in parallel. Only names that
+ * match `CLIENT_CHUNK_FILE` are chunk requests.
+ */
+const CHUNK_REQUEST = new RegExp(String.raw`\brequire\.async\(\s*${RELATIVE_LITERAL.source}\s*(?:,\s*\{\s*deps\s*:\s*\[([^\]]*)\]\s*\}\s*)?\)`, 'g')
+
+/**
+ * Image paths every materialized package's `./client` export names, under any
+ * condition: those load eagerly, so a chunk request never makes them lazy.
+ * @param files - Image entries.
+ * @param packages - Materialized package names.
+ * @returns Eager Client entry paths.
+ */
+function clientEntriesOf(files: ImageFiles, packages: Iterable<string>): Set<string> {
+  const decoder = new TextDecoder()
+  const entries = new Set<string>()
+  const collect = (name: string, target: unknown): void => {
+    if (typeof target === 'string') entries.add(`node_modules/${name}/${target.replace(/^\.\//, '')}`)
+    else if (typeof target === 'object' && target !== null) for (const value of Object.values(target)) collect(name, value)
+  }
+  for (const name of packages) {
+    const bytes = files[`node_modules/${name}/package.json`]
+    if (bytes === undefined) continue
+    const manifest = JSON.parse(decoder.decode(bytes)) as { exports?: Record<string, unknown> }
+    collect(name, manifest.exports?.['./client'])
+  }
+  return entries
+}
+
+/**
+ * Page chunks requested only through `require.async` or its prefetch hints, in path order.
+ * @param files - Image entries after the sweep.
+ * @param eager - Eager Client entry paths, never lazy.
+ * @returns Image paths to move into lazy archives.
+ * @throws When a page asset requests a chunk its package does not publish.
+ */
+function lazyChunksOf(files: ImageFiles, eager: ReadonlySet<string>): string[] {
+  const decoder = new TextDecoder()
+  const lazy = new Set<string>()
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!pageAsset(name)) continue
+    const directory = name.slice(0, name.lastIndexOf('/'))
+    for (const match of decoder.decode(bytes).matchAll(CHUNK_REQUEST)) {
+      const hinted = [...(match[3] ?? '').matchAll(RELATIVE_LITERAL)].map(literal => literal[2] as string)
+      for (const chunk of [match[2] as string, ...hinted]) {
+        if (!CLIENT_CHUNK_FILE.test(chunk)) continue
+        const target = `${directory}/${chunk}`
+        if (files[target] === undefined) {
+          throw new Error(`vfs image: ${name} requests chunk "./${chunk}", which the package does not publish`)
+        }
+        if (!eager.has(target)) lazy.add(target)
+      }
+    }
+  }
+  return [...lazy].sort()
+}
+
 /** Gzip header byte that records the packing platform; RFC 1952 §2.3.1 spells 255 "unknown". */
 const GZIP_OS_UNKNOWN = 255
 
@@ -569,15 +649,8 @@ const GZIP_OS_UNKNOWN = 255
 const GZIP_OS_OFFSET = 9
 
 /**
- * Compress the archive into one gzip member the same tree always produces
- * byte for byte.
- *
- * Two header fields would otherwise carry build facts: zlib writes no
- * modification time and no original file name for a buffer (`gzipSync` is handed
- * neither), and it fills the operating-system byte from the platform it was built
- * for, which would make the same tree pack differently on Linux and macOS. That
- * byte is overwritten with "unknown" — every gzip reader ignores it, and the
- * artifact stops depending on where it was packed.
+ * Fix the gzip OS byte to unknown so identical archives pack identically across platforms. Buffer
+ * compression already omits filenames and modification times.
  * @param archive - the ustar archive.
  * @returns the compressed image bytes.
  */
@@ -593,11 +666,14 @@ function compressImage(archive: Uint8Array): Uint8Array {
  * The manifest's claim is all-or-nothing: it names the one contract every packed body
  * was emitted against. A module the transform cannot express therefore fails the pack
  * rather than downgrading the image, because a mostly-transformed image boots into
- * errors far from their cause.
- * @param options - Composition, package index, and paths.
- * @returns The compressed image plus what went into it.
+ * errors far from their cause. Page chunks requested through `require.async` leave
+ * the base image for deterministic archives named by their content digest, which the manifest registers.
+ * @param options - Roster, installation, package index, and paths.
+ * @returns The compressed image, its lazy archives, and what went into them.
  * @throws When a config tree or workspace directory named in the options is missing,
- * because a silently thinner image fails much later and much less clearly.
+ * because a silently thinner image fails much later and much less clearly; when the
+ * installation is also a materialized package; or when a page asset requests a chunk
+ * its package does not publish.
  */
 export function packVfsImage(options: PackOptions): PackResult {
   const root = options.root ?? DEFAULT_ROOT
@@ -610,12 +686,24 @@ export function packVfsImage(options: PackOptions): PackResult {
   }
 
   const roster = [...new Set([
-    ...rosterOf(options.config),
+    ...options.roster,
     ...configTrees.filter(tree => tree.scanRoster === true).flatMap(tree => treeRosterOf(tree.directory)),
   ])]
   const { files, packages, missing } = materialize(roster, options)
+  const installation = options.installation
+  if (installation !== undefined) {
+    if (packages.has(installation.name)) {
+      throw new Error(`vfs image: installation ${installation.name} is also materialized; its manifest must enter the image alone`)
+    }
+    files[`node_modules/${installation.name}/package.json`] = readFileSync(installation.manifest)
+  }
+  if (options.homePatch !== undefined && options.homePatch.length > 0) {
+    files[HOME_PATCH_PATH] = encoder.encode(stringifyEntryYaml(options.homePatch))
+  }
+  if (options.profilePatch !== undefined && options.profilePatch.length > 0) {
+    files[profilePatchPath(options.profile)] = encoder.encode(stringifyEntryYaml(options.profilePatch))
+  }
 
-  files[CONFIG_PATH] = encoder.encode(options.config)
   for (const tree of configTrees) collectTree(tree.directory, files, tree.mount, relativePath => !excluded(relativePath))
 
   const executables = dropExecutables(files)
@@ -623,14 +711,29 @@ export function packVfsImage(options: PackOptions): PackResult {
   const { swept, transform, javascriptEntries, droppedJavascriptEntries, unresolvedExternalRequests } =
     sweepImage(files, options, rootPackages, root)
 
-  swept[MANIFEST_PATH] = encoder.encode(`${JSON.stringify({
+  const lazyArchives: PackedLazyArchive[] = []
+  const lazy: ImageLazyArchive[] = []
+  for (const path of lazyChunksOf(swept, clientEntriesOf(swept, packages.keys()))) {
+    const bytes = swept[path] as Uint8Array
+    // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- the image is a plain path map
+    delete swept[path]
+    const image = compressImage(packTar({ [path]: bytes }))
+    const name = `${IMAGE_LAZY_DIRECTORY}/${createHash('sha256').update(image).digest('hex')}.tar.gz`
+    lazyArchives.push({ name, image, files: [path] })
+    lazy.push({ archive: name, files: [{ path, size: bytes.byteLength }] })
+  }
+
+  const manifest: ImageManifest = {
     root,
     profile: options.profile,
-    [CONTRACT_FIELD]: WRAPPER_CONTRACT,
-    javascriptEntries,
+    ...installation === undefined ? {} : { installation: installation.name },
+    lowered: WRAPPER_CONTRACT,
+    javascriptEntries: javascriptEntries - lazy.length,
     visitedEntries: transform.visited,
     rewrittenEntries: transform.rewritten,
-  }, null, 2)}\n`)
+    lazy,
+  }
+  swept[MANIFEST_PATH] = encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`)
 
   for (const directory of options.emptyDirectories ?? IMAGE_EMPTY_DIRECTORIES) {
     swept[directory] = new Uint8Array(0)
@@ -639,13 +742,14 @@ export function packVfsImage(options: PackOptions): PackResult {
   return {
     image: compressImage(packTar(swept)),
     files: swept,
+    lazyArchives,
     packages,
     workspacePackages: [...packages.keys()].filter(name => options.workspaces.has(name)).length,
     roster,
     missing,
     executables,
     pageBundles: Object.keys(swept).filter(name => pageAsset(name)),
-    javascriptEntries,
+    javascriptEntries: manifest.javascriptEntries,
     droppedJavascriptEntries,
     unresolvedExternalRequests,
     transform,

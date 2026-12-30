@@ -1,0 +1,7 @@
+# Cancels the ptc-cancel program running in the scoped REPL.
+- insert:
+    - id: ptc-runtime
+      name: '@deepseek-ai/dsh-ptc-runtime-node'
+      config: {}
+    - id: ptc-cancel-fixture
+      name: './cancel.mjs'

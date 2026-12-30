@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Host",
+    "description": "Agrega como espacio de trabajo una carpeta de un host registrado, de modo que sus sesiones ejecuten allí las llamadas a herramientas.",
+    "detail": "docs/DETAIL.md"
+  }
+}

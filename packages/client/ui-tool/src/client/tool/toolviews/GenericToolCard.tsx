@@ -1,15 +1,16 @@
+import type { ContextMenuTriggerProps } from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type { ReactNode } from 'react'
 import {
   IconApiOutlineRegular, IconBrowseOutlineRegular, IconCodeOutlineRegular, IconEditOutlineRegular, IconSearchOutlineRegular,
   IconSparkleRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ToolCallOwnerProps, ToolTreeProps } from '../../contract/slots.ts'
 import { readCardModel } from '../models/read-card-model.ts'
 import { diffCardModel } from '../models/diff-card-model.ts'
 import { searchCardModel } from '../models/search-card-model.ts'
 import { terminalCardModel, terminalFailed } from '../models/terminal-card-model.ts'
 import { webCardModel } from '../models/web-card-model.ts'
-import { toolRowModel, type ToolRowVariant } from '../models/tool-call-model.ts'
+import { formatResultImage, toolRowModel, type ToolRowVariant } from '../models/tool-call-model.ts'
 import { localizeAutoReviewDenial } from '../models/auto-review-denial.ts'
 import { ToolRow } from '../components/ToolRow.tsx'
 
@@ -27,11 +28,15 @@ const VARIANT_ICONS: Record<ToolRowVariant, ReactNode> = {
 /** Card props: the owner payload plus the render site's locale seat (plain prop). */
 export type GenericToolCardProps = ToolCallOwnerProps & {
   t: ToolTreeProps['t']
+  /** Bind the recorded file to the original Session. */
+  getFileTriggerProps: (path: string) => ContextMenuTriggerProps
 }
 
 /** @param props - current tool stage and locale. @returns its preparation or dispatched card. */
-export function GenericToolCard({ toolName, block, cwd, home, openFile, inspect, useDisclosure, t }: GenericToolCardProps) {
-  const model = toolRowModel(toolName, block, cwd, home)
+export function GenericToolCard({
+  toolName, block, cwd, home, openFile, getFileTriggerProps, inspect, useDisclosure, t,
+}: GenericToolCardProps) {
+  const model = toolRowModel(toolName, block, cwd, home, image => formatResultImage(image, t))
   const autoReview = model.autoReviewDenial === null
     ? null
     : localizeAutoReviewDenial(model.autoReviewDenial, t)
@@ -42,12 +47,12 @@ export function GenericToolCard({ toolName, block, cwd, home, openFile, inspect,
   const web = webCardModel(block)
   // A failing exit status is the terminal card's own error signal (the call
   // itself settles isError:false), surfaced through the row's error summary.
-  const state = model.state === 'ok' && terminal !== null && terminalFailed(terminal)
-    ? 'error'
-    : model.state
+  const ownState = model.state === 'ok' && terminal !== null && terminalFailed(terminal) ? 'error' : model.state
+  const state = autoReview === null ? ownState : autoReview.state
   const singleFile = model.filePath !== undefined
   return (
     <ToolRow
+      fileContextMenuProps={model.filePath === undefined ? undefined : getFileTriggerProps(model.filePath)}
       useDisclosure={useDisclosure}
       t={t}
       variant={model.variant}
@@ -60,7 +65,8 @@ export function GenericToolCard({ toolName, block, cwd, home, openFile, inspect,
       // single-file AND carries a card, so the card expands under the path link.
       bodyRaw={singleFile || autoReview !== null ? null : model.bodyRaw}
       output={autoReview?.output ?? model.output}
-      errorSummary={autoReview?.summary ?? model.errorSummary}
+      // A call Auto mode kept from running keeps its ordinary summary; the reason is the expanded output.
+      errorSummary={autoReview === null ? model.errorSummary : null}
       terminal={terminal}
       diff={diff}
       read={read}

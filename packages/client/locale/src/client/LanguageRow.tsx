@@ -4,9 +4,9 @@
  * menu. Registered by this package — the locale feature owns its own
  * settings surface.
  */
-import { useState } from 'react'
-import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
-import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useCallback, useState } from 'react'
+import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { createLanguageRowStore } from './settings-store.ts'
 import css from './LanguageRow.module.css'
@@ -32,6 +32,11 @@ export function LanguageRow({ t, setLocale, useStore }: LanguageRowComponentProp
   const options = useStore(s => s.options)
   const [open, setOpen] = useState(false)
   const activeLabel = options.find(o => o.id === active)?.label ?? active
+  const closeMenu = useCallback(() => { setOpen(false) }, [])
+  const selectLocale = useCallback((id: string) => {
+    setLocale(id)
+    setOpen(false)
+  }, [setLocale])
 
   return (
     <div className={css.row}>
@@ -40,13 +45,10 @@ export function LanguageRow({ t, setLocale, useStore }: LanguageRowComponentProp
       </div>
       <Menu
         open={open}
-        onClose={() => { setOpen(false) }}
+        onClose={closeMenu}
         items={options.map(o => ({ id: o.id, label: o.label }))}
         selectedId={active}
-        onSelect={(id) => {
-          setLocale(id)
-          setOpen(false)
-        }}
+        onSelect={selectLocale}
         align="end"
         portal
         anchor={(

@@ -12,13 +12,13 @@
 // and harvests session.v3.jsonl; replay/refresh seed it cold and only render.
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import type { Browser, Page } from 'playwright'
+import type { Browser, Locator, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ContextFormed, Message, MessageSource } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage, SessionId } from '@deepseek-ai/dsh-session'
+import { deriveEventMessage, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-api-terminal-controller'
@@ -29,9 +29,10 @@ import {
   launchWebScaffold, parseSeedFixture, realizeSeedFixture, recordFixture, renderSeedFixture, seedSession, watchConsole,
   webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
-import { expandOwningTurnProcess, newEnglishPage, saveFailureShot } from './support.ts'
+import { expandOwningTurnProcess, isOlderSessionEventsRequest, newEnglishPage, pinBrowserClock, pinHostClock, saveFailureShot, WEB_FIXTURE_TIME } from './support.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'fixture': { kind: 'fixture' } & ContextFormed
   }
@@ -41,6 +42,7 @@ type CheckpointSource = Extract<MessageSource, { readonly kind: 'compact-checkpo
 type CheckpointCommandId = NonNullable<CheckpointSource['sourceCommandId']>
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('../../../snapshots/web/seeded-history', import.meta.url))
+const REASONING_EXPECTED_DIR = fileURLToPath(new URL('./expected/seeded-history', import.meta.url))
 const SEED = fileURLToPath(new URL('../../../snapshots/web/seeded-history/session.v3.jsonl', import.meta.url))
 const UI_EXPECTED = fileURLToPath(new URL('../../../snapshots/web/seeded-history/ui.expected.md', import.meta.url))
 const UI_EXPANDED_EXPECTED = fileURLToPath(
@@ -51,13 +53,8 @@ const THINKING_EXPECTED = join(SNAPSHOT_DIR, 'thinking-expanded.expected.md')
 const COMMAND_ROW_EXPECTED = fileURLToPath(new URL('../../../snapshots/web/seeded-history/command-row.expected.md', import.meta.url))
 const FEEDBACK_ROW_EXPECTED = fileURLToPath(new URL('../../../snapshots/web/seeded-history/feedback-row.expected.md', import.meta.url))
 const FILE_PREVIEW_EXPECTED = join(SNAPSHOT_DIR, 'file-preview.expected.md')
-// The pinned-header geometry golden: a pure-CSS, user-visible behavior that
-// changes no DOM and no accessible name, so the aria goldens cannot capture it
-// (docs/testing.md, "when a snapshot test is required", still requires a
-// keyless snapshot). Following composer-draft-scroll's geometry golden, it
-// records platform-independent semantic booleans about the pinned compaction
-// header, no absolute pixels.
-const STICKY_GEOMETRY_EXPECTED = join(SNAPSHOT_DIR, 'sticky-geometry.expected.md')
+const CHECKPOINT_SIDEBAR_EXPECTED = join(SNAPSHOT_DIR, 'checkpoint-sidebar.expected.md')
+const CHECKPOINT_TITLE = 'Context summary'
 const MODE = webSnapshotMode()
 const SEED_ID = 'seeded-history-web-e2e'
 
@@ -169,11 +166,6 @@ function withCompaction(raw: string, meter: TokenMeter): string {
       summary: [{
         type: 'text',
         text: '## Cold resume compact summary\n\n- The exact summary remains available.\n\n'
-          // A fenced code block gives the summary body a sticky-bannered
-          // descendant (CodeBlock pins its banner at z-index 6). The block is
-          // long enough that its banner has room to hold below the pinned
-          // header, which is where its Copy control must stay clickable; the
-          // list makes the body overflow the shrunk viewport.
           + '```ts\nfunction resume(): boolean {\n'
           + Array.from({ length: 26 }, (_, index) => `  const step${index + 1} = read(${index + 1})`).join('\n')
           + '\n  return true\n}\n```\n\n'
@@ -221,6 +213,20 @@ function withCompaction(raw: string, meter: TokenMeter): string {
   return renderSeedFixture(decoded.headerLine, events)
 }
 
+const SUMMARY_PREVIEW = '[data-compaction-preview]'
+
+/** The manual compaction marker; its hidden label names the Sidebar action. */
+function compactionMarker(page: Page): Locator {
+  return page.getByRole('button', { name: /^compact Compacted \d+ history items .*View compaction summary in the sidebar$/ })
+}
+
+/** Close the checkpoint tab when present, leaving the other Sidebar tabs. */
+async function closeCheckpointTab(column: Locator): Promise<void> {
+  const tab = column.locator('[data-dockkit-tab]').filter({ hasText: CHECKPOINT_TITLE })
+  if (await tab.count() > 0) await tab.locator('[data-dockkit-tab-close]').click()
+  await expect.poll(() => tab.count(), { timeout: 5_000 }).toBe(0)
+}
+
 describe('web e2e: seeded history renders through cold resume', () => {
   let scaffold: WebScaffold
   let browser: Browser
@@ -228,8 +234,11 @@ describe('web e2e: seeded history renders through cold resume', () => {
   let tripwire: ReturnType<typeof watchConsole>
   let seededThroughSeq = -1
   let openingWindow: unknown
+  let hostClock: ReturnType<typeof pinHostClock> | undefined
 
   beforeAll(async () => {
+    // Seeded and later command timestamps share the renderer's fixture day across midnight.
+    if (MODE !== 'record') hostClock = pinHostClock()
     // The POSIX terminal fixture stays off Windows; the pinned desktop applies
     // everywhere. The Open In rows carry the document header's file controls,
     // and the SSH marker keeps the application catalog empty so the
@@ -242,12 +251,12 @@ describe('web e2e: seeded history renders through cold resume', () => {
       openInAppEnvironment: createLaunchEnvironmentSnapshot([{ source: 'process', values: { SSH_CONNECTION: '10.0.0.2 55000 10.0.0.9 22' } }]),
     })
     // Application registrations belong to the host desktop, not to the recorded Session.
-    const controller = scaffold.ctx.get('sessionController')
-    if (controller === undefined) throw new Error('seeded-history requires Session Controller')
-    const nativeQuery: unknown = Reflect.get(controller, 'fileApplications')
+    const desktop = scaffold.ctx.get('desktopFiles')
+    if (desktop === undefined) throw new Error('seeded-history requires desktop file actions')
+    const nativeQuery: unknown = Reflect.get(desktop, 'fileApplications')
     if (typeof nativeQuery !== 'function') throw new Error('seeded-history requires the native file-association adapter')
-    Reflect.set(controller, 'fileApplications', async () => [])
-    scaffold.ctx.effect(() => () => { Reflect.set(controller, 'fileApplications', nativeQuery) }, 'seeded-history: native association fixture')
+    Reflect.set(desktop, 'fileApplications', async () => [])
+    scaffold.ctx.effect(() => () => { Reflect.set(desktop, 'fileApplications', nativeQuery) }, 'seeded-history: native association fixture')
     // Composer recording uses a child workspace; seedSession owns the scaffold root.
     const sessionCwd = MODE === 'record' ? join(scaffold.workspaceCwd, 'workspace') : scaffold.workspaceCwd
     await mkdir(sessionCwd, { recursive: true })
@@ -262,10 +271,11 @@ describe('web e2e: seeded history renders through cold resume', () => {
       if (meter === undefined) throw new Error('seeded-history requires the host token meter')
       const realizedWithCompaction = withCompaction(realizeSeedFixture(scaffold, raw, SEED_ID), meter)
       seededThroughSeq = parseSeedFixture(realizedWithCompaction).events.at(-1)?.seq ?? -1
-      await seedSession(scaffold, realizedWithCompaction, SEED_ID)
+      await seedSession(scaffold, realizedWithCompaction, SEED_ID, undefined, { createdAt: WEB_FIXTURE_TIME })
     }
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
+    if (MODE !== 'record') await pinBrowserClock(page)
     tripwire = watchConsole(page)
     if (MODE !== 'record') {
       // A one-message tail makes this short recording exercise the real Load earlier path.
@@ -293,8 +303,12 @@ describe('web e2e: seeded history renders through cold resume', () => {
   }, 120_000)
 
   afterAll(async () => {
-    await browser?.close()
-    await scaffold?.close()
+    try {
+      await browser?.close()
+      await scaffold?.close()
+    } finally {
+      hostClock?.mockRestore()
+    }
   })
 
   it.skipIf(MODE !== 'record')('records the seed turn live through the composer', async () => {
@@ -316,7 +330,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
     // production Session Controller against the booted real host.
     const controller = new AbortController()
     const stream = scaffold.ctx.sessionController.follow({
-      address: { kind: 'session', sessionId: SessionId(SEED_ID) },
+      address: { kind: 'session', sessionId: brandString<SessionId>(SEED_ID) },
     }, controller.signal)[Symbol.asyncIterator]()
     const first = await stream.next()
     controller.abort()
@@ -355,13 +369,18 @@ describe('web e2e: seeded history renders through cold resume', () => {
     expect(openingWindow).toMatchObject({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
     expect(await page.getByText(PROMPT, { exact: true }).count()).toBe(0)
     const [paging] = await Promise.all([
-      page.waitForRequest('**/api/session/page'),
+      page.waitForRequest(isOlderSessionEventsRequest),
       page.getByRole('button', { name: 'Load earlier', exact: true }).click(),
     ])
     expect(paging.postDataJSON()).toMatchObject({
       payload: { args: { request: { maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } } } },
     })
     await expect.poll(() => page.getByText(PROMPT, { exact: true }).count(), { timeout: 10_000 }).toBe(1)
+    const history = page.locator('[data-chat-history]')
+    await expect.poll(() => history.getAttribute('data-chat-history'), { timeout: 10_000 }).toBe('idle')
+    await expect.poll(() => history.getByRole('button', { name: 'Start of conversation', exact: true }).isDisabled(), {
+      timeout: 10_000,
+    }).toBe(true)
     await expect.poll(() => page.getByText('compact', { exact: true }).count(), { timeout: 10_000 }).toBe(1)
     await expect.poll(() => page.getByText(/^Compacted \d+ history items \(~\d+ tokens\)$/).count(), {
       timeout: 10_000,
@@ -372,8 +391,8 @@ describe('web e2e: seeded history renders through cold resume', () => {
     const processBottom = await process.evaluate(element => element.getBoundingClientRect().bottom)
     const answerTop = await page.getByText('DONE', { exact: true }).evaluate(element =>
       element.getBoundingClientRect().top)
-    // Collapsed control row keeps its own 8px margin plus the 8px flow gap.
-    expect(answerTop).toBe(processBottom + 16)
+    // Hidden process rows separate the folded control from the answer, so it keeps the 12px reply gap.
+    expect(answerTop).toBe(processBottom + 12)
     expect(await page.getByText('Context compacted', { exact: true }).count()).toBe(0)
     // Tool cards render from logged tool/call + tool/result alone (views are
     // host-recomputed per page; the generic card is the documented default).
@@ -385,10 +404,10 @@ describe('web e2e: seeded history renders through cold resume', () => {
     expect(await page.getByText(PROMPT, { exact: true }).count()).toBe(1)
 
     await expect.poll(
-      () => scaffold.ctx.agents.get(SessionId(SEED_ID)) !== undefined,
+      () => scaffold.ctx.agents.get(brandString<SessionId>(SEED_ID)) !== undefined,
       { timeout: 10_000 },
     ).toBe(true)
-    const agent = scaffold.ctx.agents.get(SessionId(SEED_ID))
+    const agent = scaffold.ctx.agents.get(brandString<SessionId>(SEED_ID))
     if (agent === undefined) throw new Error('seeded session did not attach an agent')
     const injected = agent.session.append('user/message', createUserMessage({
       content: [{
@@ -414,7 +433,10 @@ describe('web e2e: seeded history renders through cold resume', () => {
     await scaffold.ctx.sessions.flush(agent.session)
     expect(agent.session.snapshotEvents()).toContainEqual(injected)
     await waitForContextInClient(page, injected.seq)
-    expect(await page.locator('[data-chat-flow-kind="context"]').count()).toBe(0)
+    const contextRows = page.locator('[data-chat-flow-kind="context"]')
+    await expect.poll(() => contextRows.count()).toBe(1)
+    expect(await contextRows.getByRole('button', { name: /^Context injection/ }).getAttribute('aria-expanded')).toBe('false')
+    expect(await contextRows.locator('[data-context-injection-body]').count()).toBe(0)
   }, 60_000)
 
   it.skipIf(MODE === 'record')('matches the historical conversation aria golden', async () => {
@@ -470,15 +492,26 @@ describe('web e2e: seeded history renders through cold resume', () => {
     }
   })
 
-  it.skipIf(MODE === 'record')('omits ordinary instructions from Chat while retaining their logged content', async () => {
-    const session = scaffold.ctx.sessions.get(SessionId(SEED_ID))
+  it.skipIf(MODE === 'record')('shows ordinary instructions as one collapsed Context row that expands to their logged content', async () => {
+    const session = scaffold.ctx.sessions.get(brandString<SessionId>(SEED_ID))
     if (session === undefined) throw new Error('seeded session is unavailable')
     const instructions = session.snapshotEvents().filter(event => event.type === 'user/message'
       && event.data.source.kind === 'agent-instructions')
     expect(instructions).toHaveLength(1)
     expect(instructions[0]?.data).toMatchObject({ source: { form: 'instructions', changes: [{ path: 'AGENTS.md' }] } })
     expect(JSON.stringify(instructions[0]?.data)).toContain('Instruction 24: preserve the logged context contract.')
-    expect(await page.locator('[data-chat-flow-kind="context"], [data-context-injection-body]').count()).toBe(0)
+    const row = page.locator('[data-chat-flow-kind="context"]')
+    expect(await row.count()).toBe(1)
+    const disclosure = row.getByRole('button', { name: /^Context injection/ })
+    expect(await disclosure.getAttribute('aria-expanded')).toBe('false')
+    await disclosure.click()
+    try {
+      await expect.poll(() => row.locator('[data-context-injection-body]').textContent())
+        .toContain('Instruction 24: preserve the logged context contract.')
+    } finally {
+      await disclosure.click()
+    }
+    await expect.poll(() => row.locator('[data-context-injection-body]').count()).toBe(0)
   })
 
   it.skipIf(MODE === 'record')('restores the active turn rail mark across Chat and Trajectory', async () => {
@@ -522,7 +555,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
       const absolutePath = join(scaffold.workspaceCwd, 'a.txt')
       await expect.poll(() => path.textContent()).toBe(absolutePath)
       expect(await path.getAttribute('title')).toBe(absolutePath)
-      await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('alpha\n')
+      await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('alpha')
       await column.getByRole('button', { name: 'Show file location', exact: true }).waitFor({ timeout: 5_000 })
       await expect.poll(() => column.locator('[data-open-path-open]').isEnabled()).toBe(true)
       const preview = await captureStableAria(page, '[data-textpreview-state="text"]', scaffold.workspaceCwd)
@@ -538,193 +571,41 @@ describe('web e2e: seeded history renders through cold resume', () => {
     }
   })
 
-  it.skipIf(MODE === 'record')('expands the cold-resumed compact summary and pins its header while scrolling', async () => {
+  it.skipIf(MODE === 'record')('opens the compaction checkpoint in a content tab without expanding Chat', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-compaction'))
-    const marker = page.getByRole('button', { name: /compact Compacted \d+ history items/ })
+    const marker = compactionMarker(page)
     await marker.waitFor({ timeout: 10_000 })
-    expect(await marker.getAttribute('aria-expanded')).toBe('false')
-    // Collapsed, the marker is not pinned: the sticky rule's `:has()` gate
-    // needs the body sibling, which only exists while open. jsdom computes no
-    // sticky layout, so this real-browser layer proves the CSS resolves.
-    const collapsedPosition = await marker.evaluate(element => getComputedStyle(element).position)
-    expect(collapsedPosition).not.toBe('sticky')
-    const originalViewport = page.viewportSize() ?? { width: 1680, height: 1000 }
-    // Captured so a failure in the cleanup below cannot replace the assertion
-    // that actually failed.
-    let bodyError: unknown
+    expect(await marker.getAttribute('aria-expanded')).toBeNull()
+    const frame = page.locator('[style*="grid-template-columns"]').first()
+    expect(await frame.getAttribute('data-rightbar-collapsed')).toBe('true')
+    const column = page.locator('[data-rightbar-col]')
+    const preview = column.locator(SUMMARY_PREVIEW)
     try {
       await marker.click()
-      await expect.poll(() => marker.getAttribute('aria-expanded'), { timeout: 5_000 }).toBe('true')
-      await expect.poll(() => page.getByRole('heading', { name: 'Cold resume compact summary' }).count(), {
-        timeout: 5_000,
-      }).toBe(1)
-      expect(await page.getByText('The exact summary remains available.', { exact: false }).count()).toBeGreaterThan(0)
-      // Open, the toggle pins to the scroll container's top.
-      const openStyle = await marker.evaluate((element) => {
-        const style = getComputedStyle(element)
-        return { position: style.position, top: style.top, zIndex: Number.parseInt(style.zIndex, 10) }
-      })
-      expect(openStyle.position).toBe('sticky')
-      expect(openStyle.top).toBe('0px')
-      // The summary body carries a fenced code block whose own banner pins at
-      // z-index 6; the toggle must outrank it, or a code-block summary would
-      // re-bury the toggle. Sample the banner inside THIS summary body, not a
-      // code block elsewhere on the page.
-      const bannerZ = await page.locator('[class*="compactionBody"] [class*="bannerWrap"]').first().evaluate(
-        element => Number.parseInt(getComputedStyle(element).zIndex, 10),
-      )
-      expect(openStyle.zIndex).toBeGreaterThan(bannerZ)
-      // Hovering the open toggle must keep an OPAQUE fill: the default hover
-      // token is translucent and would let the scrolling prose bleed through
-      // the moment the pointer lands to collapse it. The alpha token, if
-      // present, is the fourth comma value (`rgba(r, g, b, a)`) or the value
-      // after `/` in the space form; three channels mean opaque. A color that
-      // parses to neither returns -1, which fails loud instead of passing as
-      // opaque.
-      await marker.hover()
-      const hoverAlpha = await marker.evaluate((element) => {
-        const bg = getComputedStyle(element).backgroundColor
-        const inner = /^rgba?\((.+)\)$/.exec(bg.trim())?.[1]
-        if (inner === undefined) return -1
-        const slashAlpha = inner.split('/')[1]
-        if (slashAlpha !== undefined) return Number.parseFloat(slashAlpha)
-        const channels = inner.split(/[\s,]+/).filter(token => token.length > 0)
-        const commaAlpha = channels[3]
-        if (commaAlpha !== undefined) return Number.parseFloat(commaAlpha)
-        if (channels.length === 3) return 1
-        return -1
-      })
-      expect(hoverAlpha).toBe(1)
-      // Scroll so the summary's code banner reaches its own stuck position.
-      // The banner's sticky offset holds it below the pinned header's band, so
-      // the point this case samples is the banner's Copy control: the header
-      // must not cover it. Shrinking the viewport first forces overflow
-      // regardless of summary length.
-      await page.setViewportSize({ width: originalViewport.width, height: 360 })
-      const geom = await marker.evaluate((button) => {
-        const container = button.closest('[data-conversation-scroll]') as HTMLElement
-        const banner = container.querySelector('[class*="compactionBody"] [class*="bannerWrap"]') as HTMLElement
-        const copy = banner.querySelector('button') as HTMLElement
-        // Both the toggle and the code banner are sticky, so a rect taken while
-        // either is stuck reports the stuck position rather than its content
-        // offset. Measure both unstuck, so the target below does not depend on
-        // where the scrollport happened to be when this case started.
-        const markerInline = button.style.position
-        const bannerInline = banner.style.position
-        const bannerTopInline = banner.style.top
-        button.style.position = 'static'
-        banner.style.position = 'static'
-        banner.style.top = 'auto'
-        const containerTop = container.getBoundingClientRect().top
-        const markerStaticTop = button.getBoundingClientRect().top - containerTop + container.scrollTop
-        const bannerStaticTop = banner.getBoundingClientRect().top - containerTop + container.scrollTop
-        const headerHeight = button.getBoundingClientRect().height
-        button.style.position = markerInline
-        banner.style.position = bannerInline
-        banner.style.top = bannerTopInline
-        // The banner sticks once its static top passes the band the toggle
-        // occupies. Land the static top 8px above the scrollport top: if the
-        // banner still pinned at top 0, 8px of it would sit under the toggle,
-        // so this position distinguishes the offset from the uncovered case.
-        // The banner must hold at the band's bottom edge, and its Copy control
-        // must stay the topmost element at its own center.
-        container.scrollTop = Math.max(0, bannerStaticTop + 8)
-        const markerRect = button.getBoundingClientRect()
-        const bannerRect = banner.getBoundingClientRect()
-        const copyRect = copy.getBoundingClientRect()
-        const currentContainerTop = container.getBoundingClientRect().top
-        const markerProbe = document.elementFromPoint(
-          markerRect.left + markerRect.width / 2,
-          markerRect.top + markerRect.height / 2,
-        )
-        const copyProbe = document.elementFromPoint(
-          copyRect.left + copyRect.width / 2,
-          copyRect.top + copyRect.height / 2,
-        )
-        return {
-          scrollTop: container.scrollTop,
-          // The header's own content offset now lies above the scrollport top,
-          // so its rect top can equal the scrollport top only through stickiness
-          // — this is the precondition that makes the pinning assertion mean
-          // something.
-          staticAboveViewport: container.scrollTop > markerStaticTop,
-          markerTop: markerRect.top,
-          containerTop: currentContainerTop,
-          bannerTop: bannerRect.top,
-          bannerStuck: Math.abs(bannerRect.top - (currentContainerTop + headerHeight)) <= 1,
-          bannerBelowHeader: bannerRect.top >= markerRect.bottom - 1,
-          markerOwnsCenter: button.contains(markerProbe),
-          copyOwnsCenter: copy.contains(copyProbe),
-        }
-      })
-      expect(geom.scrollTop).toBeGreaterThan(0)
-      expect(geom.staticAboveViewport).toBe(true)
-      expect(Math.abs(geom.markerTop - geom.containerTop)).toBeLessThanOrEqual(1)
-      expect(geom.bannerStuck).toBe(true)
-      expect(geom.bannerBelowHeader).toBe(true)
-      expect(geom.markerOwnsCenter).toBe(true)
-      expect(geom.copyOwnsCenter).toBe(true)
-      // Keyless geometry golden for this user-visible, DOM-invariant CSS
-      // behavior: platform-independent semantic facts, no absolute pixels.
-      // Every line is a value asserted just above, so a regression reddens the
-      // expect first; compareOrRefreshGolden writes the file in refresh mode
-      // and byte-compares it in replay.
-      const stickyGolden = [
-        '# Compaction marker sticky header (pinned over a code-block summary)',
-        '',
-        '## Collapsed',
-        '',
-        `- header is not sticky: ${String(collapsedPosition !== 'sticky')}`,
-        '',
-        '## Open, pinned at the scroll container top',
-        '',
-        `- header position is sticky: ${String(openStyle.position === 'sticky')}`,
-        `- header pins to the top edge: ${String(openStyle.top === '0px')}`,
-        `- header outranks the summary code-block banner: ${String(openStyle.zIndex > bannerZ)}`,
-        `- hover fill stays fully opaque: ${String(hoverAlpha === 1)}`,
-        '',
-        '## Scrolled so the summary code banner reaches its sticky offset',
-        '',
-        `- container is scrolled off its top: ${String(geom.scrollTop > 0)}`,
-        `- header's static position sits above the scrollport: ${String(geom.staticAboveViewport)}`,
-        `- header holds at the scrollport top: ${String(Math.abs(geom.markerTop - geom.containerTop) <= 1)}`,
-        `- header owns the center point (toggle stays clickable): ${String(geom.markerOwnsCenter)}`,
-        `- summary code banner holds below the header band: ${String(geom.bannerStuck)}`,
-        `- summary code banner stays clear of the header: ${String(geom.bannerBelowHeader)}`,
-        `- banner Copy control owns its own center: ${String(geom.copyOwnsCenter)}`,
-      ].join('\n').trimEnd()
-      await compareOrRefreshGolden(STICKY_GEOMETRY_EXPECTED, stickyGolden, MODE)
-    } catch (error) {
-      bodyError = error
+      await preview.locator('[data-document-markdown]').waitFor({ state: 'visible', timeout: 10_000 })
+      await marker.click()
+      await expect.poll(() => marker.isEnabled()).toBe(true)
+      expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['a.txt', CHECKPOINT_TITLE])
+      await expect.poll(() => preview.locator('[data-document-markdown]').textContent())
+        .toContain('Cold resume compact summary')
+      // The checkpoint opens beside the transcript; Chat neither expands the
+      // marker nor shows the replacement text or the backend summary inline.
+      const transcript = page.locator('[data-conversation-scroll]')
+      expect(await transcript.getByText('Model-only compact checkpoint.', { exact: false }).count()).toBe(0)
+      expect(await transcript.getByRole('heading', { name: 'Cold resume compact summary' }).count()).toBe(0)
+      expect(await marker.getAttribute('aria-expanded')).toBeNull()
+      await compareOrRefreshGolden(CHECKPOINT_SIDEBAR_EXPECTED,
+        await captureStableAria(page, SUMMARY_PREVIEW, scaffold.workspaceCwd), MODE)
+    } finally {
+      // Later cases share this page and require only the file tab, with the Sidebar closed.
+      await closeCheckpointTab(column)
+      if (await frame.getAttribute('data-rightbar-collapsed') !== 'true') {
+        await column.locator('[data-sidebar-right-toggle]').click()
+        await expect.poll(() => frame.getAttribute('data-rightbar-collapsed'), { timeout: 5_000 }).toBe('true')
+      }
+      await page.getByRole('button', { name: 'Open right sidebar', exact: true }).waitFor({ state: 'visible' })
+      await page.getByRole('navigation', { name: 'Turn navigation', exact: true }).waitFor()
     }
-    // Restore the shared page state whether or not the body failed. Order
-    // matters: collapse the marker, restore the viewport, then re-enter
-    // follow-bottom. The control is what clears the off-floor ownership a
-    // programmatic `scrollTop` assignment leaves in ChatView's reader-movement
-    // ledger, so click it when it is there. It appears only after that ledger
-    // settles (`scrollend` or the sampling interval), and it never renders at
-    // all when the collapse's shrink clamp already re-entered follow, so the
-    // assertion is the restored state — no control, and the scrollport on its
-    // floor — rather than the control's presence.
-    try {
-      if (await marker.getAttribute('aria-expanded') === 'true') await marker.click()
-      await expect.poll(() => marker.getAttribute('aria-expanded'), { timeout: 5_000 }).toBe('false')
-      await page.setViewportSize(originalViewport)
-      const scrollport = page.locator('[data-conversation-scroll]')
-      const backToBottom = page.getByRole('button', { name: 'Back to bottom', exact: true })
-      await expect.poll(async () => {
-        if (await backToBottom.count() > 0) await backToBottom.click()
-        const atFloor = await scrollport.evaluate((host: HTMLElement) =>
-          Math.abs(host.scrollHeight - host.clientHeight - host.scrollTop) <= 1)
-        return await backToBottom.count() === 0 && atFloor
-      }, { timeout: 15_000 }).toBe(true)
-    } catch (cleanupError) {
-      // The body's own assertion is the diagnosis; a cleanup failure would
-      // replace it, and the state it failed to restore shows up in the next
-      // case's golden.
-      if (bodyError === undefined) throw cleanupError
-    }
-    if (bodyError !== undefined) throw bodyError
   })
 
   it.skipIf(MODE === 'record')('an Access-chip switch persists its command without adding a Chat row', async () => {
@@ -735,7 +616,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
     await expect.poll(() => access.isEnabled(), { timeout: 10_000 }).toBe(true)
     const row = page.locator('[data-variant="others"]').filter({ hasText: 'preset read-only' })
     expect(await row.count()).toBe(0)
-    const agent = scaffold.ctx.agents.get(SessionId(SEED_ID))
+    const agent = scaffold.ctx.agents.get(brandString<SessionId>(SEED_ID))
     if (agent === undefined) throw new Error('seeded session did not attach an agent')
     const events = agent.session.snapshotEvents()
     const run = events.findLast(event => event.type === 'command/run' && event.data.name === 'permission')
@@ -764,7 +645,7 @@ describe('web e2e: seeded history renders through cold resume', () => {
       await disclosure.click()
       await expect.poll(() => disclosure.getAttribute('aria-expanded')).toBe('true')
 
-      const agent = scaffold.ctx.agents.get(SessionId(SEED_ID))
+      const agent = scaffold.ctx.agents.get(brandString<SessionId>(SEED_ID))
       if (agent === undefined) throw new Error('seeded session did not attach an agent')
       const done = agent.session.snapshotEvents().filter(event => event.type === 'command/done').at(-1)
       if (done?.type !== 'command/done') throw new Error('feedback command did not settle')
@@ -788,9 +669,11 @@ describe('web e2e: seeded history renders through cold resume', () => {
     }
   }, 60_000)
 
-  it.skipIf(MODE === 'record')('keeps short injected context out of Chat without dropping the event', async () => {
-    const agent = scaffold.ctx.agents.get(SessionId(SEED_ID))
+  it.skipIf(MODE === 'record')('shows short injected context as a collapsed Context row without dropping the event', async () => {
+    const agent = scaffold.ctx.agents.get(brandString<SessionId>(SEED_ID))
     if (agent === undefined) throw new Error('seeded session did not attach an agent')
+    const contextRows = page.locator('[data-chat-flow-kind="context"]')
+    const before = await contextRows.count()
     const injected = agent.session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'Short injected context.' }],
       source: { kind: 'fixture' },
@@ -799,33 +682,66 @@ describe('web e2e: seeded history renders through cold resume', () => {
     await scaffold.ctx.sessions.flush(agent.session)
     expect(agent.session.snapshotEvents()).toContainEqual(injected)
     await waitForContextInClient(page, injected.seq)
-    expect(await page.locator('[data-chat-flow-kind="context"]').count()).toBe(0)
-    expect(await page.getByText('Short injected context.', { exact: true }).count()).toBe(0)
+    await expect.poll(() => contextRows.count()).toBe(before + 1)
+    const row = contextRows.last()
+    const disclosure = row.getByRole('button', { name: /^Context injection/ })
+    expect(await disclosure.getAttribute('aria-expanded')).toBe('false')
+    await disclosure.click()
+    try {
+      await expect.poll(() => row.locator('[data-context-injection-body]').getByText('Short injected context.', { exact: true }).count()).toBe(1)
+    } finally {
+      await disclosure.click()
+    }
   })
 
   it.skipIf(MODE === 'record')('restores the recorded file preview in its original tab after page reload', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-sidebar-reload'))
     await page.getByRole('button', { name: 'Open right sidebar', exact: true }).click()
     const column = page.locator('[data-rightbar-col]')
-    await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('alpha\n')
+    await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('alpha')
     const tabId = await column.locator('[data-dockkit-tab]').getAttribute('data-dockkit-tab')
     await column.locator('[data-open-path-open]').waitFor({ timeout: 5_000 })
     const preview = await captureStableAria(page, '[data-textpreview-state="text"]', scaffold.workspaceCwd)
     const warningStart = tripwire.warnings.length
     await page.reload({ waitUntil: 'load' })
     acknowledgeReloadConnectionLoss(tripwire, warningStart)
-    await expect.poll(() => column.locator('[data-textpreview-line="1"]').textContent()).toBe('alpha\n')
+    await expect.poll(() => column.locator('[data-code-viewer] .cm-line').first().textContent()).toBe('alpha')
     expect(await column.locator('[data-dockkit-tab]').getAttribute('data-dockkit-tab')).toBe(tabId)
     await column.locator('[data-open-path-open]').waitFor({ timeout: 5_000 })
     const restoredPreview = await captureStableAria(page, '[data-textpreview-state="text"]', scaffold.workspaceCwd)
     expect(restoredPreview).toBe(preview)
   })
 
+  it.skipIf(MODE === 'record')('restores the file tab and reopens the summary from its chat row after reload', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-compaction-reload'))
+    // Runs after the cases that capture Chat goldens: reloading resets their
+    // expanded rows. The previous case left the Sidebar open on the file tab.
+    const column = page.locator('[data-rightbar-col]')
+    const rendered = column.locator(`${SUMMARY_PREVIEW} [data-document-markdown]`)
+    try {
+      await compactionMarker(page).click()
+      await rendered.waitFor({ state: 'visible', timeout: 10_000 })
+      const before = await captureStableAria(page, SUMMARY_PREVIEW, scaffold.workspaceCwd)
+      const warningStart = tripwire.warnings.length
+      await page.reload({ waitUntil: 'load' })
+      acknowledgeReloadConnectionLoss(tripwire, warningStart)
+      await column.locator('[data-code-viewer] .cm-line').first().waitFor()
+      expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['a.txt'])
+      expect(await rendered.count()).toBe(0)
+      await compactionMarker(page).click()
+      await rendered.waitFor({ state: 'visible', timeout: 15_000 })
+      expect(await column.locator('[data-dockkit-tab-title]').allTextContents()).toEqual(['a.txt', CHECKPOINT_TITLE])
+      expect(await captureStableAria(page, SUMMARY_PREVIEW, scaffold.workspaceCwd)).toBe(before)
+    } finally {
+      await closeCheckpointTab(column)
+    }
+  })
+
   it.skipIf(MODE === 'record' || process.platform === 'win32')('offers explicit terminal replacement after restoring the recorded Session', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-terminal-unavailable'))
     await page.locator('[data-dockkit-add-tab]').click()
     await page.locator('[data-sidebar-right-guide-entry="terminal"]').getByRole('button', { name: /^New terminal/u }).click()
-    const sessionId = SessionId(SEED_ID)
+    const sessionId = brandString<SessionId>(SEED_ID)
     const terminals = () => scaffold.ctx.terminalController.list(sessionId)
     await expect.poll(() => terminals().length).toBe(1)
     const previous = terminals()[0]!.id
@@ -844,7 +760,123 @@ describe('web e2e: seeded history renders through cold resume', () => {
     await expect.poll(() => terminals().length).toBe(1)
     expect(terminals()[0]!.id).not.toBe(previous)
     await terminal.getByRole('status').waitFor({ state: 'hidden' })
-    await terminal.getByRole('textbox', { name: 'Terminal', exact: true }).waitFor()
+    await terminal.locator('.xterm-screen').waitFor({ state: 'visible' })
+    // xterm's input proxy can remain zero-sized until its cursor moves.
+    await terminal.getByRole('textbox', { name: 'Terminal', exact: true }).waitFor({ state: 'attached' })
+  })
+
+  it.skipIf(MODE === 'record')('omits blank reasoning rows around recorded text in an appended fixture turn', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-blank-reasoning'))
+    const session = scaffold.ctx.sessions.get(brandString<SessionId>(SEED_ID))
+    if (session === undefined) throw new Error('seeded session is unavailable')
+    const events = session.snapshotEvents()
+    const recorded = events.flatMap(event => event.type === 'assistant/message' ? event.data.message.content : [])
+      .find(block => block.type === 'reasoning' && block.text.trim() !== '')
+    if (recorded?.type !== 'reasoning') throw new Error('seeded history requires recorded reasoning text')
+    const previousEnd = events.findLast(event => event.type === 'turn/end')
+    if (previousEnd?.type !== 'turn/end') throw new Error('seeded history requires a closed turn')
+    const turn = previousEnd.data.turn + 1
+    const answer = 'BLANK_REASONING_FIXTURE_DONE'
+    // The blank blocks are a test condition around authentic recorded text, not model output.
+    session.append('turn/start', { turn })
+    session.append('step/start', { turn, step: 1 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'Show recorded reasoning surrounded by blank blocks.' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    const message = session.append('assistant/message', {
+      turn, step: 1, stream: [],
+      message: createMessage({
+        role: 'assistant',
+        source: { kind: 'model', provider: 'fixture', model: 'fixture' },
+        content: [
+          { type: 'reasoning', text: '' },
+          { type: 'reasoning', text: recorded.text },
+          { type: 'reasoning', text: ' \t\r\n' },
+          { type: 'reasoning', text: '' },
+          { type: 'text', text: answer },
+        ],
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn, step: 1 })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    await scaffold.ctx.sessions.flush(session)
+    await page.getByText(answer, { exact: true }).waitFor({ timeout: 10_000 })
+    const selector = `[data-chat-turn="${turn}"][data-chat-group-part="reasoning"]`
+    const rows = page.locator(selector).locator('[data-variant="think"]')
+    await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(1)
+    await expandOwningTurnProcess(page, rows.first())
+    const toggle = rows.getByRole('button').first()
+    expect(await toggle.getAttribute('aria-expanded')).toBe('false')
+    await toggle.click()
+    await expect.poll(() => toggle.getAttribute('aria-expanded')).toBe('true')
+    const body = rows.locator('[data-markdown-variant="compact"]')
+    await body.waitFor({ state: 'visible' })
+    expect(await body.innerText()).not.toBe('')
+    expect(message.data.message.content[1]).toEqual({ type: 'reasoning', text: recorded.text })
+    await compareOrRefreshGolden(join(REASONING_EXPECTED_DIR, 'blank-reasoning.expected.md'), [
+      await captureStableAria(page, selector, scaffold.workspaceCwd),
+      '',
+      `- Reasoning rows: ${await rows.count()}`,
+    ].join('\n'), MODE)
+  })
+
+  it.skipIf(MODE === 'record')('shows automatic compact progress and opens its recorded summary after completion', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-seeded-auto-compaction'))
+    const session = scaffold.ctx.sessions.get(brandString<SessionId>(SEED_ID))
+    if (session === undefined) throw new Error('seeded session is unavailable')
+    const events = session.snapshotEvents()
+    const recorded = events.find(event => event.type === 'compaction/summary')
+    const previousEnd = events.findLast(event => event.type === 'turn/end')
+    const previousCheckpoint = events.find(event => event.type === 'user/message'
+      && event.data.source.kind === 'compact-checkpoint')
+    if (recorded?.type !== 'compaction/summary' || previousEnd?.type !== 'turn/end' || previousCheckpoint === undefined) {
+      throw new Error('seeded history requires a recorded compact summary and checkpoint')
+    }
+    const turn = previousEnd.data.turn + 1
+    const compactionId = 'compact-seeded-automatic' as CheckpointSource['compactionId']
+    session.append('turn/start', { turn })
+    const started = session.append('compaction/start', { compactionId, turn })
+    await scaffold.ctx.sessions.flush(session)
+    const selector = `[data-chat-turn="${turn}"][data-chat-flow-kind="compaction"]`
+    const row = page.locator(selector)
+    await row.getByText('Compacting context…', { exact: true }).waitFor()
+    expect(await row.locator('[data-shimmer="true"]').count()).toBe(1)
+    expect(await row.getByRole('button').count()).toBe(0)
+    await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'automatic-compaction-running.expected.md'),
+      await captureStableAria(page, selector, scaffold.workspaceCwd), MODE)
+    const { sourceCommandId: _command, ...summary } = recorded.data
+    const previousMessage = deriveEventMessage(previousCheckpoint)
+    if (previousMessage === null) throw new Error('compact checkpoint requires model content')
+    const committed = session.append('compaction/summary', {
+      ...summary, compactionId,
+      shadowedSeqs: [previousCheckpoint.seq],
+      shadowedRange: { start: previousCheckpoint.seq, end: previousCheckpoint.seq },
+      shadowedTokenCount: scaffold.ctx.tokenMeter.estimateMessage(previousMessage),
+    })
+    session.append('user/message', createUserMessage({
+      content: summary.summary, source: { kind: 'compact-checkpoint', compactionId },
+    }), {
+      surfaceOp: { op: 'replace', startSeq: previousCheckpoint.seq, endSeq: previousCheckpoint.seq },
+      sourceEventSeqs: [started.seq, committed.seq, previousCheckpoint.seq],
+    })
+    session.append('compaction/end', { compactionId, turn })
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    await scaffold.ctx.sessions.flush(session)
+    const process = page.locator(`[data-turn-process="${turn}"]`)
+    await process.waitFor()
+    if (await process.getAttribute('aria-expanded') === 'false') await process.click()
+    const activity = page.locator(`[data-chat-turn="${turn}"][data-chat-group-key] [data-process-activity]`)
+    await activity.waitFor()
+    if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
+    const button = row.getByRole('button', { name: /Compacted/ })
+    await button.waitFor()
+    expect(await row.locator('[data-shimmer]').count()).toBe(0)
+    expect(await row.getByText('Compacting context…', { exact: true }).count()).toBe(0)
+    await button.click()
+    await page.locator('[data-document-markdown]').getByRole('heading', { name: 'Cold resume compact summary' }).waitFor()
+    await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'automatic-compaction-completed.expected.md'),
+      await captureStableAria(page, selector, scaffold.workspaceCwd), MODE)
   })
 
   it.skipIf(MODE === 'record')('issued zero model calls and stayed clean', async () => {
@@ -852,9 +884,10 @@ describe('web e2e: seeded history renders through cold resume', () => {
     // stream would have failed the turn loudly. Cleanliness pins the wire.
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
+    await assertFixtureInventory(REASONING_EXPECTED_DIR, ['blank-reasoning.expected.md'])
     await assertFixtureInventory(SNAPSHOT_DIR, [
       'command-row.expected.md', 'feedback-row.expected.md', 'file-preview.expected.md',
-      'session.v3.jsonl', 'sticky-geometry.expected.md', 'thinking-expanded.expected.md',
+      'automatic-compaction-running.expected.md', 'automatic-compaction-completed.expected.md', 'checkpoint-sidebar.expected.md', 'session.v3.jsonl', 'thinking-expanded.expected.md',
       'ui.expected.md', 'ui-expanded.expected.md',
     ])
   })

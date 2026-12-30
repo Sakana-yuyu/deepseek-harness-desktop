@@ -7,6 +7,9 @@
   "include": ["src"],
   "references": [
     {
+      "path": "../fs-patch"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -16,10 +19,7 @@
       "path": "../../util/brand"
     },
     {
-      "path": "../../llm/llm"
-    },
-    {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../util/error"
     },
     {
       "path": "../../sandbox/sandbox"

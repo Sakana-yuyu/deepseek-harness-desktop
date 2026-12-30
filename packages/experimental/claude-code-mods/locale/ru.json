@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Моды Claude Code",
+    "description": "Загружает расширения Claude Code и запускает их хуки через точки расширения Harness."
+  }
+}

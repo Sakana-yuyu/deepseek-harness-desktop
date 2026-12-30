@@ -23,6 +23,7 @@ kind: "package-group"
 | 包 | 职责 | 服务 |
 |---|---|---|
 | [`ssh`](ssh/README.zh.md) | 连接、辅助程序身份及传输生命周期 | `ctx.ssh` |
+| [`ssh-helper-runtime`](ssh-helper-runtime/README.zh.md) | 无须安装 Node 的私有可执行文件发行包 | — |
 | [`fs-ssh`](fs-ssh/README.zh.md) | 远端文件身份、读取及带保护的原子修改 | `ctx.fs` |
 | [`subprocess-ssh`](subprocess-ssh/README.zh.md) | 可执行文件查找、进程、控制流及终端 | `ctx.subprocess` |
 | [`sandbox-ssh`](sandbox-ssh/README.zh.md) | 远端文件效果限制及执行信息 | `ctx.sandbox` |
@@ -31,7 +32,6 @@ kind: "package-group"
 ## 相关文档
 
 - [SSH 子系统](../../docs/subsystems/ssh.zh.md) — 共享执行坐标及传输归属。
-- [POSIX SSH 决策](../../.agents/notes/implemented/architecture/2026-09-11-posix-ssh-runtime.zh.md) — 替代方案、影响及验证要求。
 
 <a id="dev-note"></a>
 ## 开发备注

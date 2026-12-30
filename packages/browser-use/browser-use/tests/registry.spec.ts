@@ -1,16 +1,17 @@
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import BrowserUseRegistry from '../src/index.ts'
-import { BrowserUseProviderName } from '../src/brand.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { BrowserUseProviderName } from '../src/types.ts'
 
-const MCP = BrowserUseProviderName('playwright-mcp')
-const NATIVE = BrowserUseProviderName('stagehand')
+const MCP = brandString<BrowserUseProviderName>('playwright-mcp')
+const NATIVE = brandString<BrowserUseProviderName>('stagehand')
 
 describe('browser-use provider registration', () => {
   it('rejects a second provider and permits registration after disposal', async () => {
     const ctx = new Context()
     try {
-      await ctx.plugin(BrowserUseRegistry)
+      await ctx.use(BrowserUseRegistry)
       expect(ctx.browserUse.providerName).toBeUndefined()
       const dispose = ctx.browserUse.register(MCP)
       expect(ctx.browserUse.providerName).toBe(MCP)
@@ -31,8 +32,8 @@ describe('browser-use provider registration', () => {
   it('releases a provider contribution when its plugin unloads', async () => {
     const ctx = new Context()
     try {
-      await ctx.plugin(BrowserUseRegistry)
-      const provider = ctx.plugin({
+      await ctx.use(BrowserUseRegistry)
+      const provider = ctx.use({
         name: 'test-browser-use-provider',
         inject: ['browserUse'],
         apply(ctx: Context) { ctx.browserUse.register(MCP) },

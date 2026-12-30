@@ -5,34 +5,39 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import GoalService from '@deepseek-ai/dsh-goal'
-import type { GoalRef } from '@deepseek-ai/dsh-goal'
-import SessionStore, { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { GoalError, type GoalRef } from '@deepseek-ai/dsh-goal'
+import type { Session, SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import * as commandGoal from '@deepseek-ai/dsh-command-goal'
-import { createInboxStub } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, unsupportedModel, createInboxStub, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 interface Harness {
   readonly ctx: Context
   readonly agent: Agent
   readonly session: Session
-  readonly plugin: Awaited<ReturnType<Context['plugin']>>
+  readonly plugin: Awaited<ReturnType<Context['use']>>
 }
 
 /** Build a live idle agent accepted by the exact-identity goal service. */
-function stubAgent(ctx: Context, id: string): { agent: Agent; session: Session } {
+async function stubAgent(ctx: Context, id: string): Promise<{ agent: Agent; session: Session }> {
   // Store-created: the command executor durably logs lifecycle events on it.
-  const session = ctx.sessions.create(SessionId(id))
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>(id) })
   const inbox = createInboxStub()
   let status: AgentStatus = 'idle'
   const agent: Agent = {
     id: session.id,
     options: {},
     session,
+    model: unsupportedModel(),
     inbox,
     ctx: new Context(),
     get status() { return status },
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => {},
     inject(input) { this.inbox.append('next-step', input) },
     cancel() { status = 'idle' },
@@ -45,14 +50,15 @@ function stubAgent(ctx: Context, id: string): { agent: Agent; session: Session }
 /** Mount the real command registry, goal domain, and producer. */
 async function harness(): Promise<Harness> {
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(SessionProjectionRegistry)
-  await ctx.plugin(CommandRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(GoalService)
-  const plugin = await ctx.plugin(commandGoal)
-  const { agent, session } = stubAgent(ctx, `command-goal-${Math.random()}`)
-  await ctx.agents.register(agent)
+  await ctx.use(SessionStore)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(CommandRuntime)
+  await ctx.use(AgentRegistry)
+  await ctx.use(GoalService)
+  const plugin = await ctx.use(commandGoal)
+  const { agent, session } = await stubAgent(ctx, `command-goal-${Math.random()}`)
+  await registerTestAgent(ctx, agent)
   return { ctx, agent, session, plugin }
 }
 
@@ -235,6 +241,13 @@ describe('/goal human command', () => {
     const test = await harness()
     vi.spyOn(test.ctx.goals, 'get').mockImplementationOnce(() => { throw new Error('unexpected failure') })
     await expect(run(test)).rejects.toThrow('unexpected failure')
+  })
+
+  it('reports corrupt goal state instead of the generic invalid-command result', async () => {
+    const test = await harness()
+    const corrupt = new GoalError('goal replay failed at session event 3: invalid goal stream', 'GOAL_STATE_CORRUPT')
+    vi.spyOn(test.ctx.goals, 'get').mockImplementationOnce(() => { throw corrupt })
+    await expect(run(test)).rejects.toBe(corrupt)
   })
 })
 

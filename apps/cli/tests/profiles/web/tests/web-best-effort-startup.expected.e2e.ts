@@ -1,6 +1,6 @@
 /** Built Web-profile acceptance for best-effort initial plugin activation. */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -296,7 +296,7 @@ describe.skipIf(!builtArtifactsExist)('dsh Web profile best-effort startup', () 
       expect(result.stderr).toContain('Failed plugins (1):')
       expect(result.stderr).toContain('  webserver (required)\n    Package: @deepseek-ai/dsh-host-webserver')
       expect(result.stderr).toContain('Plugins waiting for services (')
-      expect(result.stderr).toMatch(/connection \(required\) +webRuntime/u)
+      expect(result.stderr).toMatch(/web-runtime \(required\) +webServer/u)
       expect(result.stderr).toContain('at Server.setupListenHandle')
       const summary = result.stderr.split(/\n\n(?:Full diagnostics:|dsh: warning:)/u)[0]!
       expect(summary.match(/EADDRINUSE/gu)).toHaveLength(1)
@@ -319,12 +319,50 @@ describe.skipIf(!builtArtifactsExist)('dsh Web profile best-effort startup', () 
       expect(report).toContain('configurationPath:')
       expect(report).toContain("code: 'EADDRINUSE'")
       expect(report).toContain(`port: ${String(address.port)}`)
-      expect(report).toContain("module: '@deepseek-ai/dsh-client-connection'")
+      expect(report).toContain("module: '@deepseek-ai/dsh-web-app'")
       expect(report).toContain('at auditStartupEntries')
     } finally {
       await new Promise<void>((resolve, reject) => {
         blocker.close((error) => { if (error === undefined) resolve(); else reject(error) })
       })
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('stops with the two ways to recover when the saved credentials document is rejected', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-web-credentials-'))
+    const home = join(root, 'home')
+    mkdirSync(home)
+    writeFileSync(join(home, '.credentials.yaml'), 'version: 1\nrefs:\n  1key: sk-fixture-value\n', { mode: 0o600 })
+    try {
+      const result = await execa(process.execPath, [dshBin, '--profile', 'web', '--no-open', '--port', '0'], {
+        cwd: root,
+        env: {
+          ...process.env,
+          DEEPSEEK_API_KEY: 'keyless-web-credentials-no-call',
+          DSH_AGENTS_HOME: join(root, '.agents'),
+          DSH_HOME: home,
+          DSH_TELEMETRY_DISABLED: '1',
+          NODE_NO_WARNINGS: '1',
+        },
+        input: '',
+        reject: false,
+        timeout: 90_000,
+        killSignal: 'SIGKILL',
+      })
+      expect(result.timedOut).toBe(false)
+      expect(result.signal).toBeUndefined()
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout).not.toContain('dsh web: http://')
+      expect(result.stderr).toContain('credentials (required)')
+      expect(result.stderr).toContain('at line 3, column 3 has a name that is not a credential reference')
+      expect(result.stderr).toContain('Fix the file, or rename it to start with no saved credentials')
+      // The saved startup diagnostics are meant to be shared; the stored value must not reach them either.
+      const logs = join(home, 'logs')
+      const saved = existsSync(logs) ? readdirSync(logs).map(name => readFileSync(join(logs, name), 'utf8')).join('\n') : ''
+      expect(`${result.stdout}\n${result.stderr}\n${saved}`).not.toContain('sk-fixture-value')
+      expect(readFileSync(join(home, '.credentials.yaml'), 'utf8')).toContain('sk-fixture-value')
+    } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })

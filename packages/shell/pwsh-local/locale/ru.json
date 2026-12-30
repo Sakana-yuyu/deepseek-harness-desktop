@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Локальное выполнение PowerShell",
+    "description": "Выполняет команды через локальный PowerShell."
+  }
+}

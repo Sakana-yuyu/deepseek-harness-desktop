@@ -9,20 +9,20 @@
   en: ea2c0ac7e7932a08
   zh: 5562e6f26d700b64
 /deepseek-ai-dsh-tool-cordis/summary:
-  en: 245a3cd287214bed
-  zh: 8687666c28a676cf
+  en: 1fd54eb5dda6ff30
+  zh: 82d48f57da6ff087
 /deepseek-ai-dsh-tool-cordis/table-of-contents:
   en: d152484eb41ac6b4
   zh: 3a2f21ff0dc3420d
 /deepseek-ai-dsh-tool-cordis/use-this-package:
-  en: e8c90b0ad037513c
-  zh: 563454508c30d9b0
+  en: 29191bbc65e0ca64
+  zh: d98cc897756fd483
 /deepseek-ai-dsh-tool-cordis/understand-the-implementation:
-  en: de18fe3471a4a341
-  zh: fda07860cfe1e325
+  en: d7d7dd7e52a98d45
+  zh: 7b1cd575e617d2cd
 /deepseek-ai-dsh-tool-cordis/further-exploration:
-  en: 1863373f02bcc196
-  zh: 3efdbf5569411562
+  en: 1d0cf12cae0dfb60
+  zh: 455eef2752ac0d9f
 /deepseek-ai-dsh-tool-cordis/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -30,17 +30,17 @@
   en: 72ffb7cae674c31a
   zh: 85674f298a78592a
 /deepseek-ai-dsh-tool-cordis/model-experience/runtime-inspection/what-the-model-sees:
-  en: 197fabc06c289f6e
-  zh: e7f1695ee2118ed6
+  en: 2225b5c6a95e2f06
+  zh: a6c9f245ca6ba730
 /deepseek-ai-dsh-tool-cordis/model-experience/runtime-inspection/token-effect:
-  en: 5d9791798f8ce57f
-  zh: b47984cc13e12cfd
+  en: 8aef58aed1049792
+  zh: cb916a7771edad58
 /deepseek-ai-dsh-tool-cordis/model-experience/runtime-inspection/kv-cache-effect:
   en: f57a20cd4e76d13c
   zh: 7b673116422bee87
 /deepseek-ai-dsh-tool-cordis/known-limitations-and-deferred-work:
-  en: ffe15dd1fd333dbf
-  zh: b256afc74a1782cb
+  en: 3a524eae3301a122
+  zh: ee9cd88b7dfd8f89
 /deepseek-ai-dsh-tool-cordis/known-limitations-and-deferred-work/dev-note:
   en: 0a1253c6f7b5e8b9
   zh: 9f56528562c7c914

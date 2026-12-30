@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-fs-local
  */
 
+import type { PatchHunk } from '@deepseek-ai/dsh-fs-patch'
 import { Context } from '@deepseek-ai/cordis'
 import { constants as bufferConstants } from 'node:buffer'
 import { once } from 'node:events'
@@ -11,35 +12,24 @@ import { watch } from 'chokidar'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from '@deepseek-ai/schemastery'
-import { FileSystem, FsError, FsVersion } from '@deepseek-ai/dsh-fs'
+import { FileSystem, FsError, type FsVersion } from '@deepseek-ai/dsh-fs'
 import type {
+  FsDeleteOutcome,
+  FsMoveOutcome,
   FsDirEntry,
   FsEditOutcome,
   FsEditRequest,
   FsInfo,
   FsPathInfo,
   FsTarget,
-  FsWriteIntent,
+  FsWriteOptions,
+  FsWriteBytesOutcome,
   FsWriteOutcome,
 } from '@deepseek-ai/dsh-fs'
-import {
-  applyLiteralEdit,
-  listDirectory,
-  localDisplayPath,
-  normalizeLineEndings,
-  probe,
-  probeNoFollow,
-  readForEdit,
-  readByteWindow,
-  readTextForDiff,
-  readWholeBytes,
-  readWholeText,
-  resolveLocalTarget,
-  restoreLineEndings,
-  streamWholeText,
-  writeFileAtomic,
-} from './fsio.ts'
-import type { FsIoInternals } from './fsio.ts'
+import { expandHomePrefix, localFileOperation, readByteWindow, streamWholeText } from './fsio.ts'
+import { fileOperations, type FileOperationHooks, type SharedFileOperations } from '@deepseek-ai/dsh-util-file-operations'
+
+export type { FileOperationHooks } from '@deepseek-ai/dsh-util-file-operations'
 
 /** Configuration for the local filesystem backend. */
 export interface Config {
@@ -96,12 +86,14 @@ export class LocalFileSystem extends FileSystem {
 
   /** Validated config (schemastery applied the defaults before construction). */
   readonly config: ResolvedConfig
-  /** Test hook forwarded to fsio for atomic-publication boundaries. */
-  internals: FsIoInternals = {}
+  /** Native publication steps and test hooks passed to every file operation. */
+  internals: FileOperationHooks = {}
   /** Per-targetKey tail promise: serializes mutating ops so the read→guard→write
    * window can't interleave, making concurrent writes/edits deterministically
    * ordered (one wins, the rest see the new version and reject as stale). */
   private locks = new Map<string, Promise<unknown>>()
+  /** The shared file operations on this machine. */
+  private readonly files: SharedFileOperations
 
   constructor(ctx: Context, config: Config) {
     super(ctx)
@@ -112,29 +104,38 @@ export class LocalFileSystem extends FileSystem {
       throw new Error(`fs-local: diffBasisMaxBytes must be a positive safe integer no greater than ${MAX_DIFF_BASIS_BYTES}`)
     }
     this.config = resolved
+    this.files = fileOperations((request, signal) => localFileOperation(request, signal, this.internals), {
+      keyOf: real => real, pathOf: target => target.targetKey, cwd: resolved.cwd, expandPath: expandHomePrefix,
+      basisMaxBytes: resolved.diffBasisMaxBytes,
+    })
   }
 
-  /** Run `op` with exclusive access to `targetKey` (FIFO per key). */
-  private async withLock<T>(targetKey: string, op: () => Promise<T>): Promise<T> {
-    const prior = this.locks.get(targetKey) ?? Promise.resolve()
-    const run = prior.then(op, op)
-    // Keep the chain alive but swallow this op's result/throw for the *next* waiter.
-    const tail = run.then(() => undefined, () => undefined)
-    this.locks.set(targetKey, tail)
-    try {
-      return await run
-    } finally {
-      if (this.locks.get(targetKey) === tail) {
-        this.locks.delete(targetKey)
+  /** Run one mutation under the same lock ordering as multi-target operations. */
+  private withLock<T>(targetKey: string, op: () => Promise<T>): Promise<T> {
+    return this.withLocks([targetKey], op)
+  }
+
+  /** Acquire distinct keys in lexical order and release inner locks before outer locks. */
+  private withLocks<T>(keys: string[], op: () => Promise<T>): Promise<T> {
+    const ordered = [...new Set(keys)].sort()
+    const acquire = async (index: number): Promise<T> => {
+      const key = ordered[index]
+      if (key === undefined) return op()
+      const prior = this.locks.get(key) ?? Promise.resolve()
+      const run = prior.then(() => acquire(index + 1))
+      const tail = run.then(() => undefined, () => undefined)
+      this.locks.set(key, tail)
+      try {
+        return await run
+      } finally {
+        if (this.locks.get(key) === tail) this.locks.delete(key)
       }
     }
+    return acquire(0)
   }
 
-  override async resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
-    if (opts?.signal?.aborted) throw new FsError('resolve aborted', 'FS_ABORTED')
-    const local = await resolveLocalTarget(opts?.cwd ?? this.config.cwd, path)
-    if (opts?.signal?.aborted) throw new FsError('resolve aborted', 'FS_ABORTED')
-    return { targetKey: local.targetKey, displayPath: local.displayPath }
+  override resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<FsTarget> {
+    return this.files.resolve(path, opts)
   }
 
   override processPath(target: FsTarget): string {
@@ -154,147 +155,65 @@ export class LocalFileSystem extends FileSystem {
     return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path))
   }
 
-  override async stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined> {
-    if (signal?.aborted) throw new FsError('stat aborted', 'FS_ABORTED')
-    const info = await probe(target.targetKey)
-    if (signal?.aborted) throw new FsError('stat aborted', 'FS_ABORTED')
-    if (!info) return undefined
-    return { version: info.version, type: info.type, size: info.size }
+  override stat(target: FsTarget, signal?: AbortSignal): Promise<FsInfo | undefined> {
+    return this.files.stat(target, signal)
   }
 
-  override async lstat(path: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
-    if (signal?.aborted) throw new FsError('lstat aborted', 'FS_ABORTED')
-    if (path.trim().length === 0) throw new FsError('file_path must be a non-empty string', 'FS_NOT_FOUND')
-    const cwd = opts?.cwd ?? this.config.cwd
-    const info = await probeNoFollow(localDisplayPath(cwd, path))
-    if (signal?.aborted) throw new FsError('lstat aborted', 'FS_ABORTED')
-    if (!info) return undefined
-    return { version: info.version, type: info.type, size: info.size }
+  override lstat(path: string, opts?: { cwd?: string }, signal?: AbortSignal): Promise<FsPathInfo | undefined> {
+    return this.files.lstat(path, opts, signal)
   }
 
-  override async readText(target: FsTarget, signal?: AbortSignal): Promise<string> {
-    return readWholeText({ displayPath: target.displayPath, targetKey: target.targetKey }, signal)
+  override readText(target: FsTarget, signal?: AbortSignal): Promise<string> {
+    return this.files.readText(target, signal)
   }
 
   override streamText(target: FsTarget, signal?: AbortSignal): Promise<AsyncIterable<string>> {
     return Promise.resolve(streamWholeText({ displayPath: target.displayPath, targetKey: target.targetKey }, signal))
   }
 
-  override async readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
-    return readWholeBytes({ displayPath: target.displayPath, targetKey: target.targetKey }, signal, maxBytes, this.internals)
+  override readBytes(target: FsTarget, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
+    return this.files.readBytes(target, signal, maxBytes)
   }
 
   override async readByteRange(target: FsTarget, range: { offset: number; length: number }, signal?: AbortSignal): Promise<Uint8Array> {
     return readByteWindow({ displayPath: target.displayPath, targetKey: target.targetKey }, range, signal)
   }
 
-  override async listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
-    const entries = await listDirectory({ displayPath: target.displayPath, targetKey: target.targetKey }, signal)
-    return entries.map(entry => ({
-      name: entry.name,
-      type: entry.type,
-      target: { targetKey: entry.target.targetKey, displayPath: entry.target.displayPath },
-      ...(entry.version !== undefined ? { version: entry.version } : {}),
-      ...(entry.size !== undefined ? { size: entry.size } : {}),
-    }))
+  override listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]> {
+    return this.files.listDir(target, signal)
   }
 
-  override async writeText(
-    target: FsTarget,
-    content: string,
-    expected?: FsWriteIntent,
-    signal?: AbortSignal,
-  ): Promise<FsWriteOutcome> {
-    return this.withLock(target.targetKey, async () => {
-      const existing = await probe(target.targetKey)
-      if (existing && existing.type !== 'file') {
-        throw new FsError(`cannot write "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
-      }
-
-      if (expected?.kind === 'replaceIfVersion') {
-        // Stale guard: the file must still exist at the version the owner observed.
-        if (!existing) throw new FsError(`cannot write "${target.displayPath}": file no longer exists`, 'FS_STALE_VERSION')
-        if (existing.version !== expected.version) {
-          throw new FsError(`cannot write "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
-        }
-      } else if (expected?.kind === 'createIfAbsent' && existing) {
-        // createIfAbsent onto an existing file: a blind overwrite — require a read first.
-        throw new FsError(`cannot overwrite existing "${target.displayPath}" without reading it first`, 'FS_NOT_OBSERVED')
-      }
-      // No expectation means an unconditional but still atomic write.
-
-      // Capture an optional contextual-diff basis before the write. The bounded
-      // reader checks the opened file itself, so an external replacement after
-      // `probe()` cannot turn this best-effort presentation read into an
-      // unbounded allocation. Either side at/above the configured limit yields
-      // `before: null`; consumers retain their whole-file fallback.
-      const diffable = existing !== null
-        && Buffer.byteLength(content, 'utf8') < this.config.diffBasisMaxBytes
-      const before = diffable
-        ? await readTextForDiff(target.targetKey, this.config.diffBasisMaxBytes, signal)
-        : null
-      await writeFileAtomic(
-        target.targetKey,
-        content,
-        existing?.mode,
-        signal,
-        this.internals,
-        expected?.kind === 'createIfAbsent' ? { displayPath: target.displayPath } : undefined,
-      )
-      const after = await probe(target.targetKey)
-      return {
-        operation: existing ? 'update' : 'create',
-        version: this.versionAfterWrite(after, target),
-        before,
-        // LF-normalized to share the diff basis with `before` (also LF): a CRLF
-        // overwrite must not read as every line changed. Line-ending restoration
-        // is a storage detail the applied-hunk diff ignores.
-        after: normalizeLineEndings(content),
-      }
-    })
+  override writeText(target: FsTarget, content: string, options: FsWriteOptions, signal?: AbortSignal): Promise<FsWriteOutcome> {
+    return this.withLock(target.targetKey, () => this.files.writeText(target, content, options, signal))
   }
 
-  override async editText(
-    target: FsTarget,
-    edit: FsEditRequest,
-    expected?: { version: FsVersion },
-    signal?: AbortSignal,
+  override writeBytes(target: FsTarget, data: Uint8Array, options: FsWriteOptions, signal?: AbortSignal): Promise<FsWriteBytesOutcome> {
+    return this.withLock(target.targetKey, () => this.files.writeBytes(target, data, options, signal))
+  }
+
+  override editText(
+    target: FsTarget, edit: FsEditRequest, expected?: { version: FsVersion }, signal?: AbortSignal,
   ): Promise<FsEditOutcome> {
-    return this.withLock(target.targetKey, async () => {
-      const existing = await probe(target.targetKey)
-      // Stale guard before literal matching: an edit based on an old read reports
-      // FS_STALE_VERSION, not FS_EDIT_NOT_FOUND/FS_AMBIGUOUS_EDIT against newer content.
-      // Missing targets use the same stale code on guarded and unconditional edit paths.
-      if (!existing) throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
-      if (existing.type !== 'file') throw new FsError(`cannot edit "${target.displayPath}": not a regular file`, 'FS_NOT_REGULAR_FILE')
-      // expected === undefined: unconditional edit of the current content — no
-      // version guard. Still inside the per-target lock, so the read→match→write
-      // window is serialized and atomic.
-      if (expected && existing.version !== expected.version) {
-        throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
-      }
-
-      const original = await readForEdit(target.targetKey, target.displayPath, signal)
-      const edited = applyLiteralEdit(original.content, edit.oldString, edit.newString, edit.replaceAll, target.displayPath)
-      const content = restoreLineEndings(edited.content, original.lineEndings)
-      await writeFileAtomic(target.targetKey, content, existing.mode, signal, this.internals)
-
-      const after = await probe(target.targetKey)
-      return {
-        version: this.versionAfterWrite(after, target),
-        // The LF-normalized before/after text (the applied-hunk diff basis);
-        // line-ending restoration is a storage detail the diff ignores.
-        before: original.content,
-        after: edited.content,
-      }
-    })
+    return this.withLock(target.targetKey, () => this.files.editText(target, edit, expected, signal))
   }
 
-  /* v8 ignore next 5 -- the post-write probe finding the file absent requires a
-   * concurrent unlink between rename and stat; fall back to a sentinel version. */
-  private versionAfterWrite(after: { version: FsVersion } | null, target: FsTarget): FsVersion {
-    if (after) return after.version
-    return FsVersion(`missing:${target.targetKey}`)
+  override patchText(
+    target: FsTarget, hunks: readonly PatchHunk[], expected?: { version: FsVersion }, signal?: AbortSignal,
+  ): Promise<FsEditOutcome> {
+    return this.withLock(target.targetKey, () => this.files.patchText(target, hunks, expected, signal))
+  }
+
+  override deleteFile(target: FsTarget, expected?: { version: FsVersion }, signal?: AbortSignal): Promise<FsDeleteOutcome> {
+    return this.withLock(target.targetKey, () => this.files.deleteFile(target, expected, signal))
+  }
+
+  override async moveFile(
+    source: FsTarget, destination: FsTarget, options: Parameters<FileSystem['moveFile']>[2], signal?: AbortSignal,
+  ): Promise<FsMoveOutcome> {
+    if (source.targetKey === destination.targetKey) {
+      throw new FsError(`cannot move "${source.displayPath}" to itself`, 'FS_SAME_TARGET')
+    }
+    return this.withLocks([source.targetKey, destination.targetKey], () => this.files.moveFile(source, destination, options, signal))
   }
 }
 

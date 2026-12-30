@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Адаптер моделей на базе pi-ai",
+    "description": "Подключает модели DeepSeek к DeepSeek Harness через pi-ai и служит реализацией для проверки проектных решений dsh-llm-deepseek."
+  }
+}

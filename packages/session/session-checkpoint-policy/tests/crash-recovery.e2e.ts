@@ -5,16 +5,18 @@ import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import SessionStore, {
-  SessionId, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers,
+import {
+  type SessionId, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url))
 const childScript = fileURLToPath(new URL('./fixtures/crash-child.ts', import.meta.url))
 const tsxLoader = fileURLToPath(import.meta.resolve('tsx'))
-const sessionId = SessionId('semantic-checkpoint-crash')
+const sessionId = brandString<SessionId>('semantic-checkpoint-crash')
 const roots: string[] = []
 const CHILD_FAILPOINT_TIMEOUT_MS = 30_000
 
@@ -69,8 +71,8 @@ async function crashAt(mode: 'request' | 'tool'): Promise<{ root: string; marker
 // in-memory closers for the interrupted tail turn.
 async function load(root: string): Promise<SessionEvent[]> {
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
-  await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+  await ctx.use(SessionStore)
+  await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   try {
     const handle = await ctx.sessionPersistence.open(sessionId, 'read')
     try {

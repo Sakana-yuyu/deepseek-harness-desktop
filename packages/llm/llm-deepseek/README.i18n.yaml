@@ -9,8 +9,8 @@
   en: e66a018af9e2de3c
   zh: d7188003d01964bb
 /deepseek-ai-dsh-llm-deepseek/summary:
-  en: a8871f9ce192ac6a
-  zh: 7d642e993f4ca71c
+  en: e9792471a8c2d917
+  zh: a3b489c6b9f97aff
 /deepseek-ai-dsh-llm-deepseek/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,29 +18,29 @@
   en: fe27b41cb85cd031
   zh: 52d833f0909d94f1
 /deepseek-ai-dsh-llm-deepseek/use-this-package/when-to-choose-it:
-  en: cbeb14a9a602c2c9
-  zh: c78c0d26c5791085
+  en: 6850d08bc091ad23
+  zh: 2906e6cf1dfed6ce
 /deepseek-ai-dsh-llm-deepseek/use-this-package/minimal-configuration:
-  en: 2248932972465067
-  zh: d1e4b7988d80d3b2
+  en: a801bf42c910ed6b
+  zh: b670a200d9f97234
 /deepseek-ai-dsh-llm-deepseek/use-this-package/endpoint-and-wire-format:
-  en: fce88d2ebad6296c
-  zh: 0c351f26b472d521
+  en: 2cbb7da28f41aa98
+  zh: 3ecb9d17c7e77a03
 /deepseek-ai-dsh-llm-deepseek/use-this-package/account-credentials:
-  en: 3853ba1a1ffbb46c
-  zh: 97203e80ad933e59
+  en: e5f0437561aec485
+  zh: 48780fd6d66a71fb
 /deepseek-ai-dsh-llm-deepseek/use-this-package/streaming-with-thinking-and-images:
-  en: 9b82549c6ce25261
-  zh: 22a3978c5022576b
+  en: 54e861a132c4c055
+  zh: 2d099b51b18feff1
 /deepseek-ai-dsh-llm-deepseek/use-this-package/dynamic-configuration:
   en: 49290fc5647136b4
   zh: 96fa9ce0f9e83c13
 /deepseek-ai-dsh-llm-deepseek/use-this-package/provider-specific-request-fields:
-  en: f863390198cc177c
-  zh: 8856c62ba3fb36ca
+  en: 06e9ca698d0b40be
+  zh: 9086f169df3bff54
 /deepseek-ai-dsh-llm-deepseek/use-this-package/failures-and-recovery:
-  en: 7a09ab81593cd9c1
-  zh: 919dc0eb6347e9fd
+  en: 0756dbc5b27466cb
+  zh: 6bb4348aa3c74543
 /deepseek-ai-dsh-llm-deepseek/understand-the-implementation:
   en: 1598ac8a8bb9b6bf
   zh: fdd089c5ae7722cd
@@ -48,14 +48,14 @@
   en: 829203c4c282dc46
   zh: e05dada4a1420a95
 /deepseek-ai-dsh-llm-deepseek/understand-the-implementation/source-map:
-  en: dc2d2409ad8c41cc
-  zh: 51fc4ad65dab6378
+  en: 584698e2c7686997
+  zh: 2aed9608d5317d7b
 /deepseek-ai-dsh-llm-deepseek/understand-the-implementation/wire-flow:
-  en: 9477d8af3d762450
-  zh: 52a2967518509f94
+  en: fcdac7b4f02440d7
+  zh: 0f6c5ef8fe527e31
 /deepseek-ai-dsh-llm-deepseek/further-exploration:
-  en: 2154bec32e9a1875
-  zh: edb1cd81c0cfedad
+  en: bcaf03cb1671f8ff
+  zh: cf36a6e9d2c05c67
 /deepseek-ai-dsh-llm-deepseek/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -63,14 +63,14 @@
   en: 1dc50052999253c6
   zh: 7abf968fc18bffcd
 /deepseek-ai-dsh-llm-deepseek/model-experience/deepseek-request/what-the-model-sees:
-  en: 14110610860656e8
-  zh: 995e28d6931ebe4e
+  en: 183ffdbbfd511182
+  zh: 0f15e0da9c4489c7
 /deepseek-ai-dsh-llm-deepseek/model-experience/deepseek-request/token-effect:
-  en: f6f8c890fb2465e4
-  zh: cb9e4173a0d7415f
+  en: 840b31f506916dcb
+  zh: 6083c2bbbd85b4cb
 /deepseek-ai-dsh-llm-deepseek/model-experience/deepseek-request/kv-cache-effect:
-  en: 87ac92776176ee15
-  zh: bb49edf3a68dda07
+  en: d5829c148a2a7f36
+  zh: faaa3db1411f3c7c
 /deepseek-ai-dsh-llm-deepseek/model-experience/deepseek-response:
   en: 957d6665495e5ca5
   zh: 0aa72b2c2dc07167
@@ -84,8 +84,8 @@
   en: ddfbea043596878d
   zh: 4fbf5864a684c053
 /deepseek-ai-dsh-llm-deepseek/known-limitations-and-deferred-work:
-  en: ff85701e1d416ad9
-  zh: 55c8b93908ab53c1
+  en: 4d63f44a3434ce1a
+  zh: 2bc7df19bd6aa48c
 /deepseek-ai-dsh-llm-deepseek/known-limitations-and-deferred-work/dev-note:
-  en: 5b9e571c20e4ac72
-  zh: dbb07a72ddc8f08b
+  en: ddc6cf85ac5d9520
+  zh: d61436104184ce7c

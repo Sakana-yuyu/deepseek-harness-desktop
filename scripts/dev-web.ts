@@ -2,10 +2,11 @@
  * The Web development loop: build once, serve through `dsh web`, and keep every
  * browser-side artifact rebuilt on source edits, in one terminal.
  *
- * Stages, in order: `pnpm run build` (skipped by `--skip-build`), three
+ * Stages, in order: `pnpm run build:artifacts` (skipped by `--skip-build`), three
  * long-lived watchers, then `dsh web` (skipped by `--no-serve`). The watchers
  * exist because the compile shell links built lib products rather than
- * sources: `tsc -b tsconfig.client.json --watch` emits `lib/types` (the tsdown
+ * sources: the [selected compiler](./typescript-compiler.ts) watching
+ * `tsconfig.client.json` emits `lib/types` (the tsdown
  * lib entries are that emit, not `src`), tsdown watch bundles `lib/index.js`
  * and `lib/client.js`, and `vite build --watch` rewrites `apps/web/dist`, which
  * `dsh web` serves. A missing watcher does not fail — it silently shows the
@@ -16,18 +17,25 @@
  * stat-polls the bundles it serves and broadcasts `rebuilt` frames itself, so
  * any process that rewrites `lib/client.js` files triggers reloads.
  *
- * MUST NOT run beside `pnpm run build`: both write the same `lib/` and
+ * MUST NOT run beside `pnpm run build` or `build:artifacts`: they write the same `lib/` and
  * `apps/web/dist/` trees. The build stage here finishes before any watcher starts.
  *
- * Usage: `pnpm run dev:web [--skip-build] [--no-serve] [--poll[=ms]] [dsh web arguments]`.
- * `--skip-build` requires the artifact tree from a prior complete build: every
+ * Usage: `pnpm run dev:web [--skip-build] [--no-serve] [--poll[=ms]] [--isolate <entry-id>[:mode]]... [dsh web arguments]`.
+ * Each `--isolate` sets `__unstable_enable_client_isolation` on one Loader entry (`script` by default,
+ * `style`, or `scriptandstyle`). Its temporary overlay is the last `--patch` passed to `dsh web`,
+ * so it wins over the profile and every forwarded overlay.
+ * An entry id absent from the composed profile only produces the Loader's `patch: entry "<id>" not found`
+ * warning naming that overlay; the server still starts with the entry unisolated.
+ * `--skip-build` requires the artifact tree from a prior `build` or `build:artifacts`: every
  * watcher is incremental over the previous stage's output and none of them
  * bootstraps a missing tree. `--no-serve` keeps only the watchers, for a
  * `dsh web` started elsewhere. `--poll` switches the source watchers to polling
  * (default 500ms): network mounts (weka) deliver no inotify events, so native
  * watching sees the initial build only and never a source change. Polling has
- * to reach tsc too — a native-watching tsc never re-emits `lib/types`, which
- * strands the other two stages on stale input.
+ * to reach the compiler too — a natively watching compiler never re-emits
+ * `lib/types`, which strands the other two stages on stale input. It reaches a
+ * compiler that has polling watch options; the native compilers have none and
+ * keep watching natively.
  *
  * Shutdown: Ctrl+C reaches every stage through the terminal's process group, so
  * the script only waits for them and escalates survivors; SIGTERM is addressed
@@ -38,9 +46,11 @@
  * `watch` through API-level inline config (tsdown workspace mode fills inline
  * keys under each package's file config, and no package config defines it).
  */
-import { globSync, readFileSync } from 'node:fs'
+import { globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import type { ClientIsolation } from '@deepseek-ai/dsh-client-modules'
 import { execa } from 'execa'
 import { build } from 'tsdown'
 import type { TsdownBundle } from 'tsdown'
@@ -48,8 +58,11 @@ import {
   CLIENT_BUILD_PROFILE_SELECTOR,
   clientBuildProcessEnvironment,
   repositoryClientBuildEnvironment,
+  resolveClientBuildEnvironment,
 } from './client-build-environment.ts'
 import { pnpmInvocation } from './pnpm-invocation.ts'
+import { IMPLEMENTATIONS, compilerDisplayCommand, implementationArgs, resolveCommandCompiler } from './typescript-compiler.ts'
+import type { TypeScriptCompiler } from './typescript-compiler.ts'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 
@@ -66,7 +79,7 @@ const SHELL_PACKAGE = '@deepseek-ai/dsh-web-frontend'
 const TEST_INFRASTRUCTURE_PREFIX = 'packages/test-support/'
 
 /**
- * Sample one local public environment for every long-lived watcher stage.
+ * Keep all watcher stages on the build profile selected for the initial artifacts.
  * @param root - repository root supplying version and Git metadata.
  * @param environment - watcher launch environment supplying public extensions.
  * @returns process environment shared by tsdown and spawned watcher stages.
@@ -75,12 +88,13 @@ export function devWebBuildEnvironment(
   root: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  return clientBuildProcessEnvironment(environment, repositoryClientBuildEnvironment(root, environment))
+  const repository = repositoryClientBuildEnvironment(root, environment)
+  return clientBuildProcessEnvironment(environment, resolveClientBuildEnvironment(repository, environment[CLIENT_BUILD_PROFILE_SELECTOR]))
 }
 
 /** Resolved `dev-web` command line: the script's own flags plus the arguments forwarded to `dsh web`. */
 export interface DevWebArguments {
-  /** Skip the complete `pnpm run build` that otherwise precedes the watchers. */
+  /** Skip the `pnpm run build:artifacts` that otherwise precedes the watchers. */
   readonly skipBuild: boolean
   /** Start `dsh web`; false keeps only the rebuild watchers beside an already running server. */
   readonly serve: boolean
@@ -88,26 +102,79 @@ export interface DevWebArguments {
   readonly pollInterval: number | undefined
   /** Arguments forwarded verbatim to `dsh web`, in order. */
   readonly appArgs: readonly string[]
+  /** Loader entries forced into Client isolation, in command-line order; each entry id appears once. */
+  readonly isolate: readonly DevWebIsolation[]
+}
+
+/** One `--isolate` request. */
+export interface DevWebIsolation {
+  /** Loader entry id in the composed `web` profile, such as `ui-schedule`. */
+  readonly entryId: string
+  /** Isolation written to the entry. */
+  readonly mode: ClientIsolation
 }
 
 /** Polling interval selected by a bare `--poll`. */
 const DEFAULT_POLL_INTERVAL = 500
 
 /**
- * Parse the script's command line. `--skip-build`, `--no-serve`, and `--poll[=ms]`
- * belong to this script; a bare `--` is dropped; every other token is forwarded
- * to `dsh web`.
+ * Parse one `--isolate` value.
+ * @param value - `<entry-id>` or `<entry-id>:<mode>`.
+ * @returns the request; the mode defaults to `script`.
+ * @throws Error when the entry id is empty or the mode is not an isolation value.
+ */
+function parseIsolation(value: string): DevWebIsolation {
+  const separator = value.indexOf(':')
+  const entryId = separator === -1 ? value : value.slice(0, separator)
+  const mode = separator === -1 ? 'script' : value.slice(separator + 1)
+  if (entryId === '' || entryId.startsWith('--')) throw new Error(`dev-web: --isolate needs a Loader entry id, received "${value}"`)
+  if (mode !== 'script' && mode !== 'style' && mode !== 'scriptandstyle') {
+    throw new Error(`dev-web: --isolate mode must be script, style, or scriptandstyle, received "${mode}" in "${value}"`)
+  }
+  return { entryId, mode }
+}
+
+/**
+ * Render the overlay that applies the requested isolation to existing Loader entries.
+ * @param isolate - parsed `--isolate` requests.
+ * @returns a `dsh --patch` overlay document with one entry patch per request.
+ */
+export function renderIsolationOverlay(isolate: readonly DevWebIsolation[]): string {
+  const lines = ['# Generated by scripts/dev-web.ts --isolate; removed when dev-web exits.']
+  for (const { entryId, mode } of isolate) {
+    lines.push(`- id: ${JSON.stringify(entryId)}`, `  __unstable_enable_client_isolation: ${mode}`)
+  }
+  return `${lines.join('\n')}\n`
+}
+
+/**
+ * List the compiler arguments of the type stage.
+ * @param compiler - Implementation the stage starts.
+ * @param poll - Whether `--poll` selected polling watchers.
+ * @returns The watch-mode arguments, followed under `--poll` by the polling watch arguments of that implementation.
+ */
+export function typeStageArguments(compiler: TypeScriptCompiler, poll: boolean): string[] {
+  return ['-b', CLIENT_TYPE_PROGRAM, '--watch', '--preserveWatchOutput', ...poll ? IMPLEMENTATIONS[compiler].pollingWatchArguments : []]
+}
+
+/**
+ * Parse the script's command line. `--skip-build`, `--no-serve`, `--poll[=ms]`, and
+ * `--isolate <entry-id>[:mode]` (repeatable, also accepts `=`) belong to this script; a bare `--` is
+ * dropped; every other token is forwarded to `dsh web`.
  * @param argv - arguments after the script path.
  * @returns the resolved flags and forwarded arguments.
- * @throws Error when `--poll` carries a non-positive or non-integer interval, or
- * when `--no-serve` leaves forwarded arguments without a `dsh web` process.
+ * @throws Error when `--poll` carries a non-positive or non-integer interval, when
+ * `--isolate` is malformed or repeats an entry id, or when `--no-serve` leaves
+ * forwarded arguments or isolation requests without a `dsh web` process.
  */
 export function parseDevWebArguments(argv: readonly string[]): DevWebArguments {
   let skipBuild = false
   let serve = true
   let pollInterval: number | undefined
   const appArgs: string[] = []
-  for (const arg of argv) {
+  const isolate: DevWebIsolation[] = []
+  const args = argv[Symbol.iterator]()
+  for (const arg of args) {
     // `pnpm run` forwards a `--` separator verbatim; it carries no meaning here.
     if (arg === '--') continue
     if (arg === '--skip-build') skipBuild = true
@@ -115,12 +182,21 @@ export function parseDevWebArguments(argv: readonly string[]): DevWebArguments {
     else if (arg === '--poll' || arg.startsWith('--poll=')) {
       pollInterval = arg === '--poll' ? DEFAULT_POLL_INTERVAL : Number(arg.slice('--poll='.length))
       if (!Number.isInteger(pollInterval) || pollInterval <= 0) throw new Error(`dev-web: invalid --poll interval "${arg}"`)
+    } else if (arg === '--isolate' || arg.startsWith('--isolate=')) {
+      const request = parseIsolation(arg === '--isolate' ? args.next().value ?? '' : arg.slice('--isolate='.length))
+      if (isolate.some(existing => existing.entryId === request.entryId)) {
+        throw new Error(`dev-web: --isolate names entry "${request.entryId}" more than once`)
+      }
+      isolate.push(request)
     } else appArgs.push(arg)
   }
   if (!serve && appArgs.length > 0) {
     throw new Error(`dev-web: --no-serve leaves no dsh web process for ${appArgs[0] ?? ''}`)
   }
-  return { skipBuild, serve, pollInterval, appArgs }
+  if (!serve && isolate.length > 0) {
+    throw new Error('dev-web: --no-serve leaves no dsh web process for --isolate')
+  }
+  return { skipBuild, serve, pollInterval, appArgs, isolate }
 }
 
 /**
@@ -173,7 +249,7 @@ export function discoverLibraryDirs(root = repoRoot): string[] {
  * @param root - repository or fixture root passed to tsdown.
  * @param pluginDirs - workspace-relative package directories to watch.
  * @param pollInterval - optional source-watcher polling interval in milliseconds.
- * @returns live bundles after every watcher has completed its initial build.
+ * @returns live bundles after every watcher has completed its initial build and package-owned post-build hooks.
  */
 export async function watchClientPlugins(
   root: string,
@@ -187,17 +263,17 @@ export async function watchClientPlugins(
   const bundles = await build({
     cwd: root,
     workspace: [...pluginDirs],
+    configLoader: 'native',
     watch: true,
-    hooks: {
-      'build:done': ({ options }) => {
-        if (initialized.has(options)) return
-        initialized.add(options)
-        readiness.initializedBuilds += 1
-        if (
-          readiness.expectedBuilds !== undefined
-          && readiness.initializedBuilds >= readiness.expectedBuilds
-        ) resolveInitialBuilds?.()
-      },
+    // Workspace hooks override inline hooks; onSuccess runs after each package's build:done work.
+    onSuccess: (options) => {
+      if (initialized.has(options)) return
+      initialized.add(options)
+      readiness.initializedBuilds += 1
+      if (
+        readiness.expectedBuilds !== undefined
+        && readiness.initializedBuilds >= readiness.expectedBuilds
+      ) resolveInitialBuilds?.()
     },
     ...pollInterval !== undefined
       ? { inputOptions: { watch: { watcher: { usePolling: true, pollInterval } } } }
@@ -318,12 +394,13 @@ function spawnStage(
 }
 
 /**
- * Run the complete repository build with the launch environment untouched:
+ * Build every repository artifact, without the aggregate test and script
+ * typechecks, with the launch environment untouched:
  * `scripts/build.ts` samples the public client values itself.
  * @returns the build's exit code, or null when a signal ended it.
  */
 async function runBuild(): Promise<number | null> {
-  const invocation = pnpmInvocation(['run', 'build'])
+  const invocation = pnpmInvocation(['run', 'build:artifacts'])
   const result = await execa(invocation.command, invocation.args, { cwd: repoRoot, stdio: 'inherit', reject: false })
   return result.exitCode ?? null
 }
@@ -336,9 +413,12 @@ if (isMain) {
     options = parseDevWebArguments(process.argv.slice(2))
   } catch (error) {
     console.error(error instanceof Error ? error.message : error)
-    console.error('dev-web: usage: pnpm run dev:web [--skip-build] [--no-serve] [--poll[=ms]] [dsh web arguments]')
+    console.error('dev-web: usage: pnpm run dev:web [--skip-build] [--no-serve] [--poll[=ms]] [--isolate <entry-id>[:mode]]... [dsh web arguments]')
     process.exit(1)
   }
+  // Resolved once: the type stage starts this compiler, and the build stage inherits its name.
+  const compiler = resolveCommandCompiler()
+  const typeProgram = compilerDisplayCommand(compiler, `-b ${CLIENT_TYPE_PROGRAM}`)
 
   // Shutdown is requested once, by a terminal signal or by a stage exiting on
   // its own; `signal` stays unset for SIGINT because the terminal's process
@@ -365,7 +445,7 @@ if (isMain) {
   const buildExit = options.skipBuild ? 0 : await runBuild()
   if (shutdownRequested()) process.exit(await shutdown.promise)
   if (buildExit !== 0) {
-    console.error(`dev-web: pnpm run build exited (code ${String(buildExit)})`)
+    console.error(`dev-web: pnpm run build:artifacts exited (code ${String(buildExit)})`)
     process.exit(1)
   }
 
@@ -390,17 +470,13 @@ if (isMain) {
     process.exit(1)
   }
 
-  // tsc has no polling interval flag, so `--poll` selects its fixed-interval
-  // watchers rather than an interval. Dropping that translation leaves tsc
-  // natively watching on a network mount where inotify never fires: it stops
+  // No compiler has a polling interval flag, so `--poll` selects the fixed-interval
+  // watchers of an implementation that has them rather than an interval. A compiler
+  // that watches natively on a network mount where inotify never fires stops
   // re-emitting lib/types, and the two later stages then rebuild forever from
   // stale input without printing anything.
-  spawnStage(supervisor, `tsc -b ${CLIENT_TYPE_PROGRAM} --watch`, 'tsc', [
-    '-b', CLIENT_TYPE_PROGRAM, '--watch', '--preserveWatchOutput',
-    ...options.pollInterval !== undefined
-      ? ['--watchFile', 'fixedPollingInterval', '--watchDirectory', 'fixedPollingInterval']
-      : [],
-  ], true)
+  const typeArguments = typeStageArguments(compiler, options.pollInterval !== undefined)
+  spawnStage(supervisor, `${typeProgram} --watch`, process.execPath, implementationArgs(compiler, typeArguments), false)
 
   // tsdown's initial builds are awaited before the dist watcher starts so vite's
   // first build reads current lib bundles rather than whatever the last full
@@ -409,23 +485,31 @@ if (isMain) {
   const bundles = await watchClientPlugins(repoRoot, [...pluginDirs, ...libraryDirs], options.pollInterval)
   if (!shutdownRequested()) {
     // Through the shell's own `watch` script rather than vite's API: vite is not a
-    // repository-root dependency, and more importantly the vite root is its
-    // working directory — `resolve.dedupe` resolves react from that root, so
-    // running vite from anywhere but apps/web silently switches which react copy
-    // the bundle gets.
+    // repository-root dependency, and the vite root is its working directory,
+    // from which it resolves `public/` and `dist/`.
     spawnStage(supervisor, 'vite build --watch', 'pnpm', ['--filter', SHELL_PACKAGE, 'run', 'watch'], false)
     // The same launch vector as the root `dsh` script, so the served Host runs
     // from source exactly as `pnpm dsh web` would.
     if (options.serve) {
+      const isolationArgs: string[] = []
+      if (options.isolate.length > 0) {
+        const isolationDir = mkdtempSync(join(tmpdir(), 'dsh-dev-web-isolation-'))
+        process.once('exit', () => { rmSync(isolationDir, { recursive: true, force: true }) })
+        const overlay = join(isolationDir, 'client-isolation.overlay.yml')
+        writeFileSync(overlay, renderIsolationOverlay(options.isolate))
+        isolationArgs.push('--patch', overlay)
+        console.log(`dev-web: client isolation ${options.isolate.map(({ entryId, mode }) => `${entryId}=${mode}`).join(', ')} through ${overlay}`)
+      }
       spawnStage(supervisor, 'dsh web', process.execPath, [
-        '--import', 'tsx/esm', 'apps/cli/src/bin.ts', 'web', ...options.appArgs,
+        '--heapsnapshot-near-heap-limit=1', '--report-on-fatalerror',
+        '--import', 'tsx/esm', 'apps/cli/src/bin.ts', 'web', ...options.appArgs, ...isolationArgs,
       ], false)
     }
     console.log(
       `dev-web: watching ${String(pluginDirs.length)} dsh.client plugin packages`
       + ` and ${String(libraryDirs.length)} statically linked library packages`
       + (options.pollInterval !== undefined ? ` (polling ${String(options.pollInterval)}ms)` : '')
-      + `, plus tsc -b ${CLIENT_TYPE_PROGRAM} and the ${SHELL_PACKAGE} dist build`
+      + `, plus ${typeProgram} and the ${SHELL_PACKAGE} dist build`
       + (options.serve ? ', serving through dsh web' : '')
       + ':\n  '
       + [...pluginDirs, ...libraryDirs].join('\n  '),

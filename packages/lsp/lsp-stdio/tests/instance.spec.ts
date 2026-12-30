@@ -6,8 +6,10 @@ import { join } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
-import { LspInstance, readHostSource } from '@deepseek-ai/dsh-lsp-stdio'
-import { encodeMessage } from '@deepseek-ai/dsh-lsp-stdio'
+import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
+import { LspInstance } from '../src/instance.ts'
+import { readHostSource } from '../src/host.ts'
+import { encodeMessage } from '../src/framing.ts'
 import type { ConnectionSpawner, ConnectionWriter } from '@deepseek-ai/dsh-lsp-stdio/src/connection.ts'
 import type { InstanceSpec } from '@deepseek-ai/dsh-lsp-stdio/src/instance.ts'
 import type { LspProviderQuery, LspQueryResult } from '@deepseek-ai/dsh-lsp'
@@ -28,7 +30,7 @@ beforeEach(async () => {
   await mkdir(ws)
   await writeFile(join(ws, 'a.ts'), 'const x = 1\n')
   ctx = new Context()
-  await ctx.plugin(LocalFileSystem, { cwd: root })
+  await ctx.use(LocalFileSystem, { cwd: root })
   fs = ctx.fs as LocalFileSystem
 })
 
@@ -36,9 +38,13 @@ afterEach(async () => {
   const instances = live.splice(0)
   const ownedContext = ctx
   const directory = root
-  for (const instance of instances) await instance.dispose()
-  await ownedContext.fiber.dispose()
-  await rm(directory, { recursive: true, force: true })
+  try {
+    for (const instance of instances) await instance.dispose()
+  } finally {
+    await ownedContext.fiber.dispose()
+    // Windows releases terminated child-process cwd and filesystem handles asynchronously.
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
 })
 
 function makeInstance(
@@ -81,7 +87,11 @@ async function run(instance: LspInstance, operation: LspProviderQuery['operation
 }
 
 /** Build an instance whose "server" is an inline node script (for teardown-escalation control). */
-function scriptInstance(script: string, overrides: Partial<InstanceSpec> = {}): LspInstance {
+function scriptInstance(
+  script: string,
+  overrides: Partial<InstanceSpec> = {},
+  spawner: ConnectionSpawner = spawnSubprocess,
+): LspInstance {
   const instance = new LspInstance({
     command: process.execPath,
     args: ['-e', script],
@@ -95,7 +105,7 @@ function scriptInstance(script: string, overrides: Partial<InstanceSpec> = {}): 
     shutdownTimeoutMs: 150,
     killGraceMs: 150,
     ...overrides,
-  }, spawnSubprocess)
+  }, spawner)
   live.push(instance)
   return instance
 }
@@ -255,7 +265,7 @@ describe('LspInstance query and abort', () => {
       shutdownTimeoutMs: 100,
       killGraceMs: 100,
     }, failingWriter('textDocument/didOpen'))
-    await expect(run(instance, 'goToDefinition')).rejects.toThrow()
+    await expect(run(instance, 'goToDefinition')).rejects.toMatchObject({ name: 'LspError', code: 'LSP_SERVER_EXITED' })
     expect(instance.dead).toBe(true)
   })
 
@@ -264,13 +274,21 @@ describe('LspInstance query and abort', () => {
       shutdownTimeoutMs: 100,
       killGraceMs: 100,
     }, failingWriter('textDocument/definition'))
-    await expect(run(instance, 'goToDefinition')).rejects.toThrow(/fixture textDocument\/definition failure/)
+    await expect(run(instance, 'goToDefinition')).rejects.toMatchObject({
+      name: 'LspError',
+      code: 'LSP_SERVER_EXITED',
+      message: 'language server stopped accepting input: fixture textDocument/definition failure',
+    })
     expect(instance.dead).toBe(true)
   })
 
   it('rejects when the server lacks the operation capability', async () => {
     const instance = makeInstance({ LSP_FAKE_CAPS: JSON.stringify({ definitionProvider: false }), LSP_FAKE_DEF: 'null' })
-    await expect(run(instance, 'goToDefinition')).rejects.toThrow(/does not support goToDefinition/)
+    await expect(run(instance, 'goToDefinition')).rejects.toMatchObject({
+      name: 'LspError',
+      code: 'LSP_UNSUPPORTED_OPERATION',
+      message: 'server does not support goToDefinition',
+    })
   })
 
   it('propagates a server error response even when a signal is supplied (not an abort)', async () => {
@@ -278,7 +296,11 @@ describe('LspInstance query and abort', () => {
     // without treating it as an abort.
     const instance = makeInstance({ LSP_FAKE_ERROR: '1' })
     const controller = new AbortController()
-    await expect(run(instance, 'goToDefinition', controller.signal)).rejects.toThrow(/server refused/)
+    await expect(run(instance, 'goToDefinition', controller.signal)).rejects.toMatchObject({
+      name: 'LspError',
+      code: 'LSP_SERVER_ERROR',
+      message: 'language server rejected textDocument/definition with JSON-RPC error -32000: server refused the request',
+    })
   })
 
   it('keeps a settled result but awaits teardown when didClose cannot be written', async () => {
@@ -291,6 +313,32 @@ describe('LspInstance query and abort', () => {
       resolvedWorkspaceUri: pathToFileURL(ws).href,
     })
     expect(instance.dead).toBe(true)
+  })
+
+  it('reports the launch failure when the server executable cannot be spawned', async () => {
+    const instance = makeInstance({}, { command: join(root, 'missing-server') })
+    await expect(run(instance, 'goToDefinition')).rejects.toMatchObject({
+      name: 'LspError',
+      code: 'LSP_SPAWN_FAILED',
+      message: expect.stringMatching(/^language server process failed: .*ENOENT/) as string,
+    })
+    expect(instance.dead).toBe(true)
+  })
+
+  it.each([
+    ['a non-object result', 'null', 'LSP initialize result was not an object'],
+    ['no capabilities object', '{}', 'LSP initialize result had no capabilities object'],
+  ])('rejects an initialize result with %s', async (_label, result, message) => {
+    const script = 'let b=Buffer.alloc(0);'
+      + 'const fr=(s)=>{const x=Buffer.from(s);return Buffer.concat([Buffer.from(`Content-Length: ${x.length}\\r\\n\\r\\n`),x]);};'
+      + 'process.stdin.on("data",c=>{b=Buffer.concat([b,c]);const s=b.indexOf("\\r\\n\\r\\n");if(s<0)return;const len=Number(/(\\d+)/.exec(b.toString("ascii",0,s))[1]);const body=JSON.parse(b.toString("utf8",s+4,s+4+len));b=b.subarray(s+4+len);'
+      + `if(body.method==="initialize")process.stdout.write(fr(JSON.stringify({jsonrpc:"2.0",id:body.id,result:${result}})));});`
+    const instance = makeInstance({}, { args: ['-e', script], shutdownTimeoutMs: 100, killGraceMs: 100 })
+    await expect(run(instance, 'goToDefinition')).rejects.toMatchObject({
+      name: 'LspError',
+      code: 'LSP_MALFORMED_RESPONSE',
+      message,
+    })
   })
 
 })
@@ -337,24 +385,53 @@ describe('LspInstance disposal', () => {
     await expect(instance.dispose()).resolves.toBeUndefined()
   })
 
-  it('awaits a surviving managed-range helper on every concurrent dispose', async () => {
+  it('awaits a surviving managed-range helper on every concurrent dispose', async ({ task }) => {
+    // Route through LocalSubprocessRuntime so Windows uses Job Object containment instead of the
+    // taskkill fallback, whose waitForExit observes only the direct server child.
+    await ctx.use(LocalSubprocessRuntime)
     const marker = join(root, 'helper.pid')
-    const helper = 'process.on("SIGTERM",()=>{});setInterval(()=>{},1000);'
-    const script = 'const{spawn}=require("node:child_process");const{writeFileSync}=require("node:fs");'
-      + `const helper=spawn(process.execPath,["-e",${JSON.stringify(helper)}],{stdio:"ignore"});`
-      + `writeFileSync(${JSON.stringify(marker)},String(helper.pid));`
-      + RESPONDING_SERVER
-    const instance = scriptInstance(script, { shutdownTimeoutMs: 100, killGraceMs: 100 })
+    // Keep the SIGTERM survivor single-threaded on POSIX. Older systemd versions can fail
+    // to signal a scope while enumerating the exiting threads of a Node helper (systemd/systemd#33084).
+    const helper = process.platform === 'win32'
+      ? [process.execPath, '-e', 'process.on("SIGTERM", () => {}); process.stdout.write("ready"); setInterval(() => {}, 1000)']
+      : ['/bin/sh', '-c', 'trap "" TERM; echo ready; exec sleep 600']
+    const script = `
+      const { spawn } = require('node:child_process')
+      const { writeFileSync } = require('node:fs')
+      const [command, ...args] = ${JSON.stringify(helper)}
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] })
+      child.stdout.once('data', () => {
+        writeFileSync(${JSON.stringify(marker)}, String(child.pid))
+        ${RESPONDING_SERVER}
+      })
+    `
+    const instance = scriptInstance(
+      script,
+      { shutdownTimeoutMs: 100, killGraceMs: 100 },
+      spec => ctx.subprocess.spawn(spec),
+    )
     await run(instance, 'goToDefinition')
     const helperPid = Number(await readFile(marker, 'utf8'))
-    try {
-      const first = instance.dispose()
+    const disposeAndCheck = async () => {
       await instance.dispose()
       expect(processAlive(helperPid)).toBe(false)
-      await first
-    } finally {
-      if (processAlive(helperPid)) process.kill(helperPid, 'SIGKILL')
-      await waitForProcessExit(helperPid)
+    }
+    try {
+      expect(processAlive(helperPid)).toBe(true)
+      const outcomes = await Promise.allSettled([disposeAndCheck(), disposeAndCheck()])
+      for (const outcome of outcomes) {
+        if (outcome.status === 'rejected') throw outcome.reason
+      }
+    } catch (failure) {
+      if (processAlive(helperPid)) {
+        try {
+          process.kill(helperPid, 'SIGKILL')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+        }
+        await waitForProcessExit(helperPid, task.timeout)
+      }
+      throw failure
     }
   })
 

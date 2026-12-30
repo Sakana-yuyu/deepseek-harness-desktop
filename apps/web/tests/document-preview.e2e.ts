@@ -12,7 +12,7 @@ import { realOfficeBytes } from './office-fixture.ts'
 import { excelFixture, excelFreezeFixture, excelHtmlFixture, excelHtmlText, meetingMinutesFixture } from '../../../packages/client/ui-sidebar-documentpreview/tests/excel-fixture.ts'
 import { excelDrawingFixture } from '../../../packages/client/ui-sidebar-documentpreview/tests/excel-drawing-fixture.ts'
 import { xlsFixture } from '../../../packages/client/ui-sidebar-documentpreview/tests/xls-fixture.ts'
-import { pdfFixture, selectionPdfFixture } from '../../../packages/client/ui-sidebar-documentpreview/tests/pdf-fixture.ts'
+import { customPagesPdfFixture, pdfFixture, selectionPdfFixture } from '../../../packages/client/ui-sidebar-documentpreview/tests/pdf-fixture.ts'
 import { assertFixtureInventory, compareOrRefreshGolden, launchWebScaffold, watchConsole, webSnapshotMode, type WebScaffold } from './scaffold.ts'
 import { openSettings, connectFreshWorkspace, connectFreshWorkspaceZh, newEnglishPage, saveFailureShot, scrollIntoView } from './support.ts'
 
@@ -43,31 +43,43 @@ async function expectDocumentLoading(preview: Locator): Promise<void> {
   await expect.poll(() => loading.textContent()).toBe('Rendering document...')
   await expect.poll(() => loading.evaluate((node) => {
     const body = node.closest('[data-textpreview-body]')!.getBoundingClientRect()
-    const spinner = node.querySelector('svg')!.getBoundingClientRect()
-    const label = node.querySelector('span')!.getBoundingClientRect()
+    const spinner = node.querySelector('[data-state="ongoing"]')!.getBoundingClientRect()
+    const label = node.querySelector('[data-document-loading] > span:last-child')!.getBoundingClientRect()
     return Math.max(Math.abs(spinner.width - 28), Math.abs(spinner.height - 28),
       Math.abs(spinner.x + spinner.width / 2 - body.x - body.width / 2),
       Math.abs((spinner.top + label.bottom) / 2 - body.y - body.height / 2))
   })).toBeLessThanOrEqual(1)
 }
 
+/** The full-page bitmap, excluding any detail bitmap that PDF.js overlays. */
+function pdfCanvas(preview: Locator, page: number): Locator {
+  return preview.getByRole('region', { name: `PDF page ${page}`, exact: true }).locator('.canvasWrapper > canvas[role="presentation"]')
+}
+
 /** Paper edges expose the document backdrop even when fixed zoom overflows the viewport. */
 async function expectPdfPageSpacing(preview: Locator): Promise<void> {
-  await preview.getByRole('img', { name: 'PDF page 2', exact: true }).waitFor({ state: 'visible' })
-  await expect.poll(() => preview.locator('[data-pdf-preview]').evaluate((node) => {
-    const body = node.getBoundingClientRect()
-    const pages = [...node.querySelectorAll('canvas')].map(page => page.getBoundingClientRect())
-    const first = pages[0]!
-    const last = pages.at(-1)!
-    const inset = Math.min(first.top - body.top, body.bottom - last.bottom,
-      ...pages.flatMap(page => [page.left - body.left, body.right - page.right]))
-    return Math.max(Math.abs(pages[1]!.top - first.bottom - 12), 12 - inset)
+  await preview.getByRole('region', { name: 'PDF page 2', exact: true }).waitFor({ state: 'visible' })
+  await expect.poll(() => preview.locator('[data-document-zoom-scrollport]').evaluate((pane) => {
+    const origin = pane.getBoundingClientRect()
+    const left = origin.left - pane.scrollLeft
+    const top = origin.top - pane.scrollTop
+    // A page keeps its side insets as transparent borders, so the paper is its padding box.
+    const papers = [...pane.querySelectorAll('.page[data-page-number]')].map((page) => {
+      const box = page.getBoundingClientRect()
+      return { left: box.left + page.clientLeft, top: box.top + page.clientTop,
+        right: box.left + page.clientLeft + page.clientWidth, bottom: box.top + page.clientTop + page.clientHeight }
+    })
+    const first = papers[0]!
+    const last = papers.at(-1)!
+    const inset = Math.min(first.top - top, top + pane.scrollHeight - last.bottom,
+      ...papers.flatMap(paper => [paper.left - left, left + pane.scrollWidth - paper.right]))
+    return Math.max(Math.abs(papers[1]!.top - first.bottom - 12), 12 - inset)
   })).toBeLessThanOrEqual(1)
 }
 
 /** Exercise native browser selection and copy, including the text overlay's canvas alignment. */
 async function copyPdfText(page: Page, preview: Locator, expected: string): Promise<void> {
-  const text = preview.locator('[data-pdf-text] span:not(.markedContent)').filter({ hasText: expected }).first()
+  const text = preview.locator('.textLayer span:not(.markedContent)').filter({ hasText: expected }).first()
   await text.waitFor({ state: 'visible' })
   await expect.poll(() => text.evaluate(node => getComputedStyle(node).userSelect)).toBe('text')
   await expect.poll(() => text.evaluate(node => ({
@@ -79,8 +91,8 @@ async function copyPdfText(page: Page, preview: Locator, expected: string): Prom
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(page.url()).origin })
   await page.keyboard.press('ControlOrMeta+C')
   await expect.poll(() => page.evaluate(async () => (await navigator.clipboard.readText()).trim())).toBe(expected)
-  await expect.poll(() => preview.locator('[data-pdf-page]').first().evaluate((node) => {
-    const canvas = node.querySelector('canvas')!.getBoundingClientRect()
+  await expect.poll(() => preview.locator('.page[data-page-number]').first().evaluate((node) => {
+    const canvas = node.querySelector<HTMLCanvasElement>('.canvasWrapper > canvas[role="presentation"]')!.getBoundingClientRect()
     const layer = node.querySelector('.textLayer')!.getBoundingClientRect()
     return Math.max(Math.abs(layer.width - canvas.width), Math.abs(layer.height - canvas.height),
       Math.abs(layer.left - canvas.left), Math.abs(layer.top - canvas.top))
@@ -109,16 +121,34 @@ async function canvasColor(canvas: Locator): Promise<string> {
   })
 }
 
-/** Wait for device resolution, subject to the page bitmap allocation limit. */
-async function expectPdfResolution(canvas: Locator): Promise<void> {
-  await expect.poll(() => canvas.evaluate((node) => {
-    const bitmap = node as HTMLCanvasElement
-    const width = Number.parseFloat(bitmap.style.getPropertyValue('--pdf-page-width'))
-    const height = Number.parseFloat(bitmap.style.getPropertyValue('--pdf-page-height'))
-    const expected = Math.min(bitmap.getBoundingClientRect().width * window.devicePixelRatio,
-      Math.sqrt(16_777_216 * width / height))
-    return Math.abs(bitmap.width - expected)
-  })).toBeLessThanOrEqual(1)
+/** A capped full-page bitmap needs a device-resolution overlay covering the visible part of the page. */
+async function expectPdfResolution(preview: Locator): Promise<void> {
+  await expect.poll(() => preview.locator('[data-document-zoom-scrollport]').evaluate((node) => {
+    const pane = node.getBoundingClientRect()
+    let visible = false
+    for (const page of node.querySelectorAll('.page[data-page-number]')) {
+      // The paper is the page's padding box; its transparent borders are the side insets.
+      const outer = page.getBoundingClientRect()
+      const left = Math.max(pane.left, outer.left + page.clientLeft)
+      const top = Math.max(pane.top, outer.top + page.clientTop)
+      const right = Math.min(pane.left + node.clientWidth, outer.left + page.clientLeft + page.clientWidth)
+      const bottom = Math.min(pane.top + node.clientHeight, outer.top + page.clientTop + page.clientHeight)
+      if (right <= left || bottom <= top) continue
+      visible = true
+      const bitmap = [...page.querySelectorAll<HTMLCanvasElement>('.canvasWrapper > canvas')].at(-1)
+      if (!bitmap) return false
+      const box = bitmap.getBoundingClientRect()
+      if (box.left > left + 1 || box.top > top + 1 || box.right < right - 1 || box.bottom < bottom - 1) return false
+      // Detail canvas percentages scale with the rounded page dimensions.
+      const style = getComputedStyle(page)
+      const roundX = Number.parseFloat(style.getPropertyValue('--scale-round-x'))
+      const roundY = Number.parseFloat(style.getPropertyValue('--scale-round-y'))
+      const dx = Math.abs(bitmap.width / window.devicePixelRatio - box.width)
+      const dy = Math.abs(bitmap.height / window.devicePixelRatio - box.height)
+      if (!(dx <= roundX && dy <= roundY)) return false
+    }
+    return visible
+  })).toBe(true)
 }
 
 /** Select a workspace file through the Files tab and wait for its preview identity. */
@@ -165,7 +195,7 @@ async function expectExcelLayout(excel: Locator): Promise<void> {
       Math.abs(scroller.left - tabs.left), scroller.right - controls[0]!.left,
       ...controls.map((control, index) => control.right - (controls[index + 1]?.left ?? tabs.right)))
   })).toBeLessThanOrEqual(1)
-  expect(await excel.locator('.fortune-sheettab-scroll, .fortune-zoom-button').evaluateAll(controls => controls.every((control) => {
+  await expect.poll(() => excel.locator('.fortune-sheettab-scroll, .fortune-zoom-button').evaluateAll(controls => controls.every((control) => {
     const rect = control.getBoundingClientRect()
     return control.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
   }))).toBe(true)
@@ -581,7 +611,7 @@ else process.exit(1);
     // keeps the host's application catalog empty, so the Session-header split
     // button stays off every platform while the pinned desktop serves the file controls.
     scaffold = await launchWebScaffold({
-      developerTools: false, replayFixture: FIXTURE, paceMs: 5, compareReplaySession: false, extraOverlayPath: [PAGING_PATCH, fileURLToPath(new URL('./fixtures/native-open-on.patch.yml', import.meta.url))],
+      developerTools: false, replayFixture: FIXTURE, paceMs: 5, compareReplaySession: false, extraOverlayPath: PAGING_PATCH,
       openInAppEnvironment: createLaunchEnvironmentSnapshot([{ source: 'process', values: { SSH_CONNECTION: '10.0.0.2 55000 10.0.0.9 22' } }]),
     })
     browser = await chromium.launch()
@@ -610,7 +640,9 @@ else process.exit(1);
       await mkdir(SHOT_DIR, { recursive: true })
       await saveFailureShot(page, `screenshots/0908-document-preview/smoke-${process.pid}`)
     })
-    expect(await page.locator('[data-slot="conversation.hero.agentPreset"] button').count()).toBe(0)
+    await page.locator('[data-slot="conversation.hero.agentPreset"]').getByRole('button', { name: 'Legacy mode', exact: true }).click()
+    await page.getByRole('menuitem', { name: /^Agent Mode/ }).waitFor()
+    await page.keyboard.press('Escape')
     expect(scaffold.ctx.settings.describe().find(row => row.ns === 'ui-settings')?.value).toEqual({ enabled: false })
     const settled = scaffold.whenTurnSettled()
     const input = page.locator('[data-composer-input]').first()
@@ -686,6 +718,7 @@ else process.exit(1);
       ].join('')),
       writeFile(join(cwd, 'smoke.pdf'), pdfFixture()),
       writeFile(join(cwd, 'user-unit.pdf'), pdfFixture(2)),
+      writeFile(join(cwd, 'mixed-widths.pdf'), pdfFixture(1, 0, 1200)),
       ...[90, 180, 270].map(rotation => writeFile(join(cwd, `rotated-${rotation}.pdf`), pdfFixture(4, rotation))),
       writeFile(join(cwd, 'selection.pdf'), selectionPdfFixture()),
       writeFile(join(cwd, 'budget.xlsx'), await excelFixture()),
@@ -711,7 +744,7 @@ else process.exit(1);
     const initialFilesClose = await filesTab.locator('[data-dockkit-tab-close]').count()
     expect(initialFilesClose).toBe(1)
     await filesTab.click({ button: 'right' })
-    expect(await page.locator('[data-dockkit-tab-menu]:visible').count()).toBe(1)
+    await page.locator('[data-context-menu][role="menu"]').waitFor()
     await page.keyboard.press('Escape')
     await addTab.waitFor({ state: 'visible' })
     const initialAdd = await addTab.count()
@@ -779,27 +812,26 @@ else process.exit(1);
     expect(markdownTabId).not.toBeNull()
     const tabCount = await column.locator('[data-dockkit-tab]').count()
     const markdownViewers = [await viewer.innerText()]
-    const sourceFonts: Array<{ fontSize: string; lineHeight: string }> = []
-    for (const label of ['Code', 'Plain text']) {
-      await viewer.click()
-      await page.getByRole('menuitem', { name: label, exact: true }).click()
-      await expect.poll(() => viewer.innerText()).toBe(label)
-      if (label === 'Code') {
-        await preview.locator('.shiki').waitFor({ timeout: 15_000 })
-        expect(await preview.locator('.shiki').textContent()).toBe(markdownText)
-      } else {
-        await expect.poll(async () => (await preview.locator('[data-textpreview-line]').first().textContent())?.trim()).toBe('# Markdown smoke')
-      }
-      const source = label === 'Code' ? preview.locator('.shiki') : preview.locator('[data-textpreview-line]').first()
-      sourceFonts.push(await source.evaluate((node) => {
-        const style = getComputedStyle(node)
-        return { fontSize: style.fontSize, lineHeight: style.lineHeight }
-      }))
-      expect(await markdownTab.getAttribute('data-dockkit-tab')).toBe(markdownTabId)
-      expect(await column.locator('[data-dockkit-tab]').count()).toBe(tabCount)
-      markdownViewers.push(await viewer.innerText())
+    const codeBlock = preview.locator('[data-code-viewer]')
+    const copyCode = codeBlock.getByRole('button', { name: /^(Copy|Copied)$/ })
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(page.url()).origin })
+    // Virtualized source lines only cover the viewport. Copy includes all loaded pages; normalize CRLFs from the Windows clipboard.
+    const copiedSource = async () => {
+      const readCopied = () => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll('\r\n', '\n'))
+      await page.evaluate(() => navigator.clipboard.writeText(''))
+      await copyCode.click()
+      await expect.poll(readCopied).not.toBe('')
+      return await readCopied()
     }
-    expect(sourceFonts[1]).toEqual(sourceFonts[0])
+    await viewer.click()
+    await expect.poll(() => page.getByRole('menuitem').allInnerTexts()).toEqual(['Markdown', 'Code'])
+    await page.getByRole('menuitem', { name: 'Code', exact: true }).click()
+    await expect.poll(() => viewer.innerText()).toBe('Code')
+    await expect.poll(async () => (await codeBlock.locator('.cm-line').first().textContent())?.trim()).toBe('# Markdown smoke')
+    expect(await copiedSource()).toBe(markdownText)
+    expect(await markdownTab.getAttribute('data-dockkit-tab')).toBe(markdownTabId)
+    expect(await column.locator('[data-dockkit-tab]').count()).toBe(tabCount)
+    markdownViewers.push(await viewer.innerText())
     sections.push([
       '## Markdown', '',
       `- Heading: ${heading}`,
@@ -849,8 +881,8 @@ else process.exit(1);
     ].join('\n'))
     await openSettings(page, 'en')
     const settings = page.getByRole('dialog', { name: 'Settings' })
-    await settings.getByRole('switch', { name: 'Coding Tools' }).click()
-    await expect.poll(() => settings.getByRole('switch', { name: 'Coding Tools' }).getAttribute('aria-checked')).toBe('true')
+    await settings.getByRole('switch', { name: 'Show coding view' }).click()
+    await expect.poll(() => settings.getByRole('switch', { name: 'Show coding view' }).getAttribute('aria-checked')).toBe('true')
     await successShot(page, 'developer-tools-setting')
     await settings.getByRole('button', { name: 'Close', exact: true }).click()
     await expect.poll(() => iframe.getAttribute('sandbox')).toBe('allow-scripts')
@@ -909,7 +941,7 @@ else process.exit(1);
     ].join('\n'))
 
     await openFile('smoke.pdf')
-    const canvas = preview.getByRole('img', { name: 'PDF page 1', exact: true })
+    const canvas = pdfCanvas(preview, 1)
     await canvas.waitFor({ state: 'visible', timeout: 30_000 })
     expect(await viewer.count()).toBe(0)
     const zoomControls = preview.locator('[data-document-zoom-controls]')
@@ -918,7 +950,7 @@ else process.exit(1);
     await hideDocumentZoom(page, preview)
     pdfZoom = await revealDocumentZoom(page, preview)
     const pdfWidth = (await canvas.boundingBox())!.width
-    const pdfIntrinsicWidth = await canvas.evaluate(node => Number.parseFloat(node.style.getPropertyValue('--pdf-page-width')))
+    const pdfIntrinsicWidth = 120 * 96 / 72 // pdfFixture's 120-point MediaBox.
     await expect.poll(() => pdfZoom.innerText()).toBe(`${String(Math.round(pdfWidth / pdfIntrinsicWidth * 100))}%`)
     await pdfZoom.click()
     await page.getByRole('menuitem', { name: '100%', exact: true }).click()
@@ -927,21 +959,21 @@ else process.exit(1);
     await pdfZoom.click()
     await page.getByRole('menuitem', { name: '150%', exact: true }).click()
     await expect.poll(async () => (await canvas.boundingBox())!.width / pdfIntrinsicWidth).toBeCloseTo(1.5, 1)
-    await expectPdfResolution(canvas)
+    await expectPdfResolution(preview)
     await expectPdfPageSpacing(preview)
     pdfZoom = await revealDocumentZoom(page, preview)
     await pdfZoom.click()
     await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
     await expect.poll(async () => (await canvas.boundingBox())!.width).toBeCloseTo(pdfWidth, 0)
-    await expectPdfResolution(canvas)
-    expect(await preview.locator('[data-pdf-page]').count()).toBe(2)
+    await expectPdfResolution(preview)
+    expect(await preview.locator('.page[data-page-number]').count()).toBe(2)
     await expect.poll(() => canvasColor(canvas), { timeout: 30_000 }).toBe('red')
     const firstColor = await canvasColor(canvas)
     expect(firstColor).toBe('red')
     const workerNames = await Promise.all(page.workers().map(worker => worker.evaluate(() => self.name)))
     expect(workerNames).toContain('dsh-pdf')
-    await scrollIntoView(preview.locator('[data-pdf-page="2"]'))
-    const secondPage = preview.getByRole('img', { name: 'PDF page 2', exact: true })
+    await scrollIntoView(preview.locator('.page[data-page-number="2"]'))
+    const secondPage = pdfCanvas(preview, 2)
     await secondPage.waitFor({ state: 'visible', timeout: 30_000 })
     await expect.poll(() => canvasColor(secondPage), { timeout: 30_000 }).toBe('blue')
     const secondColor = await canvasColor(secondPage)
@@ -960,7 +992,7 @@ else process.exit(1);
     await filesTab.click()
     await column.locator('[data-files-state="tree"]').waitFor({ state: 'visible' })
     await pdfTab.click()
-    await scrollIntoView(preview.locator('[data-pdf-page="2"]'))
+    await scrollIntoView(preview.locator('.page[data-page-number="2"]'))
     await secondPage.waitFor({ state: 'visible', timeout: 30_000 })
     await expect.poll(() => canvasColor(secondPage), { timeout: 30_000 }).toBe('blue')
     const restoredColor = await canvasColor(secondPage)
@@ -972,7 +1004,7 @@ else process.exit(1);
       '## PDF', '',
       `- Viewer menu hidden: ${String(await viewer.count() === 0)}`,
       `- Worker: ${workerNames.find(name => name === 'dsh-pdf')}`,
-      `- Continuous pages: ${await preview.locator('[data-pdf-page]').count()}`,
+      `- Continuous pages: ${await preview.locator('.page[data-page-number]').count()}`,
       '- Zoom reveal: hidden -> bottom hover -> delayed hidden',
       '- Zoom modes: fit width -> 100% -> 150% -> fit width',
       '- Paper layout: 12px page gaps and outer backdrop insets in both themes',
@@ -984,11 +1016,59 @@ else process.exit(1);
     ].join('\n'))
 
     await openFile('user-unit.pdf')
-    await preview.getByRole('img', { name: 'PDF page 1', exact: true }).waitFor({ state: 'visible' })
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible' })
     await copyPdfText(page, preview, 'Selectable PDF text')
     sections.push('## PDF page units\n\n- UserUnit 2: selected and copied text aligns with the canvas')
 
     const viewportSize = page.viewportSize()!
+    await openFile('mixed-widths.pdf')
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible' })
+    await preview.getByRole('region', { name: 'PDF page 2', exact: true }).waitFor({ state: 'visible' })
+    const mixedPane = preview.locator('[data-document-zoom-scrollport]')
+    // Paper edges within the scrollable width; a page's transparent borders are its side insets.
+    const mixedPapers = async () => await mixedPane.evaluate(node => ({
+      pane: node.clientWidth,
+      scroll: node.scrollWidth,
+      papers: [...node.querySelectorAll('.page[data-page-number]')].map((page) => {
+        const left = page.getBoundingClientRect().left + page.clientLeft - node.getBoundingClientRect().left + node.scrollLeft
+        return { left, width: page.clientWidth }
+      }),
+    }))
+    const secondIntrinsicWidth = 1200 * 96 / 72 // The fixture's second 1200-point MediaBox.
+    // The 160px first page is not enlarged, so the 1600px second page overflows until it is loaded and fitted.
+    await expect.poll(async () => {
+      const { pane, scroll, papers } = await mixedPapers()
+      const [first, second] = papers as [typeof papers[number], typeof papers[number]]
+      return Math.max(Math.abs(first.left - (pane - first.left - first.width)), Math.abs(second.left - 12),
+        Math.abs(second.width - secondIntrinsicWidth), Math.abs(scroll - second.width - 24))
+    }).toBeLessThanOrEqual(1)
+    const mixedZoom = await revealDocumentZoom(page, preview)
+    await expect.poll(() => mixedZoom.innerText()).toBe('100%')
+    await mixedZoom.click()
+    await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
+    const fittedPercent = `${String(Math.round(((await mixedPapers()).pane - 24) / secondIntrinsicWidth * 100))}%`
+    await expect.poll(() => mixedZoom.innerText()).toBe(fittedPercent)
+    await expect.poll(async () => {
+      const { pane, scroll, papers } = await mixedPapers()
+      const [first, second] = papers as [typeof papers[number], typeof papers[number]]
+      return Math.max(Math.abs(first.left - (pane - first.left - first.width)), Math.abs(second.left - 12),
+        Math.abs(second.width - (pane - 24)), scroll - pane)
+    }).toBeLessThanOrEqual(1)
+    await expectPdfResolution(preview)
+    const mixedFitted = await mixedPapers()
+    try {
+      await page.setViewportSize({ ...viewportSize, width: 1280 })
+      await expect.poll(async () => (await mixedPapers()).pane).not.toBe(mixedFitted.pane)
+      expect((await mixedPapers()).papers[1]!.width).toBeCloseTo(mixedFitted.papers[1]!.width, 0)
+      expect(await mixedZoom.innerText()).toBe(fittedPercent)
+    } finally { await page.setViewportSize(viewportSize) }
+    sections.push([
+      '## PDF mixed page widths', '',
+      '- Narrow page: centered in the pane',
+      '- Wide page: overflows to the right between 12px side insets',
+      '- Fit width: sets the percentage that fits the page at the middle of the pane, and keeps it after resizing',
+    ].join('\n'))
+
     try {
       for (const rotation of [90, 180, 270]) {
         await openFile(`rotated-${rotation}.pdf`)
@@ -996,8 +1076,8 @@ else process.exit(1);
           await page.setViewportSize({ ...viewportSize, width })
           await copyPdfText(page, preview, 'Selectable PDF text')
           // The fixture's only black pixels are text; canvas ink is independent of the overlay geometry.
-          await expect.poll(() => preview.locator('[data-pdf-page]').first().evaluate((node) => {
-            const canvas = node.querySelector('canvas')!
+          await expect.poll(() => preview.locator('.page[data-page-number]').first().evaluate((node) => {
+            const canvas = node.querySelector<HTMLCanvasElement>('.canvasWrapper > canvas[role="presentation"]')!
             const canvasBox = canvas.getBoundingClientRect()
             const textBox = node.querySelector('.textLayer span')!.getBoundingClientRect()
             const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
@@ -1018,12 +1098,11 @@ else process.exit(1);
     sections.push('## PDF page rotation\n\n- 90, 180, 270 degrees: selection and copied text align with canvas ink before and after resizing')
 
     await openFile('selection.pdf')
-    await preview.getByRole('img', { name: 'PDF page 1', exact: true }).waitFor({ state: 'visible' })
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible' })
     const selectionLayer = preview.locator('.textLayer')
     const selectionText = selectionLayer.locator('span:not(.markedContent)')
     const titleText = selectionText.filter({ hasText: 'JOURNAL' })
     const priorityText = selectionText.filter({ hasText: 'HIGH / MEDIUM / LOW' }).first()
-    // The text resize observer aligns the overlay after the canvas becomes visible.
     await titleText.waitFor({ state: 'visible' })
     await priorityText.waitFor({ state: 'visible' })
     const titleBox = await titleText.boundingBox()
@@ -1058,7 +1137,7 @@ else process.exit(1);
     sections.push('## PDF drag selection\n\n- Table selection: forward and backward drags exclude later sections\n- Line-break highlight: transparent\n- Text selection: translucent blue in light and dark themes; canvas text remains visible\n- Mouse release preserves the selected text')
 
     const pngResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/workspaceFiles/readBytes'
-      && (response.request().postDataJSON() as { payload: { args: { path: string } } }).payload.args.path === 'tiny.png')
+      && (response.request().postDataJSON() as { payload: { args: { location: { path: string } } } }).payload.args.location.path.endsWith('/tiny.png'))
     await openFile('tiny.png')
     const transferred = await pngResponse
     expect(transferred.headers()['content-type']).toMatch(/^multipart\/form-data;/)
@@ -1079,7 +1158,7 @@ else process.exit(1);
       width: (node as HTMLImageElement).naturalWidth,
       height: (node as HTMLImageElement).naturalHeight,
       draggable: (node as HTMLImageElement).draggable,
-    }))).toEqual({ width: 1, height: 1, draggable: false })
+    }))).toEqual({ width: 1, height: 1, draggable: true })
     const centering = await tinyImage.evaluate((node) => {
       const image = node.getBoundingClientRect()
       const scroller = node.closest('[data-textpreview-body]')?.getBoundingClientRect()
@@ -1102,10 +1181,51 @@ else process.exit(1);
     await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
     await expect.poll(() => imageZoom.innerText()).toBe('100%')
 
+    await tinyImage.dragTo(input)
+    const draggedPreview = page.getByRole('group', { name: 'Pending attachments', exact: true }).getByRole('img')
+    await draggedPreview.waitFor({ state: 'visible', timeout: 5000 })
+    const draggedBytes = await draggedPreview.evaluate(async (node: HTMLImageElement) =>
+      Array.from(new Uint8Array(await (await fetch(node.src)).arrayBuffer())))
+    expect(Buffer.from(draggedBytes)).toEqual(TINY_PNG)
+    expect(await input.innerText()).toBe('')
+    await page.getByRole('button', { name: 'Remove image tiny.png', exact: true }).click()
+    const endedDrag = await tinyImage.evaluateHandle((node) => {
+      const proof = { token: '', started: false, ended: false }
+      window.addEventListener('dragstart', (event) => {
+        proof.token = event.dataTransfer!.getData('application/x-dsh-file')
+        proof.started = event.isTrusted && proof.token !== ''
+      }, { once: true })
+      node.addEventListener('dragend', (event) => { proof.ended = event.isTrusted && !node.isConnected }, { once: true })
+      return proof
+    })
+    const tinyRect = (await tinyImage.boundingBox())!
+    const inputRect = (await input.boundingBox())!
+    await page.mouse.move(tinyRect.x + tinyRect.width / 2, tinyRect.y + tinyRect.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(tinyRect.x - 20, tinyRect.y, { steps: 4 })
+    await expect.poll(() => endedDrag.evaluate(proof => proof.started)).toBe(true)
+    const tinyTab = column.locator('[data-dockkit-tab]').filter({ has: page.getByText('tiny.png', { exact: true }) })
+    await tinyTab.locator('[data-dockkit-tab-close]').evaluate((button: HTMLElement) => { button.click() })
+    await tinyImage.waitFor({ state: 'detached' })
+    await page.mouse.move(inputRect.x + inputRect.width / 2, inputRect.y + inputRect.height / 2, { steps: 5 })
+    await page.mouse.up()
+    await draggedPreview.waitFor({ state: 'visible', timeout: 5000 })
+    expect(Buffer.from(await draggedPreview.evaluate(async (node: HTMLImageElement) =>
+      Array.from(new Uint8Array(await (await fetch(node.src)).arrayBuffer()))))).toEqual(TINY_PNG)
+    await expect.poll(() => endedDrag.evaluate(proof => proof.ended)).toBe(true)
+    await page.getByRole('button', { name: 'Remove image tiny.png', exact: true }).click()
+    const retiredToken = await endedDrag.evaluate(proof => proof.token)
+    await input.evaluate((node, token) => {
+      const dataTransfer = new DataTransfer()
+      dataTransfer.setData('application/x-dsh-file', token)
+      node.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer }))
+    }, retiredToken)
+    expect(await draggedPreview.count()).toBe(0)
+    await endedDrag.dispose()
     await openFile('large.svg')
     await expect.poll(() => viewer.innerText()).toBe('Image')
     await viewer.click()
-    await page.getByRole('menuitem', { name: 'Plain text', exact: true }).waitFor({ timeout: 15_000 })
+    await page.getByRole('menuitem', { name: 'Code', exact: true }).waitFor({ timeout: 15_000 })
     await page.keyboard.press('Escape')
     const largeImage = preview.getByRole('img', { name: 'Image preview: large.svg', exact: true })
     await largeImage.waitFor({ state: 'visible', timeout: 15_000 })
@@ -1140,6 +1260,17 @@ else process.exit(1);
     await page.getByRole('menuitem', { name: '100%', exact: true }).click()
     await expect.poll(async () => (await largeImage.boundingBox())!.width).toBeCloseTo(1200, 0)
     expect(await imageScrollport.evaluate(node => node.scrollWidth > node.clientWidth)).toBe(true)
+    await imageScrollport.evaluate((node) => { node.scrollLeft = 0; node.scrollTop = 0 })
+    const panBox = await imageScrollport.boundingBox()
+    if (panBox === null) throw new Error('image viewport missing')
+    await expect.poll(() => largeImage.evaluate(node => getComputedStyle(node).cursor)).toBe('grab')
+    await page.mouse.move(panBox.x + 180, panBox.y + 180)
+    await page.mouse.down()
+    await page.mouse.move(panBox.x + 100, panBox.y + 100, { steps: 8 })
+    await expect.poll(() => imageScrollport.evaluate(node => [node.scrollLeft, node.scrollTop])).toEqual([80, 80])
+    await expect.poll(() => largeImage.evaluate(node => getComputedStyle(node).cursor)).toBe('grabbing')
+    await page.mouse.up()
+    await expect.poll(() => largeImage.evaluate(node => getComputedStyle(node).cursor)).toBe('grab')
     svgZoom = await revealDocumentZoom(page, preview)
     await svgZoom.click()
     await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
@@ -1148,20 +1279,22 @@ else process.exit(1);
     expect(await page.locator('html').getAttribute('data-image-preview-escape')).toBeNull()
     sections.push([
       '## Image zoom', '',
+      '- Contained sidebar PNG drags into the composer as an original-byte image attachment',
       '- Small PNG fit width remains at intrinsic size; 200% doubles it',
       '- SVG fit width -> 100% -> fit width toggles horizontal overflow: false -> true -> false',
       '- Image and Blob identities remain stable while zoom changes',
+      '- Overflowing image drag pans both axes by 80px; releasing restores the grab cursor',
     ].join('\n'))
 
     const releaseRead = Promise.withResolvers<undefined>()
     let waitingForRead = false
     const readPage = scaffold.ctx.workspaceFiles.read.bind(scaffold.ctx.workspaceFiles)
-    const heldRead = vi.spyOn(scaffold.ctx.workspaceFiles, 'read').mockImplementation(async (agent, path, range, signal) => {
-      if (path === 'pages.ts' && (range.offset ?? 1) === 1) {
+    const heldRead = vi.spyOn(scaffold.ctx.workspaceFiles, 'read').mockImplementation(async (scope, location, range, signal) => {
+      if (location.path.endsWith('/pages.ts') && (range.offset ?? 1) === 1) {
         waitingForRead = true
         await releaseRead.promise
       }
-      return readPage(agent, path, range, signal)
+      return readPage(scope, location, range, signal)
     })
     let initialReading = false
     try {
@@ -1171,7 +1304,7 @@ else process.exit(1);
       await expectDocumentLoading(preview)
       initialReading = await reading.isVisible()
       expect(initialReading).toBe(true)
-      expect(await preview.locator('[data-code-preview]').count()).toBe(0)
+      expect(await preview.locator('[data-code-viewer]').count()).toBe(0)
       const bounds = await reading.evaluate((node) => {
         const body = node.closest('[data-textpreview-body]')
         if (body === null) throw new Error('reading indicator has no document body')
@@ -1186,34 +1319,25 @@ else process.exit(1);
       releaseRead.resolve(undefined)
       heldRead.mockRestore()
     }
-    await expect.poll(() => viewer.innerText()).toBe('Code')
-    const highlightedLines = preview.locator('.shiki .line')
-    await expect.poll(() => highlightedLines.count(), { timeout: 15_000 }).toBe(PAGE_LINES)
-    const codeBlock = preview.locator('.md-code-block')
-    const codeScrollport = preview.locator('[data-code-block-content]')
-    expect(await codeBlock.getAttribute('data-line-numbers')).toBe('true')
-    await expect.poll(() => highlightedLines.first().evaluate(node => getComputedStyle(node, '::before').content))
-      .not.toMatch(/^(?:none|normal)$/u)
-    const numbering = await highlightedLines.first().evaluate((node) => {
-      const line = getComputedStyle(node)
-      const before = getComputedStyle(node, '::before')
-      return {
-        counterIncrement: line.counterIncrement,
-        gutterWidth: Number.parseFloat(before.width),
-        sourceInset: Number.parseFloat(line.paddingInlineStart),
-      }
-    })
-    expect(numbering.counterIncrement).toBe('source-line 1')
-    expect(numbering.gutterWidth).toBeGreaterThan(0)
-    expect(numbering.sourceInset).toBeGreaterThan(numbering.gutterWidth)
-    const prefix = await highlightedLines.allTextContents()
+    await codeBlock.waitFor()
+    expect(await viewer.count()).toBe(0)
+    const codeScrollport = codeBlock.locator('.cm-scroller')
+    const firstLine = codeBlock.locator('.cm-line').first()
+    await firstLine.locator('span').first().waitFor({ timeout: 15_000 })
+    expect(await firstLine.textContent()).toBe(codeLines[0])
+    const firstLineNumber = codeScrollport.locator('.cm-lineNumbers').getByText('1', { exact: true })
+    await firstLineNumber.waitFor()
+    await expect.poll(() => firstLineNumber.evaluate((node) => {
+      const gutter = node.getBoundingClientRect()
+      const line = node.closest('.cm-scroller')!.querySelector('.cm-line')!.getBoundingClientRect()
+      return gutter.width > 0 && gutter.right <= line.left && Math.abs(gutter.top - line.top) < 1
+    })).toBe(true)
+    const prefix = (await copiedSource()).split('\n')
     expect(prefix).toEqual(codeLines.slice(0, PAGE_LINES))
     await expect.poll(() => preview.locator('[data-textpreview-more]').isEnabled()).toBe(true)
     await scrollForNextPage(codeScrollport)
-    await expect.poll(() => highlightedLines.count(), { timeout: 15_000 }).toBe(codeLines.length)
-    const completed = await highlightedLines.allTextContents()
-    expect(completed).toEqual(codeLines)
     await expect.poll(() => preview.locator('[data-textpreview-more]').count()).toBe(0)
+    await expect.poll(() => codeBlock.locator('.cm-line').last().textContent()).toBe(codeLines.at(-1))
     const scrollTop = await codeScrollport.evaluate((node) => {
       const target = Math.floor((node.scrollHeight - node.clientHeight) / 2)
       if (target <= 0) throw new Error('code fixture does not overflow the document body')
@@ -1221,31 +1345,27 @@ else process.exit(1);
       return target
     })
     await expect.poll(() => codeScrollport.evaluate((node) => {
-      const codeBlock = node.parentElement
-      const banner = codeBlock?.firstElementChild
-      const firstLine = node.querySelector('.shiki .line')
-      if (!(banner instanceof HTMLElement) || firstLine === null) throw new Error('missing rendered code banner or source line')
+      const toolbar = node.closest('[data-code-viewer]')?.firstElementChild
+      const line = node.querySelector('.cm-line')
+      if (toolbar == null || line === null) throw new Error('missing code toolbar or source line')
       const bounds = node.getBoundingClientRect()
-      const clipTop = bounds.top + node.clientTop
-      const bannerBounds = banner.getBoundingClientRect()
+      const toolbarBounds = toolbar.getBoundingClientRect()
       return {
         scrollTop: node.scrollTop,
-        scrollportBelowBanner: Math.abs(bannerBounds.bottom - bounds.top) < 1,
-        firstLineAbove: firstLine.getBoundingClientRect().top < clipTop,
+        scrollportBelowToolbar: Math.abs(toolbarBounds.bottom - bounds.top) < 1,
+        firstLineAbove: line.getBoundingClientRect().top < bounds.top,
       }
-    })).toEqual({ scrollTop, scrollportBelowBanner: true, firstLineAbove: true })
-    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(page.url()).origin })
-    await page.evaluate(() => navigator.clipboard.writeText(''))
-    const copyCode = codeBlock.getByRole('button', { name: 'Copy', exact: true })
-    expect(await codeBlock.getByRole('button').count()).toBe(1)
+    })).toEqual({ scrollTop, scrollportBelowToolbar: true, firstLineAbove: true })
+    expect(await codeBlock.getByRole('button', { name: 'Find in file', exact: true }).count()).toBe(1)
+    await codeBlock.getByRole('button', { name: 'Copy', exact: true }).waitFor()
     expect(await copyCode.textContent()).toBe('')
     await copyCode.hover()
     await page.getByRole('tooltip', { name: 'Copy', exact: true }).waitFor()
-    await copyCode.click()
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(codeLines.join('\n'))
+    const completed = (await copiedSource()).split('\n')
+    expect(completed).toEqual(codeLines)
     sections.push([
       '## Code paging', '',
-      `- Viewer: ${await viewer.innerText()}`,
+      '- Viewer: Code (only viewer)',
       `- Initial reading indicator: ${initialReading}`,
       '- Loading feedback: centered 28px spinner with "Rendering document..."',
       `- Lines: ${prefix.length} -> ${completed.length}`,
@@ -1259,7 +1379,7 @@ else process.exit(1);
       await openFile(`unavailable.${extension}`)
       expect(await preview.locator('[data-document-viewer-menu]').count()).toBe(0)
       await preview.getByText(configurationGuide, { exact: true }).waitFor({ timeout: 15_000 })
-      expect(await preview.locator('[data-textpreview-line]').count()).toBe(0)
+      expect(await preview.locator('[data-code-viewer]').count()).toBe(0)
       expect(await preview.getByText('OFFICE_BINARY_PREVIEW', { exact: false }).count()).toBe(0)
       officeMenus.push(await viewer.count())
     }
@@ -1382,9 +1502,9 @@ else process.exit(1);
       await page.keyboard.press('ControlOrMeta+C')
       await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('=SUM(1,2)\n')
       await viewer.click()
-      await page.getByRole('menuitem', { name: 'Plain text', exact: true }).click()
-      await expect.poll(() => preview.locator('[data-textpreview-line]').count()).toBe(2)
-      expect((await preview.locator('[data-textpreview-line]').allTextContents()).join('\n')).toContain('00123')
+      await page.getByRole('menuitem', { name: 'Code', exact: true }).click()
+      await expect.poll(() => preview.locator('.cm-line').count()).toBeGreaterThanOrEqual(2)
+      expect((await preview.locator('.cm-line').allTextContents()).join('\n')).toContain('00123')
       await viewer.click()
       await page.getByRole('menuitem', { name: 'Spreadsheet', exact: true }).click()
       await excel.getByText(extension.toUpperCase(), { exact: true }).waitFor()
@@ -1397,16 +1517,16 @@ else process.exit(1);
       await successShot(page, `excel-${extension}`)
     }
     sections.push(['## Delimited spreadsheets', '',
-      '- CSV and TSV default to Spreadsheet; Plain text remains selectable',
+      '- CSV and TSV default to Spreadsheet; Code remains selectable',
       '- Copied ID: 00123; copied literal formula: =SUM(1,2)',
-      '- Plain-text round trip retains complete source lines',
+      '- Switching to Code retains complete source lines',
       '- Reload replaces parsed cells: 00123 -> 00999',
     ].join('\n'))
 
     await openFile('notes.unknown')
-    const plainLines = preview.locator('[data-textpreview-line]')
+    const plainLines = preview.locator('[data-code-viewer] .cm-line')
     await expect.poll(() => plainLines.count()).toBe(2)
-    // Plain text is the only candidate, so no viewer menu renders.
+    // Code is the only candidate, so no viewer menu renders.
     expect(await viewer.count()).toBe(0)
     const fallback = (await plainLines.allTextContents()).map(line => line.trim())
     expect(fallback).toEqual(['UNKNOWN_SUFFIX', 'Plain fallback.'])
@@ -1506,6 +1626,166 @@ else process.exit(1);
     await compareOrRefreshGolden(EXPECTED, sections.join('\n\n'), MODE)
     await assertFixtureInventory(SNAPSHOT_DIR, ['document.expected.md', 'applications.expected.md', 'applications-no-default.expected.md', 'paging.patch.yml'])
   })
+
+  it('preserves Markdown reading position beyond the first page after automatic and manual refresh', async () => {
+    onTestFailed(() => saveFailureShot(page, `screenshots/0908-document-preview/refresh-scroll-${process.pid}`))
+    if (await page.getByText('LIGHTHOUSE', { exact: true }).count() === 0) {
+      const settled = scaffold.whenTurnSettled()
+      const input = page.locator('[data-composer-input]').first()
+      await input.fill(PROMPT)
+      await input.press('Enter')
+      await settled
+      await page.getByText('LIGHTHOUSE', { exact: true }).waitFor()
+    }
+    const cwd = scaffold.ctx.agents.list()[0]?.session.header.cwd
+    if (cwd === undefined) throw new Error('Session has no workspace cwd')
+    const path = join(cwd, 'refresh-scroll.md')
+    const markdown = '# Before refresh\n\n' + Array.from({ length: PAGE_LINES * 2 }, (_, index) => `Paragraph ${index + 1}\n`).join('\n')
+    await writeFile(path, markdown)
+    const column = page.locator('[data-rightbar-col]')
+    const expand = page.locator('[data-sidebar-right-expand]')
+    if (await expand.isVisible()) await expand.click()
+    const filesTab = column.locator('[data-dockkit-tab]').filter({ has: page.getByText('Files', { exact: true }) })
+    if (await filesTab.count() === 0) await column.locator('[data-sidebar-right-guide-entry="files"]').click()
+    await filesTab.click()
+    await column.locator('[data-files-reload]').click()
+    const preview = column.locator('[data-textpreview-url]')
+    await openPreviewFile(column, filesTab, preview, 'refresh-scroll.md')
+    const body = preview.locator('[data-textpreview-body]')
+    const heading = body.getByRole('heading', { level: 1 })
+    await expect.poll(() => heading.textContent()).toBe('Before refresh')
+    await expect.poll(() => preview.locator('[data-textpreview-more]').isEnabled()).toBe(true)
+    const target = await body.evaluate(node => node.scrollHeight + 100)
+    await scrollForNextPage(body)
+    await expect.poll(() => body.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(target)
+    await body.evaluate((node, top) => new Promise<void>((resolve) => {
+      node.addEventListener('scroll', () => { resolve() }, { once: true })
+      node.scrollTop = top
+    }), target)
+    const original = await body.evaluate(node => node.scrollTop)
+    expect(original).toBe(target)
+    // Content growing above the viewport keeps the pixel offset instead of following the content.
+    await heading.evaluate((node) => { node.style.paddingTop = '300px' })
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    expect(await body.evaluate(node => node.scrollTop)).toBe(original)
+    await heading.evaluate((node) => { node.style.paddingTop = '' })
+
+    await writeFile(path, markdown.replace('Before refresh', 'After  refresh'))
+    await expect.poll(() => heading.textContent()).toBe('After  refresh')
+    await expect.poll(() => body.evaluate((node, top) => Math.abs(node.scrollTop - top), original)).toBeLessThanOrEqual(1)
+
+    const rendered = await heading.elementHandle()
+    await preview.locator('[data-textpreview-tool="reload"]').click()
+    await expect.poll(() => rendered!.evaluate(node => node.isConnected)).toBe(false)
+    await expect.poll(() => heading.textContent()).toBe('After  refresh')
+    await expect.poll(() => body.evaluate((node, top) => Math.abs(node.scrollTop - top), original)).toBeLessThanOrEqual(1)
+    await rendered!.dispose()
+    expect(tripwire.pageErrors).toEqual([])
+  })
+
+  it('restores PDF reading position across tab switches, refreshes, corrupted pages, and zoom transitions', async () => {
+    onTestFailed(() => saveFailureShot(page, `screenshots/0908-document-preview/pdf-restore-${process.pid}`))
+    if (await page.getByText('LIGHTHOUSE', { exact: true }).count() === 0) {
+      const settled = scaffold.whenTurnSettled()
+      const input = page.locator('[data-composer-input]').first()
+      await input.fill(PROMPT)
+      await input.press('Enter')
+      await settled
+      await page.getByText('LIGHTHOUSE', { exact: true }).waitFor()
+    }
+    const cwd = scaffold.ctx.agents.list()[0]?.session.header.cwd
+    if (cwd === undefined) throw new Error('Session has no workspace cwd')
+    const shortPath = join(cwd, 'short-zoom.pdf')
+    const heteroPath = join(cwd, 'hetero-restore.pdf')
+    const heteroPages = [{ width: 450, height: 100 }, { width: 450, height: 900 }, { width: 450, height: 900 }] as const
+    await Promise.all([
+      writeFile(shortPath, customPagesPdfFixture([{ width: 450, height: 420 }, { width: 450, height: 420 }])),
+      writeFile(heteroPath, customPagesPdfFixture(heteroPages, 'Initial')),
+    ])
+    const column = page.locator('[data-rightbar-col]')
+    const expand = page.locator('[data-sidebar-right-expand]')
+    if (await expand.isVisible()) await expand.click()
+    const filesTab = column.locator('[data-dockkit-tab]').filter({ has: page.getByText('Files', { exact: true }) })
+    if (await filesTab.count() === 0) await column.locator('[data-sidebar-right-guide-entry="files"]').click()
+    await filesTab.click()
+    await column.locator('[data-files-reload]').click()
+    const preview = column.locator('[data-textpreview-url]')
+    const scrollport = preview.locator('[data-document-zoom-scrollport]')
+
+    // 200% -> scroll bottom -> 25% (clamped to 0) -> 100% (overflows again, stays 0) -> re-open keeps 0.
+    await openPreviewFile(column, filesTab, preview, 'short-zoom.pdf')
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible', timeout: 30_000 })
+    expect(await scrollport.evaluate(node => getComputedStyle(node).overflowAnchor)).toBe('none')
+    let zoomButton = await revealDocumentZoom(page, preview)
+    await zoomButton.click()
+    await page.getByRole('menuitem', { name: '200%', exact: true }).click()
+    await expect.poll(() => scrollport.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(200)
+    await scrollport.evaluate(node => new Promise<void>((resolve) => {
+      node.addEventListener('scroll', () => { resolve() }, { once: true })
+      node.scrollTop = node.scrollHeight
+    }))
+    zoomButton = await revealDocumentZoom(page, preview)
+    await zoomButton.click()
+    await page.getByRole('menuitem', { name: '25%', exact: true }).click()
+    await expect.poll(() => scrollport.evaluate(node => node.scrollTop)).toBe(0)
+    zoomButton = await revealDocumentZoom(page, preview)
+    await zoomButton.click()
+    await page.getByRole('menuitem', { name: '100%', exact: true }).click()
+    await expect.poll(() => scrollport.evaluate(node => node.scrollHeight - node.clientHeight)).toBeGreaterThan(100)
+    await openPreviewFile(column, filesTab, preview, 'short-zoom.pdf')
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible', timeout: 30_000 })
+    expect(await scrollport.evaluate(node => node.scrollTop)).toBe(0)
+
+    // Heterogeneous pages (100pt, 900pt, 900pt): restore exact intra-page { page, top, left } across tab switch and refresh.
+    await openPreviewFile(column, filesTab, preview, 'hetero-restore.pdf')
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible', timeout: 30_000 })
+    zoomButton = await revealDocumentZoom(page, preview)
+    await zoomButton.click()
+    await page.getByRole('menuitem', { name: '200%', exact: true }).click()
+    await expect.poll(() => scrollport.evaluate(
+      node => node.querySelector<HTMLElement>('.page[data-page-number="3"]')?.clientHeight ?? 0)).toBeGreaterThan(2_000)
+    const target = await scrollport.evaluate(node => new Promise<{ top: number; left: number }>((resolve) => {
+      const third = node.querySelector<HTMLElement>('.page[data-page-number="3"]')!
+      node.addEventListener('scroll', () => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          resolve({ top: node.scrollTop, left: node.scrollLeft })
+        }))
+      }, { once: true })
+      node.scrollTop = Math.min(node.scrollHeight - node.clientHeight - 40, third.offsetTop + 260)
+      node.scrollLeft = Math.min(node.scrollWidth - node.clientWidth - 20, 140)
+    }))
+    const heteroTab = column.locator('[data-dockkit-tab]').filter({ has: page.getByText('hetero-restore.pdf', { exact: true }) })
+    await filesTab.click()
+    await expect.poll(() => preview.locator('[data-pdf-preview]').count()).toBe(0)
+    await heteroTab.click()
+    await pdfCanvas(preview, 3).waitFor({ state: 'visible', timeout: 30_000 })
+    await expect.poll(() => scrollport.evaluate((node, expected) =>
+      Math.max(Math.abs(node.scrollTop - expected.top), Math.abs(node.scrollLeft - expected.left)), target)).toBeLessThanOrEqual(2)
+
+    const pageThreeCanvas = await pdfCanvas(preview, 3).elementHandle()
+    await writeFile(heteroPath, customPagesPdfFixture(heteroPages, 'Refreshed'))
+    await expect.poll(() => pageThreeCanvas!.evaluate(node => node.isConnected)).toBe(false)
+    await pageThreeCanvas!.dispose()
+    await pdfCanvas(preview, 3).waitFor({ state: 'visible', timeout: 30_000 })
+    await expect.poll(() => scrollport.evaluate((node, expected) =>
+      Math.max(Math.abs(node.scrollTop - expected.top), Math.abs(node.scrollLeft - expected.left)), target)).toBeLessThanOrEqual(2)
+
+    // Corrupted target pages (3 & 4 broken): toolbar warning appears and scrolling to healthy page 1 never yanks back.
+    await writeFile(heteroPath, customPagesPdfFixture([
+      { width: 450, height: 100 }, { width: 450, height: 900 },
+      { width: 450, height: 900, broken: true }, { width: 450, height: 900, broken: true },
+    ], 'Damaged'))
+    await preview.locator('[data-pdf-page-warning]').waitFor({ state: 'visible', timeout: 30_000 })
+    await scrollport.evaluate(node => new Promise<void>((resolve) => {
+      node.addEventListener('scroll', () => { resolve() }, { once: true })
+      node.scrollTop = 0
+      node.scrollLeft = 0
+    }))
+    await pdfCanvas(preview, 1).waitFor({ state: 'visible', timeout: 30_000 })
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 250)))
+    expect(await scrollport.evaluate(node => [node.scrollTop, node.scrollLeft])).toEqual([0, 0])
+    expect(tripwire.pageErrors).toEqual([])
+  })
 })
 
 describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
@@ -1548,8 +1828,8 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       ...['doc', 'ppt'].map(extension => writeFile(join(cwd, `renamed.${extension}`), 'Plain text is not a binary Office document.')),
     ])
     const releaseConversion = Promise.withResolvers<undefined>()
-    const convertOffice = scaffold.ctx.officeToPdf.convert.bind(scaffold.ctx.officeToPdf)
-    const convert = vi.spyOn(scaffold.ctx.officeToPdf, 'convert').mockImplementationOnce(async (...args) => {
+    const convertOffice = scaffold.ctx.officeKit.convert.bind(scaffold.ctx.officeKit)
+    const convert = vi.spyOn(scaffold.ctx.officeKit, 'convert').mockImplementationOnce(async (...args) => {
       await releaseConversion.promise
       return convertOffice(...args)
     })
@@ -1569,7 +1849,7 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
         await successShot(page, `office-loading-${colorScheme}`)
       }
       const pdfResponse = page.waitForResponse(
-        response => new URL(response.url()).pathname === '/api/officeToPdf/render',
+        response => new URL(response.url()).pathname === '/api/officeKit/render',
         { timeout: 60_000 },
       )
       releaseConversion.resolve(undefined)
@@ -1587,13 +1867,13 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       expect(officePdf.subarray(0, 5).toString('ascii')).toBe('%PDF-')
       expect(officePdf.subarray(-1024).toString('ascii').trimEnd()).toMatch(/%%EOF$/u)
       expect(await preview.locator('[data-document-viewer-menu]').count()).toBe(0)
-      const canvas = preview.getByRole('img', { name: 'PDF page 1', exact: true })
+      const canvas = pdfCanvas(preview, 1)
       await canvas.waitFor({ state: 'visible', timeout: 60_000 })
       const backgroundZoom = await revealDocumentZoom(page, preview)
       await backgroundZoom.click()
       await page.getByRole('menuitem', { name: '50%', exact: true }).click()
       await expect.poll(() => backgroundZoom.innerText()).toBe('50%')
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       for (const colorScheme of ['dark', 'light'] as const) {
         await page.emulateMedia({ colorScheme })
         await expect.poll(() => preview.locator('[data-pdf-preview]').evaluate(node => getComputedStyle(node).backgroundColor))
@@ -1604,7 +1884,7 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       }
       await (await revealDocumentZoom(page, preview)).click()
       await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       await expect.poll(() => canvas.evaluate((node) => {
         const canvas = node as HTMLCanvasElement
         const context = canvas.getContext('2d')
@@ -1620,18 +1900,20 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       expect(workerNames.some(name => /libreoffice|soffice/i.test(name))).toBe(false)
       await copyPdfText(page, preview, 'Office preview')
       await copyPdfText(page, preview, '中文文档')
-      expect((await preview.locator('[data-pdf-text]').allTextContents()).join('')).toContain('中文文档')
+      expect((await preview.locator('.textLayer').allTextContents()).join('')).toContain('中文文档')
       const zoomMenu = await revealDocumentZoom(page, preview)
       const initialWidth = (await canvas.boundingBox())!.width
-      const intrinsicWidth = await canvas.evaluate(node => Number.parseFloat(node.style.getPropertyValue('--pdf-page-width')))
-      const fitPercent = `${String(Math.round(initialWidth / intrinsicWidth * 100))}%`
+      const intrinsicWidth = 12_240 * 96 / 1_440 // realOfficeBytes' page width in twips.
+      const zoomScrollport = preview.locator('[data-document-zoom-scrollport]')
+      const fitWidth = Math.min(intrinsicWidth, await zoomScrollport.evaluate(node => node.clientWidth - 24))
+      expect(Math.abs(initialWidth - fitWidth)).toBeLessThanOrEqual(1)
+      const fitPercent = `${String(Math.round(fitWidth / intrinsicWidth * 100))}%`
       await expect.poll(() => zoomMenu.innerText()).toBe(fitPercent)
       await zoomMenu.click()
       await page.getByRole('menuitem', { name: '150%', exact: true }).click()
       await expect.poll(() => zoomMenu.innerText()).toBe('150%')
       await expect.poll(async () => (await canvas.boundingBox())!.width / intrinsicWidth).toBeCloseTo(1.5, 1)
-      await expectPdfResolution(canvas)
-      const zoomScrollport = preview.locator('[data-document-zoom-scrollport]')
+      await expectPdfResolution(preview)
       await zoomScrollport.evaluate((node) => {
         const bounds = node.getBoundingClientRect()
         node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true,
@@ -1639,14 +1921,14 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       })
       await expect.poll(() => zoomMenu.innerText()).toBe('166%')
       await expect.poll(async () => (await canvas.boundingBox())!.width / intrinsicWidth).toBeCloseTo(1.66, 1)
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       await zoomScrollport.evaluate((node) => { node.scrollTop = 0; node.scrollLeft = 0 })
       await copyPdfText(page, preview, '中文文档')
       await successShot(page, 'office-zoom-redrawn')
       await zoomMenu.click()
       await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
       await expect.poll(() => zoomMenu.innerText()).toBe(fitPercent)
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       await zoomScrollport.evaluate((node) => { node.scrollTop = 0; node.scrollLeft = 0 })
       await zoomScrollport.evaluate(async (node) => {
         const bounds = node.getBoundingClientRect()
@@ -1658,12 +1940,12 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       })
       await expect.poll(() => zoomMenu.innerText()).toBe('400%')
       expect(await zoomScrollport.evaluate(node => node.scrollLeft > node.clientWidth)).toBe(true)
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       await zoomScrollport.evaluate((node) => { node.scrollTop = 0; node.scrollLeft = 0 })
       await successShot(page, 'office-pinch-400')
       await zoomMenu.click()
       await page.getByRole('menuitem', { name: 'Fit width', exact: true }).click()
-      await expectPdfResolution(canvas)
+      await expectPdfResolution(preview)
       expect(convert).toHaveBeenCalledTimes(1)
       await preview.getByRole('button', { name: 'Read the file again', exact: true }).click()
       await canvas.waitFor({ state: 'visible' })
@@ -1703,7 +1985,7 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       expect(after).toBe(before)
       const topInset = await preview.evaluate((node) => {
         const body = node.querySelector('[data-textpreview-body]')!.getBoundingClientRect()
-        const canvas = node.querySelector('canvas')!.getBoundingClientRect()
+        const canvas = node.querySelector<HTMLCanvasElement>('.canvasWrapper > canvas[role="presentation"]')!.getBoundingClientRect()
         return canvas.top - body.top
       })
       expect(topInset).toBe(12)
@@ -1729,18 +2011,18 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       await successShot(page, 'office-docx')
       for (const extension of ['doc', 'ppt', 'pptx']) {
         await openPreviewFile(column, filesTab, preview, `chinese.${extension}`)
-        await preview.getByRole('img', { name: 'PDF page 1', exact: true }).waitFor({ state: 'visible', timeout: 60_000 })
-        await expect.poll(async () => (await preview.locator('[data-pdf-text]').allTextContents()).join(''), { timeout: 30_000 }).toContain('中文文档')
+        await pdfCanvas(preview, 1).waitFor({ state: 'visible', timeout: 60_000 })
+        await expect.poll(async () => (await preview.locator('.textLayer').allTextContents()).join(''), { timeout: 30_000 }).toContain('中文文档')
         if (extension === 'pptx') await expectPdfPageSpacing(preview)
         const officeZoom = await revealDocumentZoom(page, preview)
         await officeZoom.click()
         await page.getByRole('menuitem', { name: '150%', exact: true }).click()
-        await expectPdfResolution(canvas)
+        await expectPdfResolution(preview)
         if (extension === 'pptx') await copyPdfText(page, preview, '中文文档')
         if (['doc', 'ppt'].includes(extension)) expect(await warning.count()).toBe(0)
         if (extension === 'pptx') {
           await preview.locator('[data-document-zoom-scrollport]').evaluate((node) => {
-            const second = node.querySelector('[data-pdf-page="2"]')!.getBoundingClientRect()
+            const second = node.querySelector('.page[data-page-number="2"]')!.getBoundingClientRect()
             node.scrollTop += second.top - node.getBoundingClientRect().top - node.clientHeight / 2
           })
           for (const colorScheme of ['dark', 'light'] as const) {
@@ -1754,19 +2036,19 @@ describe.skipIf(MODE === 'record')('web e2e: Host Office preview', () => {
       }
       expect(convert).toHaveBeenCalledTimes(4)
       await openPreviewFile(column, filesTab, preview, 'chinese.docx')
-      await preview.getByRole('img', { name: 'PDF page 1', exact: true }).waitFor({ state: 'visible' })
+      await pdfCanvas(preview, 1).waitFor({ state: 'visible' })
       await preview.getByRole('button', { name: 'Read the file again', exact: true }).click()
       await expect.poll(() => convert.mock.calls.length).toBe(5)
-      await preview.getByRole('img', { name: 'PDF page 1', exact: true }).waitFor({ state: 'visible' })
+      await pdfCanvas(preview, 1).waitFor({ state: 'visible' })
       await openPreviewFile(column, filesTab, preview, 'renamed.docx')
       await preview.getByText('Read failed: This Office file cannot be previewed. It may be damaged, password protected, or have the wrong extension.', { exact: true }).waitFor({ timeout: 30_000 })
-      expect(await preview.locator('[data-textpreview-line]').count()).toBe(0)
+      expect(await preview.locator('[data-code-viewer]').count()).toBe(0)
       await successShot(page, 'office-invalid')
       expect(convert).toHaveBeenCalledTimes(6)
       for (const extension of ['doc', 'ppt']) {
         await openPreviewFile(column, filesTab, preview, `renamed.${extension}`)
         await preview.getByText('Read failed: This Office file cannot be previewed. It may be damaged, password protected, or have the wrong extension.', { exact: true }).waitFor({ timeout: 30_000 })
-        expect(await preview.locator('[data-textpreview-line]').count()).toBe(0)
+        expect(await preview.locator('[data-code-viewer]').count()).toBe(0)
       }
       expect(convert).toHaveBeenCalledTimes(8)
       expect(tripwire.pageErrors).toEqual([])

@@ -8,8 +8,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { recordFeedback } from '@deepseek-ai/dsh-command-feedback'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import OpenTelemetrySessionBackend, { SessionTelemetryMode } from '../src/index.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const seen: string[] = []
 const captures: string[] = []
@@ -81,7 +84,7 @@ describe('session-telemetry-otel egress', () => {
       captures.length = 0
       const disposeProxy = await installProxyFromEnvironment(proxyEnv(), () => undefined)
       const ctx = new Context()
-      ctx.plugin(OTel)
+      ctx.use(OTel)
       try {
         // The positive control proves a fetch-based exporter would reach the proxy.
         const response = await fetch(collectorUrl)
@@ -90,8 +93,9 @@ describe('session-telemetry-otel egress', () => {
         expect(seen.length).toBeGreaterThan(0)
         seen.length = 0
 
-        await ctx.plugin(SessionStore)
-        const fiber = await ctx.plugin(OpenTelemetrySessionBackend, {
+        await ctx.use(SessionStore)
+        await ctx.use(MemorySessionDataService)
+        const fiber = await ctx.use(OpenTelemetrySessionBackend, {
           mode: SessionTelemetryMode.FEEDBACK_ONLY,
           exporter: {
             url: `${collectorUrl}/v1/logs`,
@@ -106,7 +110,7 @@ describe('session-telemetry-otel egress', () => {
           },
           processor: { scheduledDelayMillis: 60_000 },
         })
-        const session = ctx.sessions.create(SessionId('egress'), { meta: { cwd: home } })
+        const session = await createLiveSession(ctx, { id: brandString<SessionId>('egress'), meta: { cwd: home } })
         if (provider !== undefined) {
           session.append('request/header', { header: { config: { provider, model: 'm' } }, reason: 'initial' })
         }

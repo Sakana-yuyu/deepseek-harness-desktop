@@ -3,29 +3,29 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/conversation.md
 /conversation-assembly:
-  en: 986c210044271162
-  zh: afe3372d8b68d963
+  en: b484c05c703c4d2d
+  zh: 04f205b6c81af27b
 /conversation-assembly/data-model-and-ownership:
   en: 9f86eaf987b4f631
   zh: b1ecc4c292715445
 /conversation-assembly/target-activation:
-  en: 41a32beb5c85354f
-  zh: 346f7c9a17cb1f67
+  en: e917d4f6a9f1d4fc
+  zh: 109f6b911b965b38
 /conversation-assembly/group-definitions:
   en: 62c0a5ae4ed7e1aa
   zh: 787ad4d04b79adaf
 /conversation-assembly/replayable-event-families:
-  en: 17f9e11d512b2b8e
-  zh: 6b7a9c1139eededb
+  en: c216e2df128b8cb9
+  zh: c039cf84b0d86ad8
 /conversation-assembly/definition-and-typed-chat-payload:
-  en: c7ea2c9192f80274
-  zh: 742b5c31af1e4ade
+  en: d8f5e4773704c718
+  zh: f3db8c0d01080dba
 /conversation-assembly/predecessor-reads:
   en: da849b3b5da81da8
-  zh: 37a647a439bc24b1
+  zh: 467a05d89664602f
 /conversation-assembly/window-update-paths:
-  en: 1e22169d3d7b8ff1
-  zh: 669d03d2148e9a46
+  en: 5c6c7af4a1bf39f2
+  zh: 498f142570b25d30
 /conversation-assembly/verification-obligations:
-  en: ee832671cb7d94ef
-  zh: 380303a2de942710
+  en: 5568539107a25029
+  zh: 74584d37a45ba0a8

@@ -1,4 +1,4 @@
-/** Runtime inspection, session queries, and workflow reports from recorded text. */
+/** Runtime inspection and session queries from recorded text. */
 import type { ToolDetailsModel } from '../components/ToolDetails.tsx'
 import { hasSpillNotice } from '@deepseek-ai/dsh-spill-policy/notice'
 import {
@@ -18,11 +18,11 @@ function dateText(value: string | number, locale: string): string {
 
 function cordisDetails(name: string, args: Record<string, unknown>, value: unknown, t: DetailTranslate): ToolDetailsModel | null {
   if (!detailRecord(value)) return null
-  if (name === 'cordis_inspect_list') {
+  if (name === 'cordis_inspect_list' || (name === 'cordis_inspect' && Array.isArray(value.providers))) {
     if (!Array.isArray(value.providers)) return null
     return detailList(inspectionItems(value.providers, t), t('detail.providers.count', { count: value.providers.length }), t)
   }
-  if (name === 'cordis_inspect_query') {
+  if (name === 'cordis_inspect_query' || name === 'cordis_inspect') {
     if (!('data' in value) || typeof value.provider !== 'string' || typeof value.method !== 'string') return null
     return detailList(inspectionItems(value.data, t), `${value.provider}.${value.method}`, t)
   }
@@ -33,47 +33,9 @@ function cordisDetails(name: string, args: Record<string, unknown>, value: unkno
   return null
 }
 
-function workflowDetails(name: string, args: Record<string, unknown>, text: string, t: DetailTranslate): ToolDetailsModel | null {
-  if (name === 'workflow') {
-    const match = /^workflow "([\s\S]*?)" completed \((\d+) agents?\)\.\nReturn value:\n([\s\S]*)$/u.exec(text)
-    if (match === null || match[1] === undefined || match[2] === undefined || match[3] === undefined) return null
-    const value = detailJson(match[3])
-    if (value === undefined) return null
-    const header: DetailItem = {
-      title: match[1], badge: { label: t('detail.status.completed'), tone: 'success' },
-      fields: [{ label: t('detail.field.agents'), value: match[2] }],
-      ...(typeof args.code === 'string' ? { groups: [{ label: t('detail.workflow.script'), items: [{ fields: [], code: { text: args.code, language: 'javascript' } }] }] } : {}),
-    }
-    return detailList([header, ...inspectionItems(value, t)], match[1], t)
-  }
-  const separator = '\nFinal report:\n'
-  const split = text.indexOf(separator)
-  if (split < 0) return null
-  const header = text.slice(0, split)
-  const rounds = /\b(\d+) rounds?\b/u.exec(header)?.[1]
-  const report = detailJson(text.slice(split + separator.length))
-  if (!detailRecord(report) || typeof report.summary !== 'string' || !Array.isArray(report.evidence)
-    || !report.evidence.every(value => typeof value === 'string') || !Array.isArray(report.nextSteps)
-    || !report.nextSteps.every(value => typeof value === 'string') || typeof report.blocker !== 'string') return null
-  const badge = header.startsWith('Ralph worker reported completion ')
-    ? { label: t('detail.ralph.reportedComplete'), tone: 'success' as const }
-    : header.startsWith('Ralph worker reported a blocker ')
-      ? { label: t('detail.ralph.reportedBlocker'), tone: 'warning' as const }
-      : header.startsWith('Ralph reached its ')
-        ? { label: t('detail.ralph.limit'), tone: 'warning' as const } : undefined
-  if (badge === undefined) return null
-  const groups: NonNullable<DetailItem['groups']>[number][] = []
-  if (report.nextSteps.length > 0) groups.push({ label: t('detail.report.nextSteps'), items: [{ fields: [], lines: report.nextSteps }] })
-  if (typeof args.objective === 'string') groups.push({ label: t('detail.field.task'), items: [{ fields: [], description: args.objective }] })
-  const fields = rounds === undefined ? [] : [{ label: t('detail.goal.rounds'), value: rounds }]
-  if (report.blocker !== '') fields.push({ label: t('detail.goal.reason'), value: report.blocker })
-  const item = { title: report.summary, badge, fields, ...(report.evidence.length === 0 ? {} : { lines: report.evidence }), groups }
-  return detailList([item], report.summary, t)
-}
-
 const TRACE_FIELDS = {
   Created: 'detail.field.time', Availability: 'detail.field.availability', Parent: 'detail.field.parent',
-  'Best match': 'detail.field.bestMatch', Target: 'detail.field.target',
+  Match: 'detail.field.match', 'Best match': 'detail.field.bestMatch', Target: 'detail.field.target',
   'Replaced by': 'detail.trace.replacedBy', 'Replacement chain': 'detail.trace.replacementChain',
   'Events replaced by target': 'detail.trace.replaces', 'Events cited directly as sources': 'detail.trace.sources',
   'Direct derived events': 'detail.trace.derived',
@@ -89,13 +51,27 @@ function textFields(text: string, t: DetailTranslate, locale: string): DetailIte
   })
 }
 
+/** Trailing notes the search tools append after their results; an excerpt ends before them. */
+const SEARCH_NOTES = /\n\n(?:Result cap reached\.|The search index )[\s\S]*$/u
+
+function searchCaption(text: string, t: DetailTranslate): { caption?: string } {
+  const captions = [
+    ...text.includes('\n\nResult cap reached.') ? [t('detail.matches.capped')] : [],
+    ...text.includes('\n\nThe search index ') ? [t('detail.matches.incomplete')] : [],
+  ]
+  return captions.length === 0 ? {} : { caption: captions.join(' · ') }
+}
+
 function searchDetails(name: string, text: string, t: DetailTranslate, locale: string): ToolDetailsModel | null {
-  if (text === 'No prior session matches found.' || text.endsWith('\n\nNo prior event matches found.')) return detailList([], t('detail.matches.count', { count: 0 }), t)
-  const blocks = text.split(/\n(?=\d+\. )/u).filter(block => /^\d+\. /u.test(block))
+  const results = text.replace(SEARCH_NOTES, '')
+  if (results === 'No prior session matches found.' || results.endsWith('\n\nNo prior event matches found.')) {
+    return { ...detailList([], t('detail.matches.count', { count: 0 }), t), ...searchCaption(text, t) }
+  }
+  const blocks = results.split(/\n(?=\d+\. )/u).filter(block => /^\d+\. /u.test(block))
   if (blocks.length === 0) return null
   const items: DetailItem[] = []
   for (const block of blocks) {
-    const snippet = /\n\s*Snippet: ([\s\S]*?)(?:\n\nResult cap reached\.|$)/u.exec(block)?.[1]
+    const snippet = /\n\s*Snippet: ([\s\S]*)$/u.exec(block)?.[1]
     if (name === 'session_search') {
       const match = /^\d+\. Session (\S+) — (.*)/u.exec(block)
       if (match === null || match[1] === undefined || match[2] === undefined) return null
@@ -104,15 +80,19 @@ function searchDetails(name: string, text: string, t: DetailTranslate, locale: s
         fields: textFields(block, t, locale),
       })
     } else {
-      const match = /^\d+\. seq (\d+) \| ([^|]+) \| ([^|]+) \| ([^\n]+)/u.exec(block)
-      if (match === null || match[1] === undefined || match[2] === undefined
-        || match[3] === undefined || match[4] === undefined) return null
-      items.push({ title: snippet?.trimEnd() ?? match[2], subtitle: `${match[2].trim()} · #${match[1]}`, fields: [{ label: t('detail.field.time'), value: dateText(match[4], locale) }, { label: t('detail.field.surface'), value: match[3].trim() }] })
+      // Current results read `seq N | field | time` or `title | title | time`; logs written before
+      // the session search service read `seq N | event type | surface | time`.
+      const match = /^\d+\. (?:seq (\d+)|title) \| ([^|\n]+) \| (?:([^|\n]+) \| )?([^\n]+)/u.exec(block)
+      if (match === null || match[2] === undefined || match[4] === undefined) return null
+      const kind = match[2].trim()
+      const fields = [{ label: t('detail.field.time'), value: dateText(match[4], locale) }]
+      if (match[3] !== undefined) fields.push({ label: t('detail.field.surface'), value: match[3].trim() })
+      items.push({ title: snippet?.trimEnd() ?? kind, subtitle: match[1] === undefined ? kind : `${kind} · #${match[1]}`, fields })
     }
   }
   return {
     ...detailList(items, t('detail.matches.count', { count: items.length }), t),
-    ...text.includes('Result cap reached.') ? { caption: t('detail.matches.capped') } : {},
+    ...searchCaption(text, t),
   }
 }
 
@@ -150,7 +130,7 @@ function traceDetails(name: string, text: string, t: DetailTranslate, locale: st
 }
 
 /**
- * Present successful inspection, query, and workflow text as named records.
+ * Present successful inspection and query text as named records.
  * @param name - Wire tool name.
  * @param args - Recorded argument object.
  * @param text - Recorded result text.
@@ -164,11 +144,10 @@ export function inspectionDetails(
 ): ToolDetailsModel | null {
   if (hasSpillNotice(text)) return null
   switch (name) {
+    case 'cordis_inspect':
     case 'cordis_inspect_list':
     case 'cordis_inspect_query':
     case 'cordis_inspect_self': return cordisDetails(name, args, json, t)
-    case 'workflow':
-    case 'ralph': return workflowDetails(name, args, text, t)
     case 'session_search':
     case 'session_event_search': return searchDetails(name, text, t, locale)
     case 'session_event_read': return eventReadDetails(text, t, locale)

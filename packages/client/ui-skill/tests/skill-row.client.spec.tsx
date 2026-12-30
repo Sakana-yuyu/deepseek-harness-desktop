@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { StartedToolCall, ToolResultNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ToolCallOwnerProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
+import { DisclosureAccessoryProvider } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
+import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { SkillRow } from '../src/client/SkillRow.tsx'
 import { zh } from '../src/client/locales.ts'
 
@@ -16,12 +18,14 @@ const t: SkillRowProps['t'] = makeTranslate(zh, commonZh)
 afterEach(cleanup)
 
 function settled(over: Partial<ToolResultNode> = {}): ToolResultNode {
+  const call = over.call === undefined ? { name: 'skill', argsRaw: '{"name":"dsh-manage-issues"}' } : over.call
   return {
     kind: 'tool-result',
     seq: 3,
     time: 3_000,
     callId: 'call-skill',
-    call: { name: 'skill', argsRaw: '{"name":"dsh-manage-issues"}' },
+    name: call?.name ?? '', args: call === null ? PartialArguments.EMPTY : PartialArguments.fromText(call.argsRaw),
+    call,
     callTime: 2_000,
     content: [{ type: 'text', text: 'Follow the issue workflow.\nKeep project fields in sync.' }],
     isError: false,
@@ -32,7 +36,7 @@ function settled(over: Partial<ToolResultNode> = {}): ToolResultNode {
 
 function running(argsRaw = '{"name":"dsh-manage-issues"}'): StartedToolCall {
   return {
-    phase: 'start' as const, callId: 'call-skill', name: 'skill', argsRaw, turn: 1, step: 1, time: 2_000, subCalls: [],
+    phase: 'start' as const, args: PartialArguments.fromText(argsRaw), callId: 'call-skill', name: 'skill', argsRaw, turn: 1, step: 1, time: 2_000, subCalls: [],
   }
 }
 
@@ -53,12 +57,26 @@ function props(block: SkillRowProps['block'], inspect?: () => void): SkillRowPro
 describe('SkillRow', () => {
   it('shows preparation without arguments, instructions, or disclosure', () => {
     const view = render(<SkillRow {...props({
-      phase: 'preparing', callId: 'call-skill', name: 'skill', turn: 1, step: 1, time: 1, subCalls: [],
+      phase: 'preparing', args: PartialArguments.EMPTY, callId: 'call-skill', name: 'skill', turn: 1, step: 1, time: 1, subCalls: [],
     })} />)
     expect(view.getByText('准备加载技能')).toBeTruthy()
     expect(view.container.querySelector('svg')).not.toBeNull()
     expect(view.queryByRole('button')).toBeNull()
     expect(view.container.querySelector('pre')).toBeNull()
+  })
+
+  it('shows accessory content from its call after the summary line, outside the disclosure target', () => {
+    render(
+      <DisclosureAccessoryProvider accessory={<span data-testid="mark">Reviewed</span>}>
+        <SkillRow {...props(settled())} />
+      </DisclosureAccessoryProvider>,
+    )
+    const row = screen.getByRole('button', { name: '加载技能dsh-manage-issues' })
+    const mark = screen.getByTestId('mark')
+    expect(mark.closest('[role="button"]')).toBeNull()
+    expect(mark.closest('[data-disclosure-accessory]')?.previousElementSibling).toBe(row)
+    fireEvent.click(mark)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
   })
 
   it('renders a compact Bash-shaped summary and discloses the exact instructions', () => {
@@ -72,9 +90,12 @@ describe('SkillRow', () => {
 
     fireEvent.click(row)
     expect(row.getAttribute('aria-expanded')).toBe('true')
+    expect(row.querySelector('svg[data-icon="dsw-icon-chevron-up-outline-regular"]')).not.toBeNull()
+    expect(row.querySelector('svg[data-icon="dsw-icon-chevron-down-outline-regular"]')).toBeNull()
     const card = screen.getByLabelText('说明')
     expect(card.textContent).toBe('说明Follow the issue workflow.\nKeep project fields in sync.')
     expect(view.container.textContent).not.toContain('{"name":"dsh-manage-issues"}')
+    expect(screen.getByRole('button', { name: '查看' }).closest('[data-inspect-scope]')).not.toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '查看' }))
     expect(inspect).toHaveBeenCalledTimes(1)
 
@@ -95,11 +116,11 @@ describe('SkillRow', () => {
 
   it('keeps a running call compact and announces its state', () => {
     const view = render(<SkillRow {...props(running())} />)
-    const row = view.container.querySelector('[data-tool="skill"] > div')!
+    const row = view.container.querySelector('[data-tool="skill"] [data-disclosure-row]')!
     expect(row.getAttribute('role')).toBeNull()
     expect(view.container.textContent).toContain('正在加载 skill')
     expect(view.container.textContent).toContain('dsh-manage-issues')
-    expect(view.container.querySelector('svg [fill="currentColor"]')).not.toBeNull()
+    expect(view.container.querySelector('svg[data-icon="dsw-icon-skill-outline-regular"]')).not.toBeNull()
   })
 
   it('uses the first failure line in the summary and exposes the full error', () => {
@@ -108,7 +129,8 @@ describe('SkillRow', () => {
       isError: true,
       error: { name: 'SkillError', code: 'missing' },
     }))} />)
-    const row = screen.getByRole('button', { name: 'skill 加载失败加载技能SkillError: missing resource' })
+    const row = screen.getByRole('button', { name: '加载技能SkillError: missing resource' })
+    expect(view.container.textContent).toContain('skill 加载失败')
     expect(view.container.querySelector('[data-tool="skill"]')?.getAttribute('data-state')).toBe('error')
     expect(view.container.querySelector('[data-tool="skill"] [role="button"] svg')).not.toBeNull()
     expect(view.container.querySelector('[data-tool="skill"] [data-state]')).toBeNull()
@@ -141,7 +163,7 @@ describe('SkillRow', () => {
       isError: true,
       error: { name: 'SkillError', code: 'missing' },
     }))} />)
-    const errorRow = screen.getByRole('button', { name: 'skill 加载失败加载技能SkillError: missing' })
+    const errorRow = screen.getByRole('button', { name: '加载技能SkillError: missing' })
     fireEvent.click(errorRow)
     expect(screen.getAllByText('SkillError: missing')).toHaveLength(2)
   })

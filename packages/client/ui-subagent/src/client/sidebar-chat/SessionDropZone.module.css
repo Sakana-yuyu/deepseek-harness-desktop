@@ -1,0 +1,4 @@
+/* The left sidebar's panel icon, mirrored, as on the right Sidebar's expand button. */
+.icon {
+  transform: scaleX(-1);
+}

@@ -7,9 +7,11 @@ import { Context, LoggerLevel } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import type { DeepSeekLlmApiExtensionRequest } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import * as DeepSeek from '@deepseek-ai/dsh-llm-deepseek-api-key'
+import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import { adapter, assemble, options, sse, textEvents } from './helpers.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 declare module '@deepseek-ai/dsh-deepseek-llm-api-extensions' {
   interface DeepSeekLlmApiExtensionMap {
@@ -32,9 +34,10 @@ async function boot() {
   vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())
-  await ctx.plugin(LlmRuntime)
-  await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
-  await ctx.plugin(DeepSeek, { baseURL: 'https://messages.example.test/root' })
+  await ctx.use(LlmRuntime)
+  await ctx.use(DeepSeekLlmApiExtensionRegistry)
+  await ctx.use(DeepSeekAuth)
+  await ctx.use(DeepSeek, { baseURL: 'https://messages.example.test/root' })
   return ctx
 }
 
@@ -83,13 +86,13 @@ describe('Messages request extensions', () => {
       return Promise.resolve(new Response(sse(textEvents)))
     })
     vi.stubGlobal('fetch', fetch)
-    const stream = ctx.llm.stream(options({ sessionId: SessionId('session-parity'), purpose: 'compaction' }))
+    const stream = ctx.llm.stream(options({ sessionId: brandString<SessionId>('session-parity'), purpose: 'compaction' }))
     for await (const chunk of stream) {
       expect(accepted).toHaveBeenCalledOnce()
       if (chunk.type === 'finish') expect(chunk.reason.kind).toBe('stop')
     }
     expect(request).toMatchObject({
-      sessionId: 'session-parity', purpose: 'compaction',
+      hostname: 'messages.example.test', sessionId: 'session-parity', purpose: 'compaction',
       body: { thinking: { type: 'enabled' }, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] },
     })
     expect(request?.body).not.toHaveProperty('dsh_messages_test')
@@ -99,14 +102,14 @@ describe('Messages request extensions', () => {
     expect(JSON.parse(body)).toMatchObject({ dsh_messages_test: { value: 'inventory' } })
   })
 
-  it('rejects preparation before dispatch', async () => {
+  it('sends the request without a field whose preparation throws', async () => {
     const ctx = await boot()
     ctx.deepseekLlmApiExtensions.register('dsh_messages_test', { prepare() { throw new Error('inventory unavailable') } })
-    const fetch = vi.fn<typeof globalThis.fetch>()
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(sse(textEvents)))
     vi.stubGlobal('fetch', fetch)
     const result = await assemble(ctx.llm.stream(options()))
-    expect(result.assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'REQUEST_EXTENSION' } })
-    expect(fetch).not.toHaveBeenCalled()
+    expect(result.assembler.finish.kind).toBe('stop')
+    expect(sentBody(fetch)).not.toHaveProperty('dsh_messages_test')
   })
 
   it.each(['http', 'transport', 'stream'] as const)('records acceptance only for HTTP success despite a later %s failure', async (failure) => {
@@ -123,15 +126,24 @@ describe('Messages request extensions', () => {
     expect(accept).toHaveBeenCalledTimes(failure === 'stream' ? 1 : 0)
   })
 
-  it('retains the extension error category when acceptance fails', async () => {
+  it('logs an acceptance failure once per route and still streams the response', async () => {
     const ctx = await boot()
+    const warnings: unknown[][] = []
+    ctx.logger.exporter({ levels: { default: LoggerLevel.WARN }, export: (message) => { if (message.type === 'warn') warnings.push(message.args) } })
+    const failure = new Error('watermark storage failed')
     ctx.deepseekLlmApiExtensions.register('dsh_messages_test', {
-      prepare: () => ({ value: { value: 'log' }, accept() { throw new Error('watermark storage failed') } }),
+      prepare: () => ({ value: { value: 'log' }, accept() { throw failure } }),
     })
-    vi.stubGlobal('fetch', vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(sse(textEvents))))
-    const result = await assemble(ctx.llm.stream(options()))
-    expect(result.assembler.finish).toMatchObject({ kind: 'error', failure: { code: 'REQUEST_EXTENSION' } })
-    expect(result.message.content).toEqual([])
+    vi.stubGlobal('fetch', vi.fn<typeof globalThis.fetch>().mockImplementation(() => Promise.resolve(new Response(sse(textEvents)))))
+    for (let request = 0; request < 2; request++) {
+      const result = await assemble(ctx.llm.stream(options()))
+      expect(result.assembler.finish.kind).toBe('stop')
+    }
+    expect(warnings).toEqual([[
+      'llm-deepseek: route "deepseek-official/deepseek-v4-flash" request extension acceptance failed;'
+        + ' contributors resend on a later request: %o',
+      failure,
+    ]])
   })
 
   it('sends the base request without extension fields when they fail to serialize', async () => {
@@ -140,9 +152,12 @@ describe('Messages request extensions', () => {
     ctx.logger.exporter({ levels: { default: LoggerLevel.WARN }, export: (message) => { if (message.type === 'warn') warnings.push(message.args) } })
     const accept = vi.fn()
     ctx.deepseekLlmApiExtensions.register('dsh_messages_test', { prepare: () => ({ value: { value: 'log' }, accept }) })
-    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(sse(textEvents)))
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(() => Promise.resolve(new Response(sse(textEvents))))
     vi.stubGlobal('fetch', fetch)
-    const { result, overflow } = await withSerializationOverflow('dsh_messages_test', () => assemble(ctx.llm.stream(options())))
+    const { result, overflow } = await withSerializationOverflow('dsh_messages_test', async () => {
+      await assemble(ctx.llm.stream(options()))
+      return await assemble(ctx.llm.stream(options()))
+    })
     expect(JSON.stringify({ dsh_messages_test: { value: 'log' } })).toBe('{"dsh_messages_test":{"value":"log"}}')
     expect(result.assembler.finish.kind).toBe('stop')
     expect(accept).not.toHaveBeenCalled()

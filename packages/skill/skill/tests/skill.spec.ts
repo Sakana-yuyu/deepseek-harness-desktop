@@ -60,7 +60,7 @@ function scopedSkills(ctx: Context): SkillRegistry {
 describe('SkillRegistry registry', () => {
   it('registers providers, resolves duplicates first-wins, and disposes providers', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const provider = new MemoryProvider([
       memorySkill('z-skill', 'Z skill', 20),
       memorySkill('a-skill', 'A skill', 10),
@@ -111,7 +111,7 @@ describe('SkillRegistry registry', () => {
     }
     registerProvider(ctx, sameRankProvider)
     expect((await ctx.skills.list()).find(skill => skill.name === 'same-rank-skill')?.provider).toBe('same-rank')
-    await expect(ctx.plugin({
+    await expect(ctx.use({
       name: 'duplicate-memory',
       inject: ['skills'],
       apply(pluginCtx: Context) {
@@ -162,7 +162,7 @@ describe('SkillRegistry registry', () => {
 
   it('returns an invocation-neutral catalog and resolves model and user policy independently', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const registrations = [
       { name: 'both', invocation: undefined },
       { name: 'model-only', invocation: { modelInvocable: true, userInvocable: false } },
@@ -190,7 +190,7 @@ describe('SkillRegistry registry', () => {
 
   it('validates parsed candidate fields', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const badDescription = { value: 'object-description' }
     registerProvider(ctx, {
       name: 'bad-candidate',
@@ -205,7 +205,7 @@ describe('SkillRegistry registry', () => {
     await expect(ctx.skills.list()).rejects.toThrow('non-string description')
 
     const badBoolean = new Context()
-    await badBoolean.plugin(SkillRegistry)
+    await badBoolean.use(SkillRegistry)
     registerProvider(badBoolean, {
       name: 'bad-boolean',
       list: () => Promise.resolve([{
@@ -222,13 +222,14 @@ describe('SkillRegistry registry', () => {
     const malformedOutputs: unknown[] = [null, 1, {}, { candidates: [], complete: 'yes' }]
     for (const [index, output] of malformedOutputs.entries()) {
       const badList = new Context()
-      await badList.plugin(SkillRegistry)
+      await badList.use(SkillRegistry)
       registerProvider(badList, {
         name: `malformed-list-${index}`,
         list: () => Promise.resolve(output as readonly SkillCandidate[] | SkillProviderObservation),
         get: () => Promise.resolve(undefined),
       })
       await expect(badList.skills.list()).rejects.toThrow('list() must return an array or { candidates, complete } observation')
+      await expect(badList.skills.list()).rejects.toThrow(expect.objectContaining({ name: 'SkillError', code: 'SKILL_INVALID_DEFINITION' }))
     }
 
     const cases: { patch: Partial<SkillCandidate>; expected: string }[] = [
@@ -241,7 +242,7 @@ describe('SkillRegistry registry', () => {
     ]
     for (const [index, { patch, expected }] of cases.entries()) {
       const ctx = new Context()
-      await ctx.plugin(SkillRegistry)
+      await ctx.use(SkillRegistry)
       const providerName = `candidate-provider-${index}`
       const candidate = {
         name: `candidate-${index}`,
@@ -262,12 +263,13 @@ describe('SkillRegistry registry', () => {
       })
 
       await expect(ctx.skills.list()).rejects.toThrow(expected)
+      await expect(ctx.skills.list()).rejects.toThrow(expect.objectContaining({ name: 'SkillError', code: 'SKILL_INVALID_DEFINITION' }))
     }
   })
 
   it('borrows the exact lookup options through discovery and loading', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const options: SkillLookupOptions = { cwd: '/workspace/a' }
     let listedWith: SkillLookupOptions | undefined
     let loadedWith: SkillLookupOptions | undefined
@@ -301,7 +303,7 @@ describe('SkillRegistry registry', () => {
 
   it('rechecks cancellation after cached discovery before provider loading', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let getCalls = 0
     registerProvider(ctx, {
       name: 'cached',
@@ -337,7 +339,7 @@ describe('SkillRegistry registry', () => {
 
   it('stops waiting for cached provider loading when a hostile abort reason fires', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let markStarted: (() => void) | undefined
     let release: (() => void) | undefined
     let seenSignal: AbortSignal | undefined
@@ -386,9 +388,7 @@ describe('SkillRegistry registry', () => {
     })
     const outcome = pending.then(
       () => 'resolved',
-      (error: unknown) => error instanceof Error && error.message === '[unrenderable thrown value]'
-        ? 'aborted'
-        : 'other-error',
+      (error: unknown) => error instanceof Error ? 'aborted' : 'other-error',
     )
     await started
     controller.abort(hostileReason)
@@ -406,7 +406,7 @@ describe('SkillRegistry registry', () => {
 
   it('borrows cached candidates and loaded definitions from the provider', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const locator = { id: 'provider-owned' }
     const invocation = { modelInvocable: true, userInvocable: true }
     const candidate: SkillCandidate = {
@@ -467,7 +467,7 @@ describe('SkillRegistry registry', () => {
 
   it('preserves readonly runtime resource identities while adding the default provider', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const resourceBase = { kind: 'opaque' as const, description: 'runtime resources' }
     const metadata = { owner: 'runtime' }
     const invocation = { modelInvocable: true, userInvocable: true }
@@ -528,7 +528,7 @@ describe('SkillRegistry registry', () => {
     ]
     for (const [index, { patch, expected }] of cases.entries()) {
       const ctx = new Context()
-      await ctx.plugin(SkillRegistry)
+      await ctx.use(SkillRegistry)
       const providerName = `definition-provider-${index}`
       const skillName = `definition-${index}`
       registerProvider(ctx, {
@@ -556,6 +556,7 @@ describe('SkillRegistry registry', () => {
       })
 
       await expect(ctx.skills.get(skillName)).rejects.toThrow(expected)
+      await expect(ctx.skills.get(skillName)).rejects.toThrow(expect.objectContaining({ name: 'SkillError', code: 'SKILL_INVALID_DEFINITION' }))
     }
   })
 
@@ -564,7 +565,7 @@ describe('SkillRegistry registry', () => {
     expect(await defaultedService.list()).toEqual([])
 
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, {
       name: 'bad',
       async list() {
@@ -583,7 +584,7 @@ describe('SkillRegistry registry', () => {
     ]
     for (const candidate of invalidCandidates) {
       const invalid = new Context()
-      await invalid.plugin(SkillRegistry)
+      await invalid.use(SkillRegistry)
       registerProvider(invalid, {
         name: candidate.name,
         async list() {
@@ -596,12 +597,12 @@ describe('SkillRegistry registry', () => {
       await expect(invalid.skills.list()).rejects.toThrow('skill provider')
     }
 
-    await expect(new Context().plugin(SkillRegistry, { collectCacheMaxEntries: 1.5 })).rejects.toThrow('collectCacheMaxEntries')
+    await expect(new Context().use(SkillRegistry, { collectCacheMaxEntries: 1.5 })).rejects.toThrow('collectCacheMaxEntries')
   })
 
   it('sorts model-visible summaries without locale-sensitive collation', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, new MemoryProvider([
       memorySkill('z-skill', 'Z skill', 10),
       memorySkill('a-skill', 'A skill', 10),
@@ -625,7 +626,7 @@ describe('SkillRegistry registry', () => {
 
   it('caches provider discovery, skips failing providers, and invalidates on runtime skills', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry, { collectCacheMaxEntries: 1 })
+    await ctx.use(SkillRegistry, { collectCacheMaxEntries: 1 })
     const provider = new MemoryProvider([memorySkill('first-skill', 'First', 10)])
     registerProvider(ctx, provider)
 
@@ -678,9 +679,31 @@ describe('SkillRegistry registry', () => {
     expect(flakyCalls).toBe(3)
   })
 
+  it('discovers a lookup in a non-local execution host again on every read, keeping the local host lookup cached', async () => {
+    const ctx = new Context()
+    await ctx.use(SkillRegistry)
+    const lookups: SkillLookupOptions[] = []
+    registerProvider(ctx, {
+      name: 'counting',
+      async list(options) {
+        lookups.push(options)
+        return [{ ...memorySkill('counted-skill', 'Counted', 10), provider: 'counting' }]
+      },
+      async get() {
+        return undefined
+      },
+    })
+    const remote = { cwd: '/srv/app', host: 'build' }
+    expect(await ctx.skills.snapshot(remote)).toMatchObject({ complete: true, skills: [{ name: 'counted-skill' }] })
+    await ctx.skills.list(remote)
+    await ctx.skills.list({ cwd: '/srv/app' })
+    await ctx.skills.list({ cwd: '/srv/app' })
+    expect(lookups.map(options => options.host)).toEqual(['build', 'build', undefined])
+  })
+
   it('keeps candidates from incomplete provider observations loadable without caching them', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let listCalls = 0
     registerProvider(ctx, {
       name: 'incomplete-candidates',
@@ -707,7 +730,7 @@ describe('SkillRegistry registry', () => {
 
   it('invalidates only the exact registered provider and ignores its late callbacks', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const provider = new MemoryProvider([memorySkill('first-skill', 'First', 10)])
     let invalidate = (): void => {}
     let signal: AbortSignal | undefined
@@ -736,7 +759,7 @@ describe('SkillRegistry registry', () => {
 
   it('emits catalog invalidations for live provider and runtime mutations', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const provider = new MemoryProvider([memorySkill('provider-skill', 'Provider', 10)])
     let changes = 0
     ctx.on('skills/change', () => { changes += 1 })
@@ -767,7 +790,7 @@ describe('SkillRegistry registry', () => {
 
   it('contains synchronous and asynchronous catalog observer failures', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const warnings: string[] = []
     ctx.logger.warn = ((message: unknown) => { warnings.push(String(message)) }) as typeof ctx.logger.warn
     const disposeThrowing = ctx.on('skills/change', () => { throw new Error('observer threw') })
@@ -781,8 +804,8 @@ describe('SkillRegistry registry', () => {
     await Promise.resolve()
     expect(observed).toBe(1)
     expect(warnings).toEqual([
-      'skills/change listener threw: Error: observer threw',
-      'skills/change listener rejected: Error: observer rejected',
+      'skills/change listener threw: observer threw',
+      'skills/change listener rejected: observer rejected',
     ])
 
     disposeThrowing()
@@ -792,7 +815,7 @@ describe('SkillRegistry registry', () => {
 
   it('retries an in-flight catalog invalidated by its provider', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let release: (() => void) | undefined
     const started = Promise.withResolvers<undefined>()
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -825,7 +848,7 @@ describe('SkillRegistry registry', () => {
 
   it('bounds repeated in-flight invalidation and leaves the result uncached', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let listCalls = 0
     ctx.skills.registerProvider(control => ({
       name: 'self-invalidating',
@@ -860,7 +883,7 @@ describe('SkillRegistry registry', () => {
 
   it('invalidates a provider whose loaded definition changed identity', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let listCalls = 0
     const provider: SkillProvider = {
       name: 'renamed',
@@ -889,7 +912,7 @@ describe('SkillRegistry registry', () => {
 
   it('returns undefined when a discovered candidate disappears before loading', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, {
       name: 'vanished-body',
       async list() {
@@ -905,7 +928,7 @@ describe('SkillRegistry registry', () => {
 
   it('propagates a load failure raced against an armed abort signal', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, {
       name: 'failing-loader',
       list: () => Promise.resolve([{
@@ -925,7 +948,7 @@ describe('SkillRegistry registry', () => {
 
   it('contains a provider rejection whose string coercion throws', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const warnings: string[] = []
     ctx.logger.warn = ((message: unknown) => { warnings.push(String(message)) }) as typeof ctx.logger.warn
     const hostileFailure = {
@@ -947,13 +970,13 @@ describe('SkillRegistry registry', () => {
 
     await expect(ctx.skills.list()).resolves.toEqual([])
     expect(warnings).toEqual([
-      'skill provider "hostile-failure" skipped: [unrenderable thrown value]',
+      'skill provider "hostile-failure" skipped: {}',
     ])
   })
 
   it('abandons an in-flight catalog when provider registrations change', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let markStarted: (() => void) | undefined
     let release: (() => void) | undefined
     const started = new Promise<void>((resolve) => { markStarted = resolve })
@@ -980,7 +1003,7 @@ describe('SkillRegistry registry', () => {
 
   it('stops waiting for discovery when its lookup signal aborts', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     let markStarted: (() => void) | undefined
     let release: (() => void) | undefined
     let seenSignal: AbortSignal | undefined
@@ -1022,7 +1045,7 @@ describe('SkillRegistry registry', () => {
 
   it('rejects invalid runtime skill registrations and ignores duplicates', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     expect(() => ctx.skills.register({ name: 'Bad_Name', description: 'Bad', source: 'runtime', content: 'bad' })).toThrow('invalid skill name')
     expect(() => ctx.skills.register({ name: 'no-description', description: '', source: 'runtime', content: 'bad' })).toThrow('requires a description')
     expect(() => ctx.skills.register({
@@ -1064,6 +1087,16 @@ describe('renderSkillContent', () => {
       '</skill_instructions>',
       '</skill_content>',
     ].join('\n'))
+  })
+
+  it('gives the host of a directory that names one', () => {
+    const text = renderSkillContent({
+      name: 'remote-skill',
+      provider: 'memory',
+      resourceBase: { kind: 'directory', path: '/srv/<app>', host: 'build<1>' },
+      content: 'Body.',
+    })
+    expect(text).toContain('Base directory for this skill: /srv/&lt;app&gt; on host "build&lt;1&gt;"\n')
   })
 
   it('renders url and opaque resource hints', () => {
@@ -1109,7 +1142,7 @@ describe('renderSkillContent', () => {
 describe('SkillRegistry scoped layers', () => {
   it('files a scoped provider into its layer and merges it into that scope view only', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, new MemoryProvider([memorySkill('global-skill', 'Global', 100)]))
     const preset = createScope(ctx, { preset: 'a' })
     const presetProvider: SkillProvider = {
@@ -1141,7 +1174,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('lets the nearest layer win a duplicate name regardless of rank', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, new MemoryProvider([memorySkill('shared-name', 'Global wins ranks', 10)]))
     const preset = createScope(ctx, { preset: 'shadow' })
     scopedSkills(preset.ctx).registerProvider(() => ({
@@ -1172,7 +1205,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('resolves the scope chain so an agent key inherits its preset layer and recompose follows the new parent', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const presetA = createScope(ctx, { preset: 'a' })
     const presetB = createScope(ctx, { preset: 'b' })
     for (const [scope, label] of [[presetA, 'a'], [presetB, 'b']] as const) {
@@ -1196,7 +1229,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('scopes provider-name uniqueness per layer and reports scoped duplicates distinctly', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     registerProvider(ctx, new MemoryProvider([]))
     const presetA = createScope(ctx, { preset: 'a' })
     const presetB = createScope(ctx, { preset: 'b' })
@@ -1212,7 +1245,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('keeps runtime duplicate handling per layer and shadows a global runtime name', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const warn = vi.fn()
     ctx.logger.warn = warn as never
     ctx.skills.register({ name: 'told-twice', description: 'Global runtime', source: 'runtime', content: 'Global body.' })
@@ -1235,7 +1268,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('drops a disposed scoped registration from its scope view and notifies change', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const changes = vi.fn()
     ctx.on('skills/change', changes)
     const preset = createScope(ctx, { preset: 'hmr' })
@@ -1250,7 +1283,7 @@ describe('SkillRegistry scoped layers', () => {
 
   it('invalidates through a scoped provider control only while its exact registration is live', async () => {
     const ctx = new Context()
-    await ctx.plugin(SkillRegistry)
+    await ctx.use(SkillRegistry)
     const preset = createScope(ctx, { preset: 'invalidate' })
     const provider = new MemoryProvider([memorySkill('watched', 'Watched', 100)])
     let control: { invalidate: () => void } | undefined

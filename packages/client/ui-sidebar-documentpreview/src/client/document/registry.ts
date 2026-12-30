@@ -13,7 +13,7 @@ export interface DocumentPreviewDefinition {
   readonly extensions: readonly string[]
   /**
    * Suffixes among `extensions` whose bytes are not readable text; a file
-   * matching one loses the plain-text fallback among its viewer choices.
+   * matching one loses the code viewer fallback among its viewer choices.
    * Every entry must appear in `extensions`; `register` rejects strays.
    */
   readonly binaryExtensions?: readonly string[]
@@ -25,6 +25,11 @@ export interface DocumentPreviewDefinition {
   readonly loading: DocumentLoadMode
   /** Whether the implementation consumes the document's wrap preference. */
   readonly wrap?: boolean
+  /**
+   * Whether a `text-pages` body exposes source-line anchors for line navigation;
+   * without it, a navigation to a line is answered without moving the body.
+   */
+  readonly sourceLines?: boolean
 }
 
 /**

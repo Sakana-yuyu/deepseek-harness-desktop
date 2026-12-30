@@ -1,0 +1,16 @@
+[
+  {
+    "message": "The dsh command is installed.",
+    "buttons": [
+      "Close",
+      "Repair",
+      "Remove"
+    ]
+  },
+  {
+    "message": "The dsh command is installed.",
+    "buttons": [
+      "Close"
+    ]
+  }
+]

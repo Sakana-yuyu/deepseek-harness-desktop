@@ -12,38 +12,44 @@
   en: cd94b4a8dae32670
   zh: 333b8603e77f92d7
 /deepseek-ai-dsh-client-ui-settings-general/table-of-contents:
-  en: 2843d46e95311bce
-  zh: ec11bdeb5d3ce818
+  en: c70d04baca0434f1
+  zh: e0361f83e76dd846
 /deepseek-ai-dsh-client-ui-settings-general/use-this-package:
-  en: 3be9bf992c10bc6b
-  zh: b270083651e5dc43
+  en: 924e2aca09cd7867
+  zh: 78402e6fe1c38cad
 /deepseek-ai-dsh-client-ui-settings-general/use-this-package/the-general-section:
-  en: 8b8a7c6287bb303b
-  zh: 19535112531aedd5
+  en: b69aa724da202cdc
+  zh: 9c49387486c3586c
 /deepseek-ai-dsh-client-ui-settings-general/use-this-package/opening-the-configuration-file:
-  en: ca2b4f5ccfbe2705
-  zh: bd1dc1d9879d0f0e
+  en: 597df68b5913e8d7
+  zh: bc9114f3e877679a
 /deepseek-ai-dsh-client-ui-settings-general/use-this-package/onboarding-steps:
-  en: 27f0f6ec55f00228
-  zh: 69b47ff1efd81c17
+  en: c08b03761a532562
+  zh: b8a0a5574bb86786
+/deepseek-ai-dsh-client-ui-settings-general/use-this-package/opening-settings-from-another-plugin:
+  en: 6b443d16a8dce2a4
+  zh: 8c8ae08599ec5b19
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation:
-  en: 41726bcd4ae37c0a
-  zh: d994b70ca7997da8
+  en: 2ba62c7be5b79052
+  zh: 9220e867a0e88076
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/ledger-projections:
-  en: 3e3c2c72f87e8b23
-  zh: 12b10ba2d37c9077
+  en: 4769ac7bd4aa431a
+  zh: c634e562776f4bf0
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/connection-recovery:
   en: e37fb7df883ea356
   zh: c972524e56c6d6c2
+/deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/host-release-changes:
+  en: d464f726b026c39a
+  zh: c949e5f4d65a639f
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/document-availability:
-  en: 474168eef3339de0
-  zh: 254ea21415082dae
+  en: ff1aec9eb1a87a79
+  zh: eb91ab8bef59742d
 /deepseek-ai-dsh-client-ui-settings-general/understand-the-implementation/host-half:
   en: 5d722d055516f905
   zh: e7a236f0ff84f7ff
 /deepseek-ai-dsh-client-ui-settings-general/further-exploration:
-  en: 21348b768f60f587
-  zh: 0c3c5b6a682ae267
+  en: ccaecaba9c52d6d8
+  zh: 71ac2f672fa95d72
 /deepseek-ai-dsh-client-ui-settings-general/model-experience:
   en: 3120df665299c634
   zh: 1d9f365d091d0d2a
@@ -51,8 +57,8 @@
   en: ca75c51c89c2c9b0
   zh: de54f3467ef3b9be
 /deepseek-ai-dsh-client-ui-settings-general/known-limitations-and-deferred-work:
-  en: 97dd637a320ac334
-  zh: faa5c512c56a128e
+  en: b04b2de0ec3624b9
+  zh: d9b295d415937274
 /deepseek-ai-dsh-client-ui-settings-general/known-limitations-and-deferred-work/dev-note:
-  en: b36039e49a66b8e0
-  zh: 306682cd90cce1db
+  en: e67f633dc6fe7773
+  zh: 3bb0c20c93f16f98

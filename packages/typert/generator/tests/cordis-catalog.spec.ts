@@ -34,11 +34,11 @@ const SOURCE_LINK_POLICY: CordisCatalogPolicy = {
   foundationTypeNames: new Set(),
   typeLinkExemptions: {},
   inheritedEvents: [{ name: 'ready', summary: 'Ready.', source: 'vendor/cordis/src/events.ts:9' }],
-  inheritedServices: [{ name: 'ctx.root', summary: 'Root.', source: 'vendor/cordis/src/context.ts:12' }],
+  inheritedServices: [{ name: 'ctx.events', summary: 'Events.', source: 'vendor/cordis/src/context.ts:12' }],
 }
 
 describe('Typert-backed Cordis catalog', () => {
-  it('omits subsystem source lines while preserving inherited Cordis source lines', () => {
+  it('omits source lines in both subsystem pages and inherited Cordis docs', () => {
     const page = renderPageRegion('fixture.md', [{
       key: 'fixture',
       type: 'Fixture',
@@ -59,8 +59,10 @@ describe('Typert-backed Cordis catalog', () => {
 
     expect(page).toContain('Source: [`packages/fixture/events.ts`](../../packages/fixture/events.ts)')
     expect(page).toContain('Source: [`packages/fixture/service.ts`](../../packages/fixture/service.ts)')
-    expect(inherited).toContain('([`vendor/cordis/src/events.ts:9`](../../vendor/cordis/src/events.ts))')
-    expect(inherited).toContain('([`vendor/cordis/src/context.ts:12`](../../vendor/cordis/src/context.ts))')
+    expect(inherited).toContain('([`vendor/cordis/src/events.ts`](../../vendor/cordis/src/events.ts))')
+    expect(inherited).toContain('([`vendor/cordis/src/context.ts`](../../vendor/cordis/src/context.ts))')
+    expect(inherited).not.toContain('events.ts:9')
+    expect(inherited).not.toContain('context.ts:12')
   })
 
   it('reproduces every committed catalog artifact byte for byte', { timeout: 480_000 }, () => {
@@ -87,7 +89,7 @@ describe('Typert-backed Cordis catalog', () => {
       }
     }
     expect(projector.renderRuntimeApi(model)).toBe(
-      expected('packages/extensions/tool-cordis/src/api-catalog.ts'),
+      expected('packages/extensions/cordis-host-runner/src/api-catalog.ts'),
     )
   })
 
@@ -131,6 +133,7 @@ describe('Typert-backed Cordis catalog', () => {
     // plugin that provides it" for a key where no such plugin exists.
     expect(byKey.has('headlessIo')).toBe(false)
     expect(byKey.has('dshHomePath')).toBe(false)
+    expect(byKey.has('dshPath')).toBe(false)
     expect(byKey.has('launcherEnvironment')).toBe(false)
   })
 })

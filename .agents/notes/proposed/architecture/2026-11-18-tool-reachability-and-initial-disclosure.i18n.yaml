@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-11-18-tool-reachability-and-initial-disclosure.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/proposed/architecture/2026-11-18-tool-reachability-and-initial-disclosure.md
+/agent-note-tool-reachability-and-initial-disclosure:
+  en: 702b42d555430e20
+  zh: d94f3adf52d9d7cb
+/agent-note-tool-reachability-and-initial-disclosure/problem:
+  en: fc93e61d097f91c8
+  zh: a26afe48ad096701
+/agent-note-tool-reachability-and-initial-disclosure/proposal:
+  en: 86ededd59a892229
+  zh: 1ed3ac1f5b160f9d
+/agent-note-tool-reachability-and-initial-disclosure/proposal/reachability:
+  en: b4478280fe9afe94
+  zh: 1145303beee6cbaa
+/agent-note-tool-reachability-and-initial-disclosure/proposal/initial-disclosure:
+  en: 1c2466dff8ba70e1
+  zh: d0e2c35a0e74008f
+/agent-note-tool-reachability-and-initial-disclosure/alternatives-considered:
+  en: 27bff0dbad805d7a
+  zh: be5b8d1746b5bc02
+/agent-note-tool-reachability-and-initial-disclosure/acceptance-criteria:
+  en: d15f003da551ab11
+  zh: d37a33fd163a3e21
+/agent-note-tool-reachability-and-initial-disclosure/risks:
+  en: 9366e2866f4b2555
+  zh: 5d7b94bb85019f58

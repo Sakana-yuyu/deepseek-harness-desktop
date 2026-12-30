@@ -6,32 +6,35 @@
   en: f6ae07d8902e8edf
   zh: c92fef531c6da331
 /core/the-spine-package-by-package:
-  en: c90cb23528ddb6c8
-  zh: 62724b7255b586b6
+  en: 026f4f039596d3b0
+  zh: 9b791010ce333f7f
 /core/creation-and-ownership:
-  en: ab09a38b4e1f0883
-  zh: 81e2d14c4036ab6c
+  en: 7075a8986cdc402f
+  zh: 11ecd3c595189609
 /core/the-agent-handle:
-  en: c21787347d8e2b14
-  zh: 25bc9cb60ee1520a
+  en: ce2a51747f8c4036
+  zh: 7c002b4e052a5a69
 /core/initiating-agent:
   en: 6c8c47ac78de2dde
   zh: c9d527a25a85d1d9
 /core/interception-decisions:
-  en: 6fccceb0a5f1cad9
-  zh: f43c30c2386d8cc8
+  en: 90a8970f80d0d298
+  zh: e43beb126cc4b997
 /core/sessions:
   en: 9a38f693a00fa80d
   zh: d0f66664ac85ae64
 /core/tooldefinition:
   en: d926a9b80aada2e5
-  zh: e34e6f43bdfd8920
+  zh: 7e191ba5dab904df
 /core/repo-wide-type-patterns:
   en: 057db6d8bf356c0f
   zh: 1441b39e5142b0bf
 /core/repo-wide-type-patterns/the-map-derived-union-pattern:
-  en: 84c039e929edb897
-  zh: 84241bb993f23ef2
+  en: 87a19311e2a97270
+  zh: 8df92c72793e8275
 /core/repo-wide-type-patterns/branded-ids:
   en: 10f8ac0f97e7c54a
   zh: 75cd2311aabfe464
+/core/turnboundaryprojection:
+  en: 3892ad06e90b25c1
+  zh: ee6f592230ad89df

@@ -1,0 +1,94 @@
+/* The details of a panel row in its HoverCard, following the app light/dark
+   surface: title in primary ink, state row (icon + label + time),
+   description lines in secondary ink, and optional usage measures in tertiary
+   ink. */
+.details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.title {
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+/* A long line, such as a task's description, stops after six lines; the row's own view shows all of it. */
+.line {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  line-clamp: 6;
+}
+
+.body {
+  min-width: 0;
+}
+
+.body:empty,
+.body:has(> [data-slot]:empty),
+.body:has(> [data-slot] > [data-slot-item]:empty:only-child) {
+  display: none;
+}
+
+.status,
+.facts {
+  display: flex;
+  align-items: center;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.status {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.statusIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+.statusSep {
+  opacity: 0.6;
+}
+
+.statusTime {
+  font-variant-numeric: tabular-nums;
+}
+
+.facts {
+  flex-wrap: wrap;
+  gap: 0 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.factIcon {
+  display: inline-flex;
+  flex: none;
+}
+
+.factIcon svg {
+  width: 14px;
+  height: 14px;
+}

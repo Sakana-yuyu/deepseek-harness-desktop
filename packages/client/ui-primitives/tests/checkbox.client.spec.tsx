@@ -2,7 +2,7 @@
 /** The shared checkbox keeps native label activation and controlled state. */
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { Checkbox } from '../src/Checkbox.tsx'
+import { Checkbox } from '../src/client/Checkbox.tsx'
 
 afterEach(cleanup)
 
@@ -25,6 +25,14 @@ it('refuses label activation while disabled', () => {
   expect(screen.getByRole<HTMLInputElement>('checkbox').checked).toBe(true)
 })
 
+it('marks initial modal focus only when requested', () => {
+  const view = render(<Checkbox label="Acknowledge" checked={false} onChange={() => {}} />)
+  expect(screen.getByRole('checkbox').hasAttribute('data-modal-autofocus')).toBe(false)
+  view.rerender(<Checkbox label="Acknowledge" checked={false} onChange={() => {}} modalAutofocus />)
+  expect(screen.getByRole('checkbox').hasAttribute('data-modal-autofocus')).toBe(true)
+  expect(document.activeElement).not.toBe(screen.getByRole('checkbox'))
+})
+
 it('preserves caller hover text', () => {
   const onChange = vi.fn()
   render(<Checkbox label="Office" checked={false} onChange={onChange} title="Office tools" />)
@@ -33,4 +41,11 @@ it('preserves caller hover text', () => {
   expect(input.closest('label')?.title).toBe('Office tools')
   fireEvent.click(input)
   expect(onChange).toHaveBeenLastCalledWith(true)
+})
+
+it('shows the mixed state of a partly checked group until the owner clears it', () => {
+  const view = render(<Checkbox label="Select all" checked={false} indeterminate onChange={() => {}} />)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Select all' }).indeterminate).toBe(true)
+  view.rerender(<Checkbox label="Select all" checked onChange={() => {}} />)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Select all' }).indeterminate).toBe(false)
 })

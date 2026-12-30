@@ -1,40 +1,23 @@
 /**
- * The `file` protocol's provider: a workspace file's metadata as a stream of
- * `RemoteResult` frames.
- *
- * An address names the file in one of two scopes. A `session` address,
- * `dsh-resource://file/session/<sessionId>/<path>`, carries an absolute path or one
- * relative to that Session's workspace root: the Host receives the path as-is and
- * resolves it against the root it holds. Only the Host's `stat.absolutePath`
- * selects the change-feed key; no Client Session summary is needed.
- * An `absolute` address, `dsh-resource://file/absolute/<path>`, carries no
- * Session and cannot authorize a Host call. An address neither scope
- * resolves yields one failure frame — `workspace-file/unsupported-address` for
- * a string outside the grammar, `workspace-file/unknown-workspace` when the
- * address carries no Session — and ends.
- *
- * The first frame is the file's `stat`; subsequent invalidations run `stat`
- * again unless their version or absence is already known. Reconnection also
- * restats the file. Failures travel as `ok: false` frames, never as thrown errors: the
- * Remote face does not reject, and anything thrown inside the stream is a
- * programming error the resource model lets surface. A failed stat does not end
- * the stream: the next write stats again. One {@link ChangeFeed}
- * serves every open file of the Client.
+ * Streams file metadata through one shared change feed. Only a Session address authorizes a Host lookup.
+ * Subscribe using the Host's absolute path. Invalid addresses end the stream, but a failed stat can
+ * recover on a later change or reconnect.
+ * @see [Client file resources](../../README.md#client-file-resources)
  */
 import type { ResourceProvider } from '@deepseek-ai/dsh-client-resources/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
-import type { WorkspaceFileStat } from '../types.ts'
+import type { WorkspaceFileStat, WorkspaceLocation } from '../types.ts'
 import type { ChangeFeed } from './change-feed.ts'
 import type { WorkspaceFilesRemote } from './remote.ts'
 
-/** The Session and unmodified path submitted to the Host. */
+/** The Session and location submitted to the Host. */
 interface HostFile {
   readonly sessionId: SessionId
-  /** The path the Host receives: absolute or workspace-relative. */
-  readonly path: string
+  /** The host and absolute path the Host receives. */
+  readonly location: WorkspaceLocation
 }
 
 /**
@@ -55,10 +38,10 @@ export function createFileResourceProvider(
         yield resolved
         return
       }
-      const { sessionId, path } = resolved.value
+      const { sessionId, location } = resolved.value
       // Queue changes delivered to this Client while stat is pending.
-      const notices = changes.follow(sessionId, path, signal)
-      const stat = (): Promise<RemoteResult<WorkspaceFileStat>> => remote.workspaceFiles.stat(sessionId, path, signal)
+      const notices = changes.follow(sessionId, location, signal)
+      const stat = (): Promise<RemoteResult<WorkspaceFileStat>> => remote.workspaceFiles.stat(sessionId, location, signal)
       // Read through a call: a plain `signal.aborted` is narrowed to `false` by
       // the first check and would read as always-false after the later awaits.
       const aborted = (): boolean => signal.aborted
@@ -122,7 +105,10 @@ function resolve(address: string): RemoteResult<HostFile> {
   if (parsed.scope === 'session') {
     // The address is a string boundary: its id segment is the Session id it names.
     const sessionId = parsed.sessionId as SessionId
-    return { ok: true, value: { sessionId, path: parsed.path } }
+    const location: WorkspaceLocation = parsed.hostId === undefined
+      ? { path: parsed.path }
+      : { hostId: parsed.hostId, path: parsed.path }
+    return { ok: true, value: { sessionId, location } }
   }
   return { ok: false, error: unknownWorkspace(address) }
 }

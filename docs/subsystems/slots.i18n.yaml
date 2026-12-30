@@ -3,26 +3,35 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/slots.md
 /web-client-slots:
-  en: bda026282132e290
-  zh: 3e3faf96c72420d6
+  en: ff3ffb060368808e
+  zh: 033dce328c326eee
 /web-client-slots/declaration-and-lifecycle:
   en: f2d2c0d3b8f14ec7
   zh: 441ed13ff3f81d2a
 /web-client-slots/cardinality-and-scope:
-  en: 5b0ada069239576b
-  zh: 7e71ced7f17d78a6
+  en: 53a6af350e6fcd10
+  zh: a1ddbc9f718b4877
+/web-client-slots/cardinality-and-scope/which-package-supplies-the-rendered-content:
+  en: c5ecfe6ff998df22
+  zh: 2deaed43c8f7046c
+/web-client-slots/cardinality-and-scope/list-item-roots:
+  en: 04eb09f7ec2b8a97
+  zh: 693a1509f932d2ed
+/web-client-slots/cardinality-and-scope/hoc-layers:
+  en: cfa4900c7b399345
+  zh: ccfc5ed194e9abf6
 /web-client-slots/component-inputs:
-  en: 9cb70abb2e39b958
-  zh: cd4b6f1705d90e17
+  en: 01c5eec77bc45a1e
+  zh: 2323767102dfda46
 /web-client-slots/framework-provided-hooks:
-  en: 2fcfc55fbac80f72
-  zh: ea3016f394c56b07
+  en: 50855da5110b6781
+  zh: 681fb164e677e404
 /web-client-slots/developer-provided-injection:
-  en: 4fb5222bb2b064e7
-  zh: b961f792052b4ce5
-/web-client-slots/current-hierarchy:
-  en: 8a4cc4b8608ce0f6
-  zh: 21281dcf047503b2
+  en: 3481dfa6cd3097da
+  zh: acbd6f06a7da1752
+/web-client-slots/conversation-hierarchy:
+  en: d6a5239783c8c75d
+  zh: 5a649dea2682be7f
 /web-client-slots/extension-rules:
-  en: b2cce357141883ee
-  zh: 278080a5fb941189
+  en: e5fdcd6fafe4d161
+  zh: 7fd0c4374705b372

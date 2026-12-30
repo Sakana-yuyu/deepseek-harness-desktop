@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { Context } from '@deepseek-ai/cordis'
 import Lsp, {
   finalExtension,
   LspError,
-  LspProviderId,
+  type LspProviderId,
   type LspProvider,
   type LspProviderQuery,
   type LspQueryResult,
@@ -18,7 +19,7 @@ function makeProvider(
   const seen: LspProviderQuery[] = []
   const seenSignals: (AbortSignal | undefined)[] = []
   return {
-    id: LspProviderId(id),
+    id: brandString<LspProviderId>(id),
     extensionToLanguage,
     seen,
     seenSignals,
@@ -33,7 +34,7 @@ function makeProvider(
 /** Mount an Lsp service on a fresh root context. */
 async function mountLsp(): Promise<{ ctx: Context; lsp: Lsp }> {
   const ctx = new Context()
-  await ctx.plugin(Lsp)
+  await ctx.use(Lsp)
   return { ctx, lsp: ctx.lsp as Lsp }
 }
 
@@ -169,7 +170,7 @@ describe('Lsp registration', () => {
 
   it('disposes provider registrations when the contributing fiber is disposed (HMR safety)', async () => {
     const { ctx, lsp } = await mountLsp()
-    const fiber = await ctx.plugin(Object.assign((inner: Context) => {
+    const fiber = await ctx.use(Object.assign((inner: Context) => {
       inner.lsp.registerProvider(makeProvider('ts', { '.ts': 'typescript' }))
     }, { inject: ['lsp'] }))
     await expect(lsp.query(query('a.ts'))).resolves.toEqual({ kind: 'locations', locations: [], resolvedWorkspaceUri: 'file:///ws' })
@@ -182,6 +183,6 @@ describe('Lsp registration', () => {
   })
 
   it('brands a provider id without altering the string', () => {
-    expect(LspProviderId('ts')).toBe('ts')
+    expect(brandString<LspProviderId>('ts')).toBe('ts')
   })
 })

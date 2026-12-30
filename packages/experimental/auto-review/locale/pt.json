@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Modo de permissão automático",
+    "description": "Adiciona o modo automático, que usa um modelo para avaliar automaticamente se as ações do agente são perigosas antes da execução.",
+    "detail": "docs/DETAIL.md"
+  }
+}

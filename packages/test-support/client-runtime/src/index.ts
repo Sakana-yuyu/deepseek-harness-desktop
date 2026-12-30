@@ -1,13 +1,7 @@
 /**
- * jsdom slot test runtime: a real small runtime — Cordis `Context`, the
- * renderer-owned `SlotRegistry`, the `ui-session` adapter, and the UI renderer — assembled around
- * test-owned session/workspace doubles and a fail-loud file-upload stub, so feature specs exercise
- * declaration, registration, scope, store, inject, rendering, updates, and
- * disposal without hand-building the machinery per suite.
- *
- * Not part of the product plugin graph (no `dsh.client`); feature packages
- * depend on it in devDependencies only. It copies no SlotCore/renderer/store
- * machinery — everything mounts the production implementations.
+ * Assembles the production slot registry and renderer around test-owned Session and workspace doubles in
+ * jsdom. Keep this runtime out of the product plugin graph.
+ * @see [Setting up a feature spec](../README.md#setting-up-a-feature-spec)
  * @module @deepseek-ai/dsh-client-test-runtime
  */
 /* oxlint-disable typescript/no-redundant-type-constituents --
@@ -28,6 +22,9 @@ import { createSlotRenderer as createRenderer } from '@deepseek-ai/dsh-client-ui
 import {
   apply as applyUiSession, inject as uiSessionInject,
 } from '@deepseek-ai/dsh-client-ui-session/client'
+import {
+  apply as applySessionStatus, inject as sessionStatusInject,
+} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -36,12 +33,16 @@ import type {
   ChildrenDecl, ComposedProps, HostObservable, OwnerOf, RenderOpts, SlotComponent, SlotMap, SlotRenderer,
   ScopedStandardSourceBinding, SessionProviderComponent, SlotEntryDef, SlotFactoryMap, SlotRendererHost, SlotSpec,
   SnapshotSelectorHook, StoredFactory, StoreInstanceLike,
-} from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import { registerDomSnapshotSerializer } from './snapshot.ts'
 import { TestRemote } from './remote.ts'
 import { TestSessions } from './sessions.ts'
 import { TestWorkspaces } from './workspaces.ts'
 import type { Stabilizer } from './fixtures.ts'
+import { allowAllAccessPlugin } from './access.ts'
+import { responsiveHooks, StaticUiResponsive } from './responsive.ts'
+import { themeSnapshot } from './theme.ts'
+import type { ThemeSnapshot } from '@deepseek-ai/dsh-client-ui-theme/client'
 
 export type { UseSession } from '@deepseek-ai/dsh-client-ui-session/client'
 export { domSnapshotSerializer, registerDomSnapshotSerializer } from './snapshot.ts'
@@ -56,8 +57,16 @@ export {
 export type {
   FixtureSnapshot, SessionBehaviorOverrides, SessionFixture, SessionFixtureSnapshot, Stabilizer,
 } from './fixtures.ts'
+export { contextMenuHook } from './context-menu.ts'
+export { syncedConfig } from './synced-config.ts'
 export { makeTranslate } from './translate.ts'
+export { allowAllAccess, allowAllAccessPlugin, StaticRemoteAccess, staticAccessPlugin } from './access.ts'
+export type { AccessStandardProps, StaticAccessPlugin } from './access.ts'
 export { usePinnedBrowserLanguages } from './locale-env.ts'
+export { responsiveHooks, StaticUiResponsive } from './responsive.ts'
+export type { ResponsiveHookOptions, ResponsiveStandardProps } from './responsive.ts'
+export { themeHooks, themeSnapshot } from './theme.ts'
+export type { ThemeHookOptions, ThemeStandardProps } from './theme.ts'
 
 /**
  * Bind an observable source to the production renderer's selector hook.
@@ -124,6 +133,8 @@ export interface FeatureHandle {
 export interface TestFileUpload {
   /** Test-supplied upload behavior; the default rejects every call. */
   upload: (sessionId: SessionId, ...args: unknown[]) => Promise<unknown>
+  /** Test-supplied image upload behavior; the default rejects every call. */
+  uploadImage: (sessionId: SessionId, ...args: unknown[]) => Promise<unknown>
 }
 
 /**
@@ -229,6 +240,8 @@ export class SlotTestRuntime {
   readonly workspaces: TestWorkspaces
   /** Test-owned panel selection used by the framework's usePanelInfo hook. */
   readonly panelInfo = createSnapshotStore<PanelInfo>({ activePanelId: null })
+  /** Test-owned theme snapshot behind the framework's useTheme hook; starts as the built-in light theme. */
+  readonly theme = createSnapshotStore<ThemeSnapshot>(themeSnapshot())
   /** Mutable file-upload stub; replace `upload` in suites that exercise the capability. */
   readonly fileUpload: TestFileUpload
 
@@ -246,6 +259,8 @@ export class SlotTestRuntime {
   private autoRootView: RenderResult | undefined
   private readonly disposeWorkspaceSource: () => void
   private readonly disposePanelInfoSource: () => void
+  private readonly disposeThemeSource: () => void
+  private releaseResponsive: (() => Promise<void>) | undefined
 
   private constructor(ctx: Context, slots: SlotRegistry) {
     this.ctx = ctx
@@ -256,12 +271,20 @@ export class SlotTestRuntime {
     this.workspaces = new TestWorkspaces(this.stabilizer)
     this.fileUpload = {
       upload: () => Promise.reject(new Error('client test runtime: file upload is not stubbed')),
+      uploadImage: () => Promise.reject(new Error('client test runtime: image upload is not stubbed')),
     }
     ctx.provide('sessions', this.sessions)
     ctx.provide('workspaces', this.workspaces)
     ctx.provide('fileUpload', this.fileUpload as never)
+    this.remote.provideNamespaces({ sessionStatus: {
+      follow: (signal: AbortSignal) => idleReadingStream(signal),
+      mark: () => Promise.reject(new Error('client test runtime: reading mark is not stubbed')),
+    } })
     this.disposeWorkspaceSource = slots.provideRoot({ hooks: { workspaces: this.workspaces.list } })
     this.disposePanelInfoSource = slots.provideRoot({ hooks: { panelInfo: this.panelInfo } })
+    this.disposeThemeSource = slots.provideRoot({ hooks: { theme: this.theme } })
+    const { useDocumentPortal, useDocumentViewport } = responsiveHooks()
+    slots.provideRoot({ props: { useDocumentPortal, useDocumentViewport } })
     // Capturing install: the production renderer does the rendering; the
     // wrapper only takes the host face for storeOf (no machinery copied).
     const renderer = createSlotRenderer()
@@ -275,33 +298,40 @@ export class SlotTestRuntime {
 
   /**
    * Assemble a runtime: real Context, mounted SlotRegistry, installed
-   * renderer, and the session/workspace doubles provided as services.
+   * renderer, the session/workspace doubles provided as services, and the
+   * {@link StaticUiResponsive} stand-in for the `uiResponsive` service.
    * @returns the ready runtime.
    */
   static async create(): Promise<SlotTestRuntime> {
     registerDomSnapshotSerializer()
     const ctx = new Context()
-    const fiber = ctx.plugin(SlotRegistry)
+    const fiber = ctx.use(SlotRegistry)
     await fiber.await()
     const runtime = new SlotTestRuntime(ctx, ctx.get('slots') as SlotRegistry)
-    await ctx.plugin({ inject: [...uiSessionInject], apply: applyUiSession }).await()
+    await ctx.use(allowAllAccessPlugin).await()
+    const responsive = ctx.use(StaticUiResponsive)
+    await responsive.await()
+    runtime.releaseResponsive = () => runtime.stabilizer(() => responsive.dispose())
+    await ctx.use({ inject: [...uiSessionInject], apply: applyUiSession }).await()
+    await ctx.use({ inject: [...sessionStatusInject], apply: applySessionStatus }).await()
     return runtime
   }
 
   /**
    * Mount a feature plugin on a real fiber. Required services are prechecked
    * so a missing provider fails loud instead of suspending the fiber forever
-   * (deliberate load-order suspension tests use `ctx.plugin` directly).
+   * (deliberate load-order suspension tests use `ctx.use` directly).
    * @param plugin - plugin value (function, class, or `{ inject, apply }` object).
+   * @param config - the plugin's `apply` config, such as a {@link syncedConfig} object for a Client face with synced fields.
    * @returns handle owning the fiber's explicit disposal.
    */
-  async mount(plugin: Plugin): Promise<FeatureHandle> {
+  async mount(plugin: Plugin, config?: unknown): Promise<FeatureHandle> {
     const required = Object.keys(Inject.resolve((plugin as { inject?: Inject }).inject))
     const missing = required.filter(name => this.ctx.get(name) === undefined)
     if (missing.length > 0) {
       throw new Error(`mount would suspend: missing service(s) ${missing.join(', ')} — provide() them first`)
     }
-    const fiber = this.ctx.plugin(plugin)
+    const fiber = this.ctx.use(plugin, config)
     await this.stabilizer(async () => {
       await fiber.await()
     })
@@ -326,6 +356,21 @@ export class SlotTestRuntime {
   /** Release the default panel hook before mounting the production Layout owner. */
   releasePanelInfoSource(): void {
     this.disposePanelInfoSource()
+  }
+
+  /** Release the default theme hook before mounting the production ui-theme owner. */
+  releaseThemeSource(): void {
+    this.disposeThemeSource()
+  }
+
+  /**
+   * Unload the default {@link StaticUiResponsive} service and its root props before mounting the production ui-responsive
+   * service; plugins that inject `uiResponsive` unload with it. Releasing again does nothing.
+   */
+  async releaseResponsiveSource(): Promise<void> {
+    const release = this.releaseResponsive
+    this.releaseResponsive = undefined
+    await release?.()
   }
 
   /**
@@ -475,8 +520,17 @@ export class SlotTestRuntime {
     this.root.release()
     this.disposeWorkspaceSource()
     this.disposePanelInfoSource()
+    this.disposeThemeSource()
+    await this.releaseResponsiveSource()
     await this.sessions.disposeScopes()
     await this.stabilizer(() => this.ctx.fiber.dispose())
     localStorage.clear()
   }
+}
+
+/** Empty reading baseline held open until the stream generation is cancelled. */
+async function *idleReadingStream(signal: AbortSignal): AsyncGenerator<{ readonly type: 'baseline'; readonly items: readonly [] }> {
+  yield { type: 'baseline', items: [] }
+  signal.throwIfAborted()
+  await new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve() }, { once: true }) })
 }

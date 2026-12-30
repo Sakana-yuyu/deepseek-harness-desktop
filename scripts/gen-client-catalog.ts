@@ -5,7 +5,7 @@
  * which keys exist, what each register call must pass, what the component
  * receives, who already occupies the seat, and when the seat exists at all —
  * is decided at compile time by the shipped web bundle. This generator reads
- * those facts lexically (no type-checker program) and emits them as a data
+ * those facts from source and emits them as a data
  * module inside `tool-cordis`, so the host-side toolset teaches the browser
  * surface without importing a single client runtime module.
  *
@@ -33,7 +33,7 @@ const OUT = 'packages/extensions/cordis-client-runner/src/client/slot-catalog.ts
 const SOURCE_GLOBS = ['packages/*/*/src/**/*.ts', 'packages/*/*/src/**/*.tsx']
 
 /** Slot cardinalities the contract allows. */
-const KINDS = ['single', 'list', 'keyed', 'chain'] as const
+const KINDS = ['single', 'list', 'keyed', 'chain', 'hoc'] as const
 /** Slot data scopes the contract allows. */
 const SCOPES = ['root', 'session', 'session-maybe'] as const
 
@@ -43,12 +43,16 @@ const MAX_DECL_CHARS = 1200
 /**
  * Line budget for ONE slot's expanded report. The whole point of narrowing to a
  * single slot is to spend less context, so a report a model cannot finish
- * reading is a defect rather than a detail. The widest measured slot renders 60
- * lines, so this leaves room to document a slot properly while catching the two
- * ways a report runs away: an owner share that hands down a subsystem instead of
- * a share, and prose that grew into a manual.
+ * reading is a defect rather than a detail. The budget leaves room to document
+ * a slot properly while catching the two ways a report runs away: an owner
+ * share that hands down a subsystem instead of a share, and prose that grew
+ * into a manual. Every report also lists one line per standard prop seat of its
+ * scope, so the widest Session-scope slot (`tool.call.toolview`, with the
+ * global, document, theme, and Session access seats and one occupant line per keyed tool view) sets the current 138. Three of
+ * those occupant lines are the Office rows registered under the earlier `office_*` tool names, which keep calls
+ * recorded before the rename readable.
  */
-const MAX_ENTRY_LINES = 120
+const MAX_ENTRY_LINES = 138
 
 /** One register-call option as the catalog teaches it. */
 interface OptionDoc {
@@ -60,7 +64,7 @@ interface OptionDoc {
 
 /**
  * Register options per cardinality, curated from `KindOptions` in
- * `packages/client/ui-slots/src/index.ts` — the authority for what a register
+ * `packages/client/ui-slots/src/client/index.ts` — the authority for what a register
  * call may pass. Curated rather than projected because the authority is a
  * conditional type keyed on the slot's kind: it has no per-kind declaration a
  * lexical scan could read, and its own JSDoc addresses the compiler, not a
@@ -79,6 +83,11 @@ const REGISTER_OPTIONS: Readonly<Record<(typeof KINDS)[number], readonly OptionD
   ],
   chain: [
     { name: 'select', requirement: 'required', type: '(owner) => unknown | null', doc: 'Pure routing selector. Entries are tried in ascending order; the first non-null result wins and arrives as the component\'s `matched` prop. All-null falls through to the owner\'s fallback.' },
+  ],
+  hoc: [
+    { name: 'id', requirement: 'required', type: 'string', doc: 'Your layer key. A fresh id adds a layer; reusing a shipped id replaces that layer. Your component may omit `children`, which replaces everything inside the layer.' },
+    { name: 'key', requirement: 'optional', type: 'string', doc: 'Dispatch key this layer serves; omitted, it serves every dispatch. Within one id, an exact-key layer replaces the wildcard layer for that key.' },
+    { name: 'order', requirement: 'optional', type: 'number', doc: 'Nesting position, ascending (default 0); the lowest order is the outermost layer. Render the `children` prop at most once.' },
   ],
 }
 
@@ -255,7 +264,8 @@ function standardKits(files: readonly ScannedFile[]): ReadonlyMap<string, readon
   const kits = new Map<string, readonly string[]>()
   for (const scope of SCOPES) {
     const extra = SCOPE_KIT[scope]
-    kits.set(scope, [...global, ...extra === undefined ? [] : standardKitMembers(files, extra)])
+    // A scope-kit member replaces the global member of the same name, so each seat is listed once.
+    kits.set(scope, [...new Set([...global, ...extra === undefined ? [] : standardKitMembers(files, extra)])])
   }
   return kits
 }
@@ -298,9 +308,11 @@ function entryOf(
       ...occupant.id === undefined ? [] : [`id '${occupant.id}'`],
       ...occupant.entryKey === undefined ? [] : [`key '${occupant.entryKey}'`],
     ].join(' ')),
-    replaceRisk: cellOccupied && (declaration.kind === 'single' || declaration.kind === 'keyed')
-      ? 'shadows-shipped-ui'
-      : 'none',
+    replaceRisk: declaration.kind === 'hoc'
+      ? 'wraps-owner-content'
+      : cellOccupied && (declaration.kind === 'single' || declaration.kind === 'keyed')
+        ? 'shadows-shipped-ui'
+        : 'none',
     example: exampleOf(declaration),
     source: declaration.source,
   }
@@ -341,10 +353,13 @@ function ownerCompositionNames(type: ts.TypeNode): string[] {
   return []
 }
 
-/** How a keyed slot's key domain is constrained, '' for the other kinds. */
+/** How a keyed slot's key domain, or a hoc slot's layer dispatch keys, is constrained; '' for the other kinds. */
 function keyDomainOf(declaration: SlotDeclaration, occupants: readonly SlotRegistration[]): string {
-  if (declaration.kind !== 'keyed') return ''
   const taken = [...new Set(occupants.flatMap(occupant => occupant.entryKey === undefined ? [] : [occupant.entryKey]))].sort()
+  if (declaration.kind === 'hoc') {
+    return taken.length === 0 ? '' : `open: any entryKey the owner dispatches; a layer without key serves every dispatch, already taken: ${taken.join(', ')}`
+  }
+  if (declaration.kind !== 'keyed') return ''
   const shipped = taken.length === 0 ? 'none are taken yet' : `already taken: ${taken.join(', ')}`
   return declaration.keyProps === undefined
     ? `open: any string the owner dispatches (no compile-time key set), ${shipped}`
@@ -362,7 +377,9 @@ function exampleOf(declaration: SlotDeclaration): string {
     '  apply(ctx) {',
     `    ctx.slots.inject('${declaration.key}', () => ctx.slots.register(`,
     `      { ${options} },`,
-    "      () => React.createElement('div', null, 'hello'),",
+    declaration.kind === 'hoc'
+      ? "      ({ children }) => React.createElement('div', null, children),"
+      : "      () => React.createElement('div', null, 'hello'),",
     '    ))',
     '  },',
     '}',
@@ -390,6 +407,7 @@ const KIND_EXAMPLE: Readonly<Record<string, readonly string[]>> = {
   list: ["id: 'my-entry'", 'order: 100', "label: 'My entry'"],
   keyed: ["key: '<one key the owner dispatches>'"],
   chain: ['select: owner => null'],
+  hoc: ["id: 'my-layer'", 'order: 100'],
 }
 
 /** Drop the `@deepseek-ai/dsh-` prefix so rows stay readable. */
@@ -473,7 +491,7 @@ export function renderClientCatalog(entries: readonly SlotEntry[]): string {
     'export interface ClientSlotEntry {',
     '  /** SlotMap key passed as the register call\'s `name`. */',
     '  key: string',
-    '  /** Cardinality: `single`, `list`, `keyed`, or `chain`. */',
+    '  /** Cardinality: `single`, `list`, `keyed`, `chain`, or `hoc`. */',
     '  kind: string',
     '  /** Data scope: `root`, `session`, or `session-maybe`. */',
     '  scope: string',
@@ -499,7 +517,11 @@ export function renderClientCatalog(entries: readonly SlotEntry[]): string {
     '  declaredBy: string',
     '  /** Entries the shipped composition already registered here. */',
     '  occupants: readonly string[]',
-    '  /** `shadows-shipped-ui` when registering here replaces shipped UI; `none` when additive. */',
+    '  /**',
+    '   * `shadows-shipped-ui` when registering here replaces shipped UI; `wraps-owner-content` when your',
+    '   * component wraps the owner content and renders `children` at most once, omitting it to replace',
+    '   * that content; `none` when additive.',
+    '   */',
     '  replaceRisk: string',
     '  /** A minimal browser half that registers into this slot. */',
     '  example: string',

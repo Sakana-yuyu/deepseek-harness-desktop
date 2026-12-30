@@ -24,7 +24,13 @@
       "path": "../../core/scope"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
+    },
+    {
+      "path": "../../session/session-projection"
     }
   ]
 }

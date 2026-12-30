@@ -4,8 +4,9 @@ import type { SettingsNamespaceView } from '@deepseek-ai/dsh-api-remotes/client'
 import { SettingsDescribeMirror } from '@deepseek-ai/dsh-client-ui-settings/src/client/settings-mirror.ts'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import {
-  PermissionPresetSettingsController, permissionDefaultOf,
+  PermissionPresetSettingsController, permissionDefaultOf, readSkipConfirmations,
 } from '../src/client/settings-store.ts'
+import { displayPermissionPreset } from '../src/client/presentation.ts'
 
 const SCHEMA = {
   uid: 6,
@@ -49,12 +50,24 @@ function permissionController(api: object) {
 }
 
 describe('permission settings store', () => {
+  it('normalizes skipConfirmations and falls back to default labels without a translator', () => {
+    expect(readSkipConfirmations(null)).toEqual([])
+    expect(readSkipConfirmations('invalid')).toEqual([])
+    expect(readSkipConfirmations({})).toEqual([])
+    expect(readSkipConfirmations({ skipConfirmations: 'invalid' })).toEqual([])
+    expect(readSkipConfirmations({ skipConfirmations: ['auto', '', 42] })).toEqual(['auto'])
+    expect(displayPermissionPreset('read-only', 'read-only')).toBe('Read Only')
+  })
+
   it('derives configured options from the permission catalog and preserves the inferred default', () => {
-    expect(resolveDefault(view('read-only'))).toEqual({ currentValue: 'read-only', options: [
-      { id: 'read-only', label: 'Read Only' }, { id: 'workspace-write', label: 'Workspace' },
-    ] })
-    expect(resolveDefault({ ...view('read-only'), value: {} }).currentValue).toBe('read-only')
-    expect(() => resolveDefault(view('missing'))).toThrow('does not advertise')
+    expect(resolveDefault(view('read-only'))).toEqual({
+      currentValue: 'read-only', savedValue: 'read-only', options: catalog.defaultOptions,
+    })
+    expect(resolveDefault({ ...view('read-only'), value: {} })).toMatchObject({ currentValue: 'read-only', savedValue: undefined })
+    // A saved dynamic preset that defaultOptions no longer offers stays saved while catalog.defaultPreset takes effect.
+    expect(resolveDefault(view('missing'))).toMatchObject({ currentValue: 'read-only', savedValue: 'missing' })
+    expect(() => permissionDefaultOf(view('missing'), { ...catalog, defaultPreset: 'absent' }))
+      .toThrow('does not advertise')
   })
 
   it('loads and writes defaultPreset with optimistic concurrency', async () => {
@@ -159,19 +172,6 @@ describe('permission settings store', () => {
     expect(malformed.store.getSnapshot()).toMatchObject({
       status: 'error', error: 'catalog disconnected',
     })
-  })
-
-  it('hides the row in a remote browser instead of loading forever', async () => {
-    const describeCall = vi.fn()
-    const mutate = vi.fn()
-    const ctx = { remote: { settings: { describe: describeCall, mutate } } } as never
-    const mirror = new SettingsDescribeMirror(ctx, 'memory')
-    const controller = new PermissionPresetSettingsController(mirror, ctx, directory)
-    await controller.load()
-    expect(controller.store.getSnapshot().status).toBe('unavailable')
-    await controller.select('workspace-write')
-    expect(describeCall).not.toHaveBeenCalled()
-    expect(mutate).not.toHaveBeenCalled()
   })
 
   it('follows a mirror refresh without an own read once loaded', async () => {

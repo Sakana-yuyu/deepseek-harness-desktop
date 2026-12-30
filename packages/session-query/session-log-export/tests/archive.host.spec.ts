@@ -11,16 +11,16 @@ import { randomBytes } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { unzipSync, strFromU8 } from 'fflate'
+import { AttachmentError } from '@deepseek-ai/dsh-attachment'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SessionEvent, SessionHeader, SessionId, ToolResultMessage, UserMessage } from '@deepseek-ai/dsh-session'
 import type { SessionLineageNode } from '@deepseek-ai/dsh-session-query'
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionAccess, SessionHandle } from '@deepseek-ai/dsh-session-persistence'
-import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
-import type { BrowserAuth } from '@deepseek-ai/dsh-client-connection/src/browser-auth.ts'
+import { ConnectionAuthentication, HostConnectionService } from '@deepseek-ai/dsh-client-connection'
 import * as SessionLogExport from '../src/index.ts'
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface ContentBlockMap {
     'plugin:vendor': { type: 'plugin:vendor'; data: { content: readonly unknown[] }; content: readonly unknown[] }
   }
@@ -63,7 +63,7 @@ function logText(stored: StoredLog): string {
 }
 
 function node(id: string, ...descendants: SessionLineageNode[]): SessionLineageNode {
-  return { session: { header: header(id, sid('session-root')), live: false, persisted: true }, descendants }
+  return { session: { header: { ...header(id, sid('session-root')), origin: 'subagent' }, live: false, persisted: true }, descendants }
 }
 
 /** One durable image object served by the fake attachment store. */
@@ -171,8 +171,9 @@ async function buildApi(
     } as never)
   }
   if (services.sessions !== undefined) ctx.provide('sessions', services.sessions as never)
-  const connection = new HostConnectionService(ctx, [], {} as BrowserAuth)
-  const fiber = ctx.plugin(SessionLogExport, {
+  new ConnectionAuthentication(ctx)
+  const connection = new HostConnectionService(ctx, [])
+  const fiber = ctx.use(SessionLogExport, {
     ...services.compressionLevel === undefined
       ? {}
       : { compressionLevel: services.compressionLevel },
@@ -180,7 +181,7 @@ async function buildApi(
   await fiber.await()
   const handler = connection.createSharedFetchHandler('/api')
   return {
-    fetch: handler,
+    fetch: { fetch: (request: Request) => handler.fetch(request, connection.browserPeer) },
     downloads: {
       sessionLog: (
         request: { sessionId: SessionId; includeDescendants: boolean },
@@ -189,7 +190,7 @@ async function buildApi(
         const url = new URL(`http://host${SessionLogExport.SESSION_LOG_EXPORT_PATH}`)
         url.searchParams.set('sessionId', request.sessionId)
         url.searchParams.set('includeDescendants', String(request.includeDescendants))
-        return handler.fetch(new Request(url, { signal }))
+        return handler.fetch(new Request(url, { signal }), connection.browserPeer)
       },
     },
   }
@@ -386,6 +387,52 @@ describe('session.export download endpoint', () => {
     ])
     expect(strFromU8(files[subagentLogName('child-a')] as Uint8Array))
       .toBe(logText(child))
+  })
+
+  it('leaves side conversations, ordinary forks and their descendants out of the descendant logs', async () => {
+    const side: SessionLineageNode = {
+      session: { header: { ...header('side-a', sid('session-root')), origin: 'side' }, live: false, persisted: true },
+      descendants: [node('side-subagent')],
+    }
+    // A fork created before ordinary forks stopped recording their source keeps the id without an origin.
+    const fork: SessionLineageNode = {
+      session: { header: header('fork-a', sid('session-root')), live: false, persisted: true },
+      descendants: [node('fork-subagent')],
+    }
+    const api = await buildApi({
+      'session-root': log('session-root'),
+      'child-a': log('child-a', sid('session-root')),
+    }, [node('child-a'), side, fork])
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=session-root&includeDescendants=true'),
+    )
+    expect(response.status).toBe(200)
+    expect(Object.keys(unzipSync(await responseBytes(response))).sort()).toEqual([exportLogName, subagentLogName('child-a')])
+  })
+
+  it('exports a side conversation with its own subagents when it is the root', async () => {
+    const sideHeader = { ...header('side-a', sid('session-root')), origin: 'side' as const }
+    const sideSubagent: SessionLineageNode = {
+      session: { header: { ...header('side-subagent', sid('side-a')), origin: 'subagent' }, live: false, persisted: true },
+      descendants: [],
+    }
+    const api = await buildApi({
+      'side-a': { header: sideHeader, events: [turnStart] },
+      'side-subagent': { header: sideSubagent.session.header, events: [turnStart] },
+    }, [], {
+      traceSession: async () => ({
+        target: { header: sideHeader, live: false, persisted: true },
+        ancestors: [],
+        complete: true,
+        root: { header: header('session-root'), live: false, persisted: true },
+        descendants: [sideSubagent],
+      }),
+    })
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=side-a&includeDescendants=true'),
+    )
+    expect(response.status).toBe(200)
+    expect(Object.keys(unzipSync(await responseBytes(response))).sort()).toEqual([exportLogName, subagentLogName('side-subagent')])
   })
 
   it('flushes each live root and descendant immediately before reading its log', async () => {
@@ -810,6 +857,111 @@ describe('session.export download endpoint', () => {
       new Request('http://host/api/session.export?sessionId=session-root'),
     )
     await expect(response.arrayBuffer()).rejects.toThrow('file bytes missing')
+  })
+
+  it('fails the export when the first file chunk reports a real failure', async () => {
+    const digest = 'f'.repeat(64)
+    const id = `sha256:${digest}`
+    const root = log('session-root', undefined, [fileEvent(id)])
+    const api = await buildApi({ 'session-root': root }, [], {
+      readFileStream: () => (async function* (): AsyncIterable<Uint8Array> {
+        throw new AttachmentError('Stored file attachment failed integrity verification.', 'ATTACHMENT_CORRUPT')
+      })(),
+    })
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=session-root'),
+    )
+    await expect(response.arrayBuffer()).rejects.toThrow('Stored file attachment failed integrity verification.')
+  })
+
+  it('exports an empty file whose stream ends before its first chunk', async () => {
+    const digest = '1'.repeat(64)
+    const id = `sha256:${digest}`
+    const root = log('session-root', undefined, [fileEvent(id, 'empty.txt', 0)])
+    const api = await buildApi({ 'session-root': root }, [], {
+      readFileStream: () => (async function* (): AsyncIterable<Uint8Array> {})(),
+    })
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=session-root'),
+    )
+    const files = unzipSync(await responseBytes(response))
+    expect(files[`files/11/${digest}/empty.txt`]).toEqual(new Uint8Array())
+  })
+
+  it('keeps the export and reports a reference the store rejects as invalid', async () => {
+    const digest = '9'.repeat(64)
+    const id = `sha256:${digest}`
+    const root = log('session-root', undefined, [fileEvent(id, 'bad?name.pdf', 5)])
+    const api = await buildApi({ 'session-root': root }, [], {
+      readFileStream: () => (async function* (): AsyncIterable<Uint8Array> {
+        throw new AttachmentError('File attachment reference is invalid.', 'INVALID_ATTACHMENT_REF')
+      })(),
+    })
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=session-root'),
+    )
+    const files = unzipSync(await responseBytes(response))
+    expect(Object.keys(files).sort()).toEqual(['attachments-missing.txt', exportLogName].sort())
+    expect(strFromU8(files['attachments-missing.txt']!)).toContain('File attachment reference is invalid.')
+  })
+
+  it('closes the file stream when the consumer stops before its last chunk', async () => {
+    const digest = '8'.repeat(64)
+    const id = `sha256:${digest}`
+    const root = log('session-root', undefined, [fileEvent(id)])
+    let closed = false
+    const deps = {
+      sessionPersistence: { open: async () => readHandle(root) },
+      attachments: {
+        readFileStream: () => ({
+          [Symbol.asyncIterator]: () => ({
+            next: () => Promise.resolve({ done: false as const, value: new Uint8Array([1, 2, 3]) }),
+            return: () => { closed = true; return Promise.resolve({ done: true as const, value: undefined }) },
+          }),
+        }),
+      },
+      sessions: undefined,
+    } as never
+    const entries = SessionLogExport.sessionLogZipEntries(
+      deps, logText(root), header('session-root').id, false,
+    )
+    const first = await entries.next()
+    expect(first.done).toBe(false)
+    const second = await entries.next()
+    expect(second.done).toBe(false)
+    expect(closed).toBe(false)
+    await entries.return(undefined)
+    expect(closed).toBe(true)
+  })
+
+  it('keeps the export and reports a file whose stored object is gone', async () => {
+    const digest = 'd'.repeat(64)
+    const id = `sha256:${digest}`
+    const root = log('session-root', undefined, [fileEvent(id, 'gone.pdf', 5)])
+    const api = await buildApi({ 'session-root': root }, [], {
+      readFileStream: () => (async function* (): AsyncIterable<Uint8Array> {
+        throw new AttachmentError('File attachment object is missing.', 'ATTACHMENT_NOT_FOUND')
+      })(),
+    })
+    const response = await toFetchHandler(api).fetch(
+      new Request('http://host/api/session.export?sessionId=session-root'),
+    )
+    const files = unzipSync(await responseBytes(response))
+    expect(Object.keys(files).sort()).toEqual(['attachments-missing.txt', exportLogName].sort())
+    expect(strFromU8(files['attachments-missing.txt']!))
+      .toBe(`files/dd/${digest}/gone.pdf\tFile attachment object is missing.\n`)
+  })
+
+  it('keeps the export and reports an image whose stored object is gone', async () => {
+    const stored = log('session-root', undefined, [imageEvent(`sha256:${'e'.repeat(64)}`)])
+    const api = await buildApi({ 'session-root': stored }, [], {
+      attachments: () => Promise.reject(new AttachmentError('Attachment object is missing.', 'ATTACHMENT_NOT_FOUND')),
+    })
+    const response = await toFetchHandler(api).fetch(new Request('http://host/api/session.export?sessionId=session-root'))
+    const files = unzipSync(await responseBytes(response))
+    expect(Object.keys(files).sort()).toEqual(['attachments-missing.txt', exportLogName].sort())
+    expect(strFromU8(files['attachments-missing.txt']!))
+      .toMatch(/^media\/\S+\tAttachment object is missing\.\n$/)
   })
 
   it.each([

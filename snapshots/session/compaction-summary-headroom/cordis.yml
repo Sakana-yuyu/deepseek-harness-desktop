@@ -1,14 +1,28 @@
-# Proactive compaction with a bounded message budget.
+# The trigger is 5,050 tokens, 64.34% of the 7,850-token window. The summary
+# cap follows the 1,800-token headroom, which the 2,800 tokens above the
+# trigger give a summary request in full.
+
+- id: agent-instructions
+  disabled: true
 
 - id: llm-deepseek
   config:
     models:
       - id: deepseek-v4-flash
-        contextWindow: 8382
+        contextWindow: 7850
         maxTokens: 1000
 
 - id: compaction-basic
   config:
-    thresholdRatio: 0.8
+    thresholdRatio: 0.6434
     headroomTokens: 1800
-    retainTokens: 20
+    quoteTokens: 20
+
+- insert:
+    - id: compaction-working-directory
+      name: '../../../packages/test-support/session-snapshot/tests/fixtures/compaction-working-directory.ts'
+
+# Fixed-budget compaction scenario: keep the recorded tool set, whose token counts the thresholds were tuned to.
+- id: tool-fs
+  config:
+    applyPatch: false

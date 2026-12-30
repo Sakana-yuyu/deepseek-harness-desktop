@@ -23,7 +23,7 @@
         - text: 添加工作区 ⌥ ⌘ O
       - listitem:
         - button "修改重命名会话快捷键"
-        - text: 重命名会话 ⇧ ⌘ R
+        - text: 重命名会话 ⌥ ⌘ G
       - listitem:
         - button "修改分叉会话快捷键"
         - text: 分叉会话 ⇧ ⌘ F
@@ -32,7 +32,7 @@
         - text: 归档会话 ⌥ ⌘ A
       - listitem:
         - button "修改打开设置快捷键"
-        - text: 打开设置 ⌘ ,
+        - text: 打开设置 ⌥ ⌘ ,
       - listitem:
         - button "修改展开／收起右侧栏快捷键"
         - text: 展开／收起右侧栏 ⇧ ⌘ B
@@ -54,6 +54,10 @@
       - listitem:
         - button "修改关闭当前页面／窗口快捷键"
         - text: 关闭当前页面／窗口 ⌥ ⌘ W
+      - listitem: 在文件中查找 ⌘ F
+      - listitem:
+        - button "修改切换已读/未读快捷键"
+        - text: 切换已读/未读 ⇧ ⌘ U
   - region "消息输入":
     - heading "消息输入" [level=3]
     - list:
@@ -72,7 +76,7 @@
   - region "审批区域":
     - heading "审批区域" [level=3]
     - list:
-      - listitem: 允许一次 Enter
+      - listitem: 允许 Enter
       - listitem: 拒绝 Esc
   - contentinfo:
     - button "恢复全部默认" [disabled]

@@ -3,7 +3,8 @@ import type { Browser, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
   assertFixtureInventory,
@@ -34,8 +35,9 @@ const CASES = [
 ] as const
 
 /** Build one settled assistant reply covering CJK-adjacent strong punctuation boundaries. */
-function markdownFixture(): string {
-  const session = Session.create(SessionId('markdown-cjk-strong-source'))
+async function markdownFixture(): Promise<string> {
+  await using fixture = await openSyntheticSession('markdown-cjk-strong-source')
+  const { session } = fixture
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: 'Render adjacent CJK strong emphasis.' }],
@@ -94,7 +96,7 @@ describe('web e2e: CJK-adjacent Markdown strong emphasis', () => {
 
   beforeAll(async () => {
     scaffold = await launchWebScaffold({})
-    await seedSession(scaffold, markdownFixture(), SEED_ID, undefined, { createdAt: WEB_FIXTURE_TIME })
+    await seedSession(scaffold, await markdownFixture(), SEED_ID, undefined, { createdAt: WEB_FIXTURE_TIME })
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
     await page.clock.setFixedTime(WEB_FIXTURE_TIME)
@@ -123,6 +125,36 @@ describe('web e2e: CJK-adjacent Markdown strong emphasis', () => {
     expect(await strong.allTextContents()).toEqual(CASES.map(([, expected]) => expected))
     for (const [, , paragraph] of CASES) {
       expect(await page.getByText(paragraph, { exact: true }).count()).toBe(1)
+    }
+
+    const viewport = page.viewportSize()!
+    try {
+      for (const size of [{ width: 390, height: 844 }, { width: 951, height: 669 }, { width: 669, height: 951 }]) {
+        await page.setViewportSize(size)
+        expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('-webkit-text-size-adjust')))
+          .toBe('100%')
+        expect(await strong.evaluateAll(elements => elements.map(element => getComputedStyle(element).fontSize)))
+          .toEqual(CASES.map(() => '14px'))
+      }
+      const restoreFont = await page.evaluateHandle(() => {
+        const style = document.body.style
+        const before = style.getPropertyValue('--dsh-content-font-size')
+        const priority = style.getPropertyPriority('--dsh-content-font-size')
+        style.setProperty('--dsh-content-font-size', '18px')
+        return () => {
+          if (before) style.setProperty('--dsh-content-font-size', before, priority)
+          else style.removeProperty('--dsh-content-font-size')
+        }
+      })
+      try {
+        expect(await strong.evaluateAll(elements => elements.map(element => getComputedStyle(element).fontSize)))
+          .toEqual(CASES.map(() => '18px'))
+      } finally {
+        await restoreFont.evaluate((restore) => { restore() })
+        await restoreFont.dispose()
+      }
+    } finally {
+      await page.setViewportSize(viewport)
     }
 
     const snapshot = (await captureStableAria(page, '[class*="centerCol"]', scaffold.workspaceCwd))

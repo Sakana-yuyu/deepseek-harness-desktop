@@ -47,10 +47,10 @@ describe('terminal-bash config', () => {
 
 describe('terminal-bash dialect resolution', () => {
   it('defaults bash argv to the interactive profile-free form', () => {
-    const resolved = resolveConfig({ backendType: 'shell', rows: 24, cols: 80 })
-    expect(resolved.shellDialect).toBe('bash')
-    expect(resolved.shellPath).toBe('/bin/bash')
-    expect(resolved.shellArgs).toEqual(['--noprofile', '--norc', '-i'])
+    const { shellPath, shellArgs, shellDialect } = resolveConfig({ backendType: 'shell', rows: 24, cols: 80 })
+    expect(shellDialect).toBe('bash')
+    expect(shellPath).toBe('/bin/bash')
+    expect(shellArgs).toEqual(['--noprofile', '--norc', '-i'])
   })
 
   it('defaults pwsh argv to the interactive profile-free form and resolves the executable', () => {

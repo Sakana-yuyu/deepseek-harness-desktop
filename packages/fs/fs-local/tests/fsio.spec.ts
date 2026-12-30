@@ -8,24 +8,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { chmod, mkdtemp, readFile, rename, rm, stat, symlink, unlink, writeFile, mkdir, readdir, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, parse, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { createServer } from 'node:net'
-import {
-  applyLiteralEdit,
-  listDirectory,
-  probe,
-  probeNoFollow,
-  readForEdit,
-  readTextForDiff,
-  readWholeText,
-  resolveLocalTarget,
-  restoreLineEndings,
-  streamWholeText,
-  writeFileAtomic,
-} from '../src/fsio.ts'
+import { localFileOperation, readByteWindow, streamWholeText } from '../src/fsio.ts'
 import type { LocalTarget } from '../src/fsio.ts'
+import { fileOperations, type FileOperationHooks } from '@deepseek-ai/dsh-util-file-operations'
 import { copyFileDaclWin32, readFileDaclWin32 } from '../src/win32.ts'
-import { FsError, FsTargetKey } from '@deepseek-ai/dsh-fs'
+import { FsError, type FsTargetKey } from '@deepseek-ai/dsh-fs'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 let dir: string
 beforeEach(async () => {
@@ -35,7 +25,38 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true })
 })
 
-const localTarget = (path: string): LocalTarget => ({ displayPath: path, targetKey: FsTargetKey(path) })
+const localTarget = (path: string): LocalTarget => ({ displayPath: path, targetKey: brandString<FsTargetKey>(path) })
+
+type Fsio = Pick<typeof import('../src/fsio.ts'), 'localFileOperation'>
+
+// The shared operations, addressed the way the provider addresses them.
+async function resolveLocalTarget(cwd: string, path: string): Promise<LocalTarget> {
+  const { display, real } = await localFileOperation({ op: 'resolve', path, cwd })
+  return { displayPath: display, targetKey: brandString<FsTargetKey>(real) }
+}
+const probe = (path: string) => localFileOperation({ op: 'stat', path })
+const probeNoFollow = (path: string) => localFileOperation({ op: 'lstat', path, cwd: undefined })
+const listDirectory = (target: LocalTarget, signal?: AbortSignal) =>
+  fileOperations(localFileOperation, { keyOf: real => real, pathOf: t => t.targetKey, cwd: undefined, basisMaxBytes: 1 })
+    .listDir(target, signal)
+const readWholeText = (target: LocalTarget, signal?: AbortSignal) =>
+  localFileOperation({ op: 'read', path: target.targetKey, display: target.displayPath }, signal)
+const readWholeBytes = (target: LocalTarget, signal: AbortSignal | undefined, maxBytes: number, hooks?: FileOperationHooks) =>
+  localFileOperation({ op: 'bytes', path: target.targetKey, display: target.displayPath, maxBytes }, signal, hooks)
+/** The diff basis a deletion of `path` reports; the file is removed. */
+const basisThrough = (fsio: Fsio) => async (path: string, maxBytes: number, signal?: AbortSignal): Promise<string | null> =>
+  (await fsio.localFileOperation({ op: 'delete', path, display: path, expected: undefined, basisMaxBytes: maxBytes }, signal)).before
+const readTextForDiff = basisThrough({ localFileOperation })
+/** Publish `content` at `path` through a write; `mode` documents the existing file's mode the write keeps. */
+async function writeFileAtomic(
+  path: string, content: string, _mode: number | undefined, signal: AbortSignal | undefined, hooks: FileOperationHooks = {},
+  options: { displayPath?: string; createIfAbsent?: boolean } = {},
+): Promise<void> {
+  await localFileOperation({
+    op: 'write', path, display: options.displayPath ?? path, content, basisMaxBytes: 0,
+    options: { createMode: 0o644, expected: options.createIfAbsent === true ? { kind: 'createIfAbsent' } : undefined },
+  }, signal, hooks)
+}
 
 async function collect(chunks: AsyncIterable<string>): Promise<string> {
   let out = ''
@@ -112,7 +133,8 @@ describe('resolveLocalTarget', () => {
     const drive = parse(dir).root.slice(0, 2)
     // Resolve the temp drive independently when the checkout lives on another volume.
     const driveCwd = `${drive}${relative(resolve(drive), dir)}`
-    for (const cwd of [dir, driveCwd]) {
+    // Both separators spell the same drive-relative directory, and each must keep its own base.
+    for (const cwd of [dir, driveCwd, driveCwd.replaceAll('\\', '/')]) {
       for (const requested of ['created.txt', `${drive}nested/../created.txt`]) {
         const target = await resolveLocalTarget(cwd, requested)
         const expected = resolve(cwd, requested)
@@ -382,6 +404,7 @@ describe('readTextForDiff', () => {
     const file = join(dir, 'basis.txt')
     await writeFile(file, 'a\r\nb')
     expect(await readTextForDiff(file, 5)).toBe('a\nb')
+    await writeFile(file, 'a\r\nb')
     expect(await readTextForDiff(file, 4)).toBeNull()
   })
 
@@ -418,7 +441,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       expect(await isolatedReadTextForDiff(file, 8)).toBeNull()
     } finally {
       vi.doUnmock('node:fs/promises')
@@ -450,7 +473,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       expect(await isolatedReadTextForDiff(file, 32)).toBeNull()
     } finally {
       vi.doUnmock('node:fs/promises')
@@ -459,7 +482,21 @@ describe('readTextForDiff', () => {
   })
 
   it('returns null when the file vanishes before the basis open (deletion race)', async () => {
-    expect(await readTextForDiff(join(dir, 'deleted-after-preflight.txt'), 32)).toBeNull()
+    const file = join(dir, 'deleted-after-preflight.txt')
+    await writeFile(file, 'abcdef')
+    vi.resetModules()
+    vi.doMock('node:fs/promises', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:fs/promises')>()
+      return { ...actual, async open() { throw Object.assign(new Error('vanished'), { code: 'ENOENT' }) } }
+    })
+
+    try {
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
+      expect(await isolatedReadTextForDiff(file, 32)).toBeNull()
+    } finally {
+      vi.doUnmock('node:fs/promises')
+      vi.resetModules()
+    }
   })
 
   it('returns null when the opened descriptor is no longer a regular file', async () => {
@@ -485,7 +522,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       expect(await isolatedReadTextForDiff(file, 32)).toBeNull()
     } finally {
       vi.doUnmock('node:fs/promises')
@@ -508,7 +545,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       await expect(isolatedReadTextForDiff(file, 32)).rejects.toThrow('forged programming fault')
     } finally {
       vi.doUnmock('node:fs/promises')
@@ -543,7 +580,7 @@ describe('readTextForDiff', () => {
     const fsioAllocations: string[] = []
     const allocate = vi.spyOn(Buffer, 'allocUnsafe').mockImplementation((size: number) => {
       const stack = new Error().stack ?? ''
-      if (stack.includes('readTextForDiff')) fsioAllocations.push(stack)
+      if (stack.includes('at basis ')) fsioAllocations.push(stack)
       return allocUnsafe(size)
     })
     vi.resetModules()
@@ -575,7 +612,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       const controller = new AbortController()
       const pending = isolatedReadTextForDiff(file, 8, controller.signal)
       await reached.promise
@@ -624,7 +661,7 @@ describe('readTextForDiff', () => {
     })
 
     try {
-      const { readTextForDiff: isolatedReadTextForDiff } = await import('../src/fsio.ts')
+      const isolatedReadTextForDiff = basisThrough(await import('../src/fsio.ts'))
       const controller = new AbortController()
       const pending = isolatedReadTextForDiff(file, fileBytes + 1, controller.signal)
       await firstRead.promise
@@ -653,6 +690,43 @@ describe('streamWholeText', () => {
     const content = Array.from({ length: 50 }, (_, i) => `line ${i}: ${'x'.repeat(3000)}`).join('\n')
     await writeFile(file, content)
     expect(await collect(streamWholeText(localTarget(file)))).toBe(content)
+  })
+
+  it('decodes a character split across two reads, and rejects one split by the end of the file', async () => {
+    // A read chunk ends mid-character: the head byte is carried into the next step, as a whole-file decode would see it.
+    const split = join(dir, 'split.txt')
+    const head = 'x'.repeat(64 * 1024 - 1)
+    const content = `${head}é${'y'.repeat(10)}`
+    await writeFile(split, content)
+    expect(await collect(streamWholeText(localTarget(split)))).toBe(content)
+    // A file ending inside a character has no completing bytes, so the text is invalid.
+    const truncated = join(dir, 'truncated.txt')
+    await writeFile(truncated, Buffer.from([0x78, 0xc3]))
+    await expect(collect(streamWholeText(localTarget(truncated)))).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
+  })
+
+  it('carries only the leading bytes of a well-formed sequence between steps', async () => {
+    const step = (bytes: number[], tail: number[] = [], last = false) => localFileOperation({
+      op: 'text', bytes: Uint8Array.from(bytes), tail: Uint8Array.from(tail), offset: 0, final: last, display: 'f',
+    })
+    // A three-byte character arrives one byte at a time, and a four-byte one keeps all of its continuation bytes.
+    expect(await step([0xe2])).toMatchObject({ text: '', tail: Uint8Array.from([0xe2]) })
+    expect(await step([0x82], [0xe2])).toMatchObject({ text: '', tail: Uint8Array.from([0xe2, 0x82]) })
+    expect(await step([0xac], [0xe2, 0x82])).toMatchObject({ text: '€', tail: new Uint8Array(0) })
+    expect(await step([0xf0, 0x9f, 0x98])).toMatchObject({ text: '', tail: Uint8Array.from([0xf0, 0x9f, 0x98]) })
+    expect(await step([0x80], [0xf0, 0x9f, 0x98])).toMatchObject({ text: '😀', tail: new Uint8Array(0) })
+    // A continuation byte that follows no lead byte is invalid, as is a partial sequence at the end of the stream.
+    await expect(step([0xe2, 0x41])).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
+    await expect(step([0x78, 0xe2], [], true)).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
+  })
+
+  it('drops a byte order mark split across steps only at the start of the stream', async () => {
+    const step = (bytes: number[], tail: number[], offset: number) => localFileOperation({
+      op: 'text', bytes: Uint8Array.from(bytes), tail: Uint8Array.from(tail), offset, final: false, display: 'f',
+    })
+    expect(await step([0xef], [], 0)).toMatchObject({ text: '', tail: Uint8Array.from([0xef]) })
+    expect(await step([0xbb, 0xbf, 0x62], [0xef], 1)).toMatchObject({ text: 'b' })
+    expect(await step([0xbb, 0xbf, 0x62], [0xef], 2)).toMatchObject({ text: '\uFEFFb' })
   })
 
   it('rejects a missing file, directory, binary, and invalid UTF-8', async () => {
@@ -816,7 +890,7 @@ describe('writeFileAtomic — temp-file safety', () => {
       platform: 'win32',
       copyFileDacl: () => Promise.resolve(),
       replaceFile: async () => { throw denied },
-    })).rejects.toBe(denied)
+    })).rejects.toMatchObject({ code: 'FS_PERMISSION_DENIED', cause: denied })
     expect(await readFile(file, 'utf8')).toBe('old')
     expect((await readdir(dir)).filter(name => name.includes('.tmp'))).toEqual([])
   })
@@ -827,7 +901,7 @@ describe('writeFileAtomic — temp-file safety', () => {
 
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       linkFile: async () => { throw denied },
-    }, { displayPath: file })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: denied })
+    }, { displayPath: file, createIfAbsent: true })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: denied })
     await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
     expect((await readdir(dir)).filter(name => name.includes('.tmp'))).toEqual([])
   })
@@ -840,7 +914,7 @@ describe('writeFileAtomic — temp-file safety', () => {
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       linkFile: async () => { throw linkFailure },
       inspectPublicationTarget: async () => { throw inspectionFailure },
-    }, { displayPath: file })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: inspectionFailure })
+    }, { displayPath: file, createIfAbsent: true })).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: inspectionFailure })
     await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
     expect((await readdir(dir)).filter(name => name.includes('.tmp'))).toEqual([])
   })
@@ -851,7 +925,7 @@ describe('writeFileAtomic — temp-file safety', () => {
 
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       linkFile: async () => { throw collision },
-    }, { displayPath: file })).rejects.toMatchObject({
+    }, { displayPath: file, createIfAbsent: true })).rejects.toMatchObject({
       code: 'FS_NOT_OBSERVED',
       message: `cannot overwrite existing "${file}" without reading it first`,
       cause: collision,
@@ -866,7 +940,7 @@ describe('writeFileAtomic — temp-file safety', () => {
 
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       inspectTemp: async () => { await writeFile(file, 'competitor') },
-    }, { displayPath })).rejects.toMatchObject({
+    }, { displayPath, createIfAbsent: true })).rejects.toMatchObject({
       code: 'FS_NOT_OBSERVED',
       message: `cannot overwrite existing "${displayPath}" without reading it first`,
     })
@@ -875,7 +949,7 @@ describe('writeFileAtomic — temp-file safety', () => {
     await rm(file)
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       inspectTemp: async () => { await mkdir(file) },
-    }, { displayPath })).rejects.toMatchObject({
+    }, { displayPath, createIfAbsent: true })).rejects.toMatchObject({
       code: 'FS_NOT_REGULAR_FILE',
       message: `cannot write "${displayPath}": not a regular file`,
     })
@@ -888,13 +962,22 @@ describe('writeFileAtomic — temp-file safety', () => {
 
     await expect(writeFileAtomic(file, 'ours', undefined, undefined, {
       removeStagingDir: async () => { throw cleanupFailure },
-    }, { displayPath: file })).resolves.toBeUndefined()
+    }, { displayPath: file, createIfAbsent: true })).resolves.toBeUndefined()
     expect(await readFile(file, 'utf8')).toBe('ours')
   })
 
-  it.skipIf(!posixModes)('creates new files owner-only by default', async () => {
+  it.skipIf(!posixModes)('applies the umask to 0644 for new text and keeps private files at 0600 on replacement', async () => {
     const file = join(dir, 'a.txt')
-    await writeFileAtomic(file, 'hello', undefined, undefined)
+    const reference = join(dir, 'reference')
+    await writeFile(reference, '', { mode: 0o644 })
+    await writeFileAtomic(file, 'hello', undefined, undefined, {
+      inspectTemp: async ({ tempPath }) => {
+        expect((await stat(tempPath)).mode & 0o777).toBe(0o600)
+      },
+    })
+    expect((await stat(file)).mode & 0o777).toBe((await stat(reference)).mode & 0o777)
+    await chmod(file, 0o600)
+    await writeFileAtomic(file, 'updated', 0o600, undefined)
     expect((await stat(file)).mode & 0o777).toBe(0o600)
   })
 
@@ -905,7 +988,7 @@ describe('writeFileAtomic — temp-file safety', () => {
     await writeFile(join(dir, tempDirName, 'PRECIOUS'), 'keep')
     await expect(
       writeFileAtomic(file, 'hello', undefined, undefined, { tempDirName: () => tempDirName }),
-    ).rejects.toMatchObject({ code: 'EEXIST' })
+    ).rejects.toMatchObject({ code: 'FS_IO_ERROR', cause: { code: 'EEXIST' } })
     expect(await readFile(join(dir, tempDirName, 'PRECIOUS'), 'utf8')).toBe('keep')
     await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
   })
@@ -936,63 +1019,193 @@ describe('writeFileAtomic — temp-file safety', () => {
   })
 })
 
-describe('applyLiteralEdit', () => {
-  it('replaces a unique match', () => {
-    expect(applyLiteralEdit('a b c', 'b', 'X', false, 'f')).toEqual({ content: 'a X c', replacements: 1 })
+describe('edit', () => {
+  const edit = (path: string, oldString: string, newString: string, replaceAll = false, signal?: AbortSignal) =>
+    localFileOperation({ op: 'edit', path, display: path, edit: { oldString, newString, replaceAll }, expected: undefined }, signal)
+
+  it('matches on LF and writes back CRLF', async () => {
+    const file = join(dir, 'crlf.txt')
+    await writeFile(file, 'one\r\ntwo\r\n')
+    expect(await edit(file, 'one\r\ntwo', 'one\nTWO')).toMatchObject({ before: 'one\ntwo\n', after: 'one\nTWO\n' })
+    expect(await readFile(file, 'utf8')).toBe('one\r\nTWO\r\n')
   })
 
-  it('rejects zero matches', () => {
-    expect(() => applyLiteralEdit('a b c', 'z', 'X', false, 'f')).toThrow(expect.objectContaining({ code: 'FS_EDIT_NOT_FOUND' }))
+  it('passes a live signal through and reports a mid-read abort as FS_ABORTED', async () => {
+    const file = join(dir, 'a.txt')
+    await writeFile(file, 'one\ntwo')
+    expect(await edit(file, 'one', '1', false, new AbortController().signal)).toMatchObject({ after: '1\ntwo' })
+    const ac = new AbortController()
+    const pending = edit(file, 'two', '2', false, ac.signal)
+    ac.abort()
+    await expect(pending).rejects.toMatchObject({ code: 'FS_ABORTED' })
   })
 
-  it('rejects an empty oldString without scanning forever', () => {
-    expect(() => applyLiteralEdit('a b c', '', 'X', false, 'f')).toThrow(expect.objectContaining({ code: 'FS_EDIT_NOT_FOUND' }))
+  it('classifies a missing file and a directory by the display path', async () => {
+    const editAs = (path: string, display: string) =>
+      localFileOperation({ op: 'edit', path, display, edit: { oldString: 'a', newString: 'b', replaceAll: false }, expected: undefined })
+    // The version guard runs first, so a file missing before the edit reads as changed since it was read.
+    await expect(editAs(join(dir, 'missing'), '~/missing')).rejects.toMatchObject({
+      name: 'FsError', code: 'FS_STALE_VERSION', message: 'cannot edit "~/missing": file changed since it was read',
+    })
+    await expect(editAs(dir, '~/dir')).rejects.toMatchObject({
+      name: 'FsError', code: 'FS_NOT_REGULAR_FILE', message: 'cannot edit "~/dir": not a regular file',
+    })
   })
 
-  it('rejects multiple matches without replaceAll', () => {
-    expect(() => applyLiteralEdit('a a a', 'a', 'X', false, 'f')).toThrow(expect.objectContaining({ code: 'FS_AMBIGUOUS_EDIT' }))
-  })
-
-  it('replaces all matches with replaceAll', () => {
-    expect(applyLiteralEdit('a a a', 'a', 'X', true, 'f')).toEqual({ content: 'X X X', replacements: 3 })
-  })
-
-  it('matches across normalized line endings', () => {
-    expect(applyLiteralEdit('one\ntwo', 'one\ntwo', 'x', false, 'f').replacements).toBe(1)
+  it('classifies a file removed or replaced by a directory between the version guard and the read', async () => {
+    const file = join(dir, 'a.txt')
+    let beforeRead = async (): Promise<void> => {}
+    vi.resetModules()
+    vi.doMock('node:fs/promises', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:fs/promises')>()
+      return {
+        ...actual,
+        async readFile(...args: Parameters<typeof actual.readFile>) {
+          await beforeRead()
+          return actual.readFile(...args)
+        },
+      }
+    })
+    try {
+      const { localFileOperation: isolated } = await import('../src/fsio.ts')
+      const editAs = (display: string) =>
+        isolated({ op: 'edit', path: file, display, edit: { oldString: 'a', newString: 'b', replaceAll: false }, expected: undefined })
+      await writeFile(file, 'a')
+      beforeRead = () => unlink(file)
+      await expect(editAs('~/missing')).rejects.toMatchObject({
+        name: 'FsError', code: 'FS_NOT_FOUND', message: 'cannot edit "~/missing": not found',
+      })
+      await writeFile(file, 'a')
+      beforeRead = async () => {
+        await unlink(file)
+        await mkdir(file)
+      }
+      await expect(editAs('~/dir')).rejects.toMatchObject({
+        name: 'FsError', code: 'FS_NOT_REGULAR_FILE', message: 'cannot edit "~/dir": not a regular file',
+      })
+    } finally {
+      vi.doUnmock('node:fs/promises')
+      vi.resetModules()
+    }
   })
 })
 
-describe('readForEdit + restoreLineEndings', () => {
-  it('round-trips CRLF: matches on LF, writes back CRLF', async () => {
-    const file = join(dir, 'crlf.txt')
-    await writeFile(file, 'one\r\ntwo\r\n')
-    const original = await readForEdit(file, file)
-    expect(original.lineEndings).toBe('CRLF')
-    const edited = applyLiteralEdit(original.content, 'two', 'TWO', false, file)
-    expect(restoreLineEndings(edited.content, original.lineEndings)).toBe('one\r\nTWO\r\n')
+describe('atomic write failures', () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('maps denied parent and staging creation to typed permission failures', async () => {
+    const locked = join(dir, 'locked')
+    await mkdir(locked, { mode: 0o555 })
+    try {
+      for (const target of [join(locked, 'file'), join(locked, 'missing', 'file')]) {
+        await expect(writeFileAtomic(target, 'content', undefined, undefined)).rejects.toMatchObject({
+          code: 'FS_PERMISSION_DENIED', message: `cannot write "${target}": permission denied`,
+        })
+        await expect(writeFileAtomic(target, 'content', undefined, undefined, {}, { displayPath: '~/shown' })).rejects.toMatchObject({
+          code: 'FS_PERMISSION_DENIED', message: 'cannot write "~/shown": permission denied',
+        })
+      }
+      expect(await readdir(locked)).toEqual([])
+    } finally { await chmod(locked, 0o755) }
   })
 
-  it('rejects a binary file and invalid UTF-8', async () => {
-    await writeFile(join(dir, 'bin'), Buffer.from([0x00, 0x01]))
-    await expect(readForEdit(join(dir, 'bin'), join(dir, 'bin'))).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
-    await writeFile(join(dir, 'bad'), Buffer.from([0x68, 0xff, 0x69]))
-    await expect(readForEdit(join(dir, 'bad'), join(dir, 'bad'))).rejects.toMatchObject({ code: 'FS_NOT_TEXT' })
+  it('maps a parent path blocked by a regular file to FS_IO_ERROR on every platform', async () => {
+    const blocker = join(dir, 'blocker')
+    await writeFile(blocker, 'file')
+    const target = join(blocker, 'child')
+    await expect(writeFileAtomic(target, 'content', undefined, undefined)).rejects.toMatchObject({
+      code: 'FS_IO_ERROR', message: expect.stringContaining(`cannot write "${target}": `) as string, cause: expect.any(Error) as Error,
+    })
+    expect(await readFile(blocker, 'utf8')).toBe('file')
   })
 
-  it('passes a live (non-aborted) signal through the read', async () => {
+  it.each([new Error('provider defect'), Object.assign(new Error('invalid errno'), { code: 1 }), 'provider defect'])(
+    'preserves unexpected failures during staging: %s', async (failure) => {
+      const file = join(dir, 'a')
+      await expect(writeFileAtomic(file, 'new', undefined, undefined, {
+        inspectTemp: async () => { throw failure },
+      })).rejects.toBe(failure)
+      expect(await readdir(dir)).toEqual([])
+    },
+  )
+})
+
+describe('publication staging', () => {
+  it('stages in this process and a fresh UUID, so two writers of one target never share a directory', async () => {
     const file = join(dir, 'a.txt')
-    await writeFile(file, 'one\ntwo')
-    const original = await readForEdit(file, file, new AbortController().signal)
-    expect(original.content).toBe('one\ntwo')
+    const staging: string[] = []
+    for (const content of ['one', 'two']) {
+      await localFileOperation({ op: 'write', path: file, display: file, content, options: { createMode: 0o644 }, basisMaxBytes: 0 }, undefined, {
+        inspectTemp: ({ stagingDir }) => { staging.push(stagingDir) },
+      })
+    }
+    const pattern = new RegExp(`^\\.a\\.txt\\.${process.pid}\\.[0-9a-f-]{36}\\.tmpdir$`, 'u')
+    expect(staging).toHaveLength(2)
+    for (const stagingDir of staging) expect(basename(stagingDir)).toMatch(pattern)
+    expect(staging[0]).not.toBe(staging[1])
+  })
+})
+
+describe('Node errno classification', () => {
+  it('passes a metadata failure without an errno code through as a defect', async () => {
+    vi.resetModules()
+    const defect = new TypeError('forged metadata fault')
+    vi.doMock('node:fs/promises', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:fs/promises')>()
+      return { ...actual, async stat() { throw defect } }
+    })
+    try {
+      const { localFileOperation: isolated } = await import('../src/fsio.ts')
+      await expect(isolated({ op: 'stat', path: dir })).rejects.toBe(defect)
+    } finally {
+      vi.doUnmock('node:fs/promises')
+      vi.resetModules()
+    }
   })
 
-  it('translates a mid-read AbortError into FS_ABORTED', async () => {
+  it('refuses a move onto its own source before touching it', async () => {
     const file = join(dir, 'a.txt')
-    await writeFile(file, 'one\ntwo')
-    const ac = new AbortController()
-    // Abort after the synchronous entry check, while readFile is pending.
-    const pending = readForEdit(file, file, ac.signal)
-    ac.abort()
-    await expect(pending).rejects.toMatchObject({ code: 'FS_ABORTED' })
+    await writeFile(file, 'a')
+    await expect(localFileOperation({
+      op: 'move', source: file, sourceDisplay: file, sourceVersion: 'v', destination: file, destinationDisplay: file,
+      content: 'b', crlf: false, expected: undefined, basisMaxBytes: 0,
+    })).rejects.toMatchObject({ code: 'FS_SAME_TARGET' })
+    expect(await readFile(file, 'utf8')).toBe('a')
+  })
+
+  it('classifies metadata, resolution, and read faults on a symlink loop', async () => {
+    const loop = join(dir, 'loop')
+    await symlink(loop, loop)
+    const ioError = { name: 'FsError', code: 'FS_IO_ERROR' }
+    await expect(probe(loop)).rejects.toMatchObject(ioError)
+    await expect(resolveLocalTarget(dir, 'loop')).rejects.toMatchObject(ioError)
+    await expect(readWholeText(localTarget(loop))).rejects.toMatchObject(ioError)
+  })
+
+  it('classifies a regular file replaced by a directory after the raw-read stat', async () => {
+    const file = join(dir, 'swap.bin')
+    await writeFile(file, 'bytes')
+    const failure = await readWholeBytes(localTarget(file), undefined, 1024, {
+      inspectReadBytesAfterStat: async () => {
+        await unlink(file)
+        await mkdir(file)
+      },
+    }).then(() => undefined, (caught: unknown) => caught)
+    expect(failure).toBeInstanceOf(FsError)
+    expect(failure).toMatchObject({ name: 'FsError', code: 'FS_NOT_REGULAR_FILE', cause: expect.objectContaining({ code: 'EISDIR' }) as Error })
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('maps unreadable file content to FS_PERMISSION_DENIED', async () => {
+    const file = join(dir, 'locked.txt')
+    await writeFile(file, 'secret')
+    await chmod(file, 0o000)
+    try {
+      const denied = { name: 'FsError', code: 'FS_PERMISSION_DENIED', message: `cannot read "${file}": permission denied` }
+      await expect(readWholeText(localTarget(file))).rejects.toMatchObject(denied)
+      await expect(collect(streamWholeText(localTarget(file)))).rejects.toMatchObject(denied)
+      await expect(readByteWindow(localTarget(file), { offset: 0, length: 4 })).rejects.toMatchObject(denied)
+      await expect(localFileOperation({ op: 'edit', path: file, display: file, edit: { oldString: 's', newString: 'S', replaceAll: false }, expected: undefined }))
+        .rejects.toMatchObject({ code: 'FS_PERMISSION_DENIED', message: `cannot edit "${file}": permission denied` })
+    } finally {
+      await chmod(file, 0o600)
+    }
   })
 })

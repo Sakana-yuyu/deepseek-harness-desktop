@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { SessionFormatEventCollector, type SessionFormatEvent, type SessionFormatJsonObject } from '@deepseek-ai/dsh-session-format'
 import { createSessionFormatCatalogWithChildren, sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
-import { Session, SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionLogOffset, type SessionEvent, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { MemorySessionDataService, replaySessionFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { imageOffloadProjection } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 import { createSessionFormatV3ToV4 } from '../src/index.ts'
 import { remapV3References } from '../src/references.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const header = { type: 'session', version: 3, id: 'restart', createdAt: 1, isSeeded: false, delegationDepth: 0 }
-const nativeHeader: SessionHeader = { version: 4, id: SessionId(header.id), createdAt: 1, isSeeded: false, delegationDepth: 0 }
+const nativeHeader: SessionHeader = { version: 4, id: brandString<SessionId>(header.id), createdAt: 1, isSeeded: false, delegationDepth: 0 }
 const user = (id: string) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: id }] })
 const row = (type: string, data: SessionFormatJsonObject) => ({ type, data })
 const splice = () => row('agent/inbox/spliced', { target: 'next-turn', inserted: [user('next')] })
@@ -66,7 +69,7 @@ describe('V3 interrupted-turn migration', () => {
     expect(() => restore(events(rows as object[]))).toThrow()
   })
 
-  it('remaps both sides of a restart through compaction, surface replacement, command completion, and titles', () => {
+  it('remaps both sides of a restart through compaction, surface replacement, command completion, and titles', async () => {
     const source = events([
       start(1), { ...row('user/message', user('before')), surfaceOp: 'append' }, splice(), start(2),
       { ...row('user/message', user('after')), surfaceOp: 'append' },
@@ -94,12 +97,17 @@ describe('V3 interrupted-turn migration', () => {
     expect(artifact.events[15]).toMatchObject({ data: { source: { kind: 'session-reference', sessionId: 'other', seq: 4, sessionFormatVersion: 3 } } })
     expect(artifact.events[16]).toEqual({ ...source[15], type: 'plugin:external/opaque', seq: 16 })
     expect(artifact.header).toEqual(nativeHeader)
-    const session = Session.fromRestore(nativeHeader.id, artifact.events as SessionEvent[], nativeHeader, SessionLogOffset(0), 'detached')
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.use(MemorySessionDataService)
+    const session = replaySessionFixture(ctx, {
+      id: nativeHeader.id, events: artifact.events as SessionEvent[], header: nativeHeader, inheritedEventCount: SessionLogOffset(0), eventState: 'detached',
+    })
     expect(session.deriveMessages().map(message => message.id)).toEqual(['checkpoint', 'capture'])
     expect(source).toEqual(original)
   })
 
-  it('remaps image offload targets while retaining occurrence indexes and image identities', () => {
+  it('remaps image offload targets while retaining occurrence indexes and image identities', async () => {
     const image = { type: 'image', attachment: { attachmentId: 'image', mediaType: 'image/png', bytes: 1, width: 1, height: 1 } }
     const artifact = restore(events([...prefix(), start(2),
       { ...row('user/message', { ...user('picture'), content: [image] }), surfaceOp: 'append' },
@@ -107,7 +115,13 @@ describe('V3 interrupted-turn migration', () => {
     ]))
     expect(artifact.events[7]).toMatchObject({ data: { targets: [{ seq: 6, imageIndexes: [0] }] } })
     expect(artifact.header).toEqual(nativeHeader)
-    const session = Session.fromRestore(nativeHeader.id, artifact.events as SessionEvent[], nativeHeader, SessionLogOffset(0), 'detached', [imageOffloadProjection])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.use(MemorySessionDataService)
+    const session = replaySessionFixture(ctx, {
+      id: nativeHeader.id, events: artifact.events as SessionEvent[], header: nativeHeader, inheritedEventCount: SessionLogOffset(0), eventState: 'detached',
+      projections: [imageOffloadProjection],
+    })
     expect(session.deriveMessages()).toMatchObject([{ id: 'picture', content: [{ type: 'image', attachment: image.attachment, offloaded: true }] }])
   })
 

@@ -6,44 +6,50 @@
   en: 989057ec9786a505
   zh: 03e20367da473086
 /llm-streaming/content-blocks-and-messages:
-  en: 365ecc228f756098
-  zh: 396e68661a789854
+  en: 451f5a4094996447
+  zh: 2cbbb538d1159066
 /llm-streaming/streamchunk-the-raw-protocol:
   en: a18fe401763efde4
   zh: ef59a76d9c694654
 /llm-streaming/compact-assistant-streams:
-  en: 4d0d51bc3c4cbc9b
-  zh: b5c386d8e995dd06
+  en: ab4ea0563524a379
+  zh: fb1ba6e5a69adef7
 /llm-streaming/llmfailure:
-  en: 13415501869b4ca9
-  zh: 723c7533cce3d1d6
+  en: cfadb76ff12080de
+  zh: b1b9fe9e82a7ec39
 /llm-streaming/request-image-pricing:
   en: 10598e1a98262415
   zh: 7fb85b22174a1497
 /llm-streaming/the-adapter-contract:
-  en: f9dacddf34a48d66
-  zh: 1a426c55909c081f
+  en: 41fea30989759e7f
+  zh: bea5f7f64c12ce81
 /llm-streaming/resolvedretrypolicy:
   en: cbab49d689311d4d
   zh: 76246140eabaa55e
 /llm-streaming/appidentity-app-attribution:
-  en: 7ff4b18ef82a959d
-  zh: 8a40e6c7c57258a4
+  en: fbe63500e4eea1f9
+  zh: ae55da1a7e22be3a
 /llm-streaming/tokenusage:
-  en: 33830f78fdb845fa
+  en: 0b09c6d47136d922
   zh: f43a4502c4c3bfff
 /llm-streaming/blockassembler:
   en: 58dec2259b0b1c6f
   zh: fc99fe965acaabf3
 /llm-streaming/the-model-request:
-  en: ddca84b082554567
-  zh: 804ffb1cb0c94bfa
+  en: b7f90b15ee055c8a
+  zh: c0a3543ae86a8d98
 /llm-streaming/the-model-request/the-request-envelope-llmcallconfig-and-the-logged-header:
-  en: 8b6e6b65ccea943f
-  zh: bce1edd6386e37b1
+  en: 311300c9bb9e2f12
+  zh: 1026adb49779ce60
 /llm-streaming/official-deepseek-request-extensions:
-  en: b19f291f094157ed
-  zh: 682f13a833e8bb52
+  en: 805f392a0ac8f683
+  zh: d27b2b4beeb0810a
+/llm-streaming/pi-ai-request-headers:
+  en: 8c140f9c5a799f01
+  zh: f66b895594247e92
+/llm-streaming/pi-ai-provider-rows:
+  en: 160e17e0f716a143
+  zh: f36e7482282b221f
 /llm-streaming/service-and-provider-contracts:
   en: 8dc79d4cc82824c2
   zh: 3ebabd3a117ad717

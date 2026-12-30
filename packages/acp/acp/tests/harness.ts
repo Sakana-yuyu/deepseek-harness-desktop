@@ -18,12 +18,14 @@ import {
   type SessionNotification,
   type Stream,
 } from '@agentclientprotocol/sdk'
-import AttachmentStore, { AttachmentError, AttachmentId } from '@deepseek-ai/dsh-attachment'
+import AttachmentStore, { AttachmentError } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ImageAttachmentLimits, ImageAttachmentRef, SaveImageAttachment, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
-import { type GenerateOptions, LlmAdapter, ReasoningEffortId, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { type GenerateOptions, LlmAdapter, type ReasoningEffortId, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import * as AcpPlugin from '../src/index.ts'
 import type { AcpConfig } from '../src/index.ts'
@@ -73,10 +75,10 @@ class MockAdapter extends LlmAdapter {
       ...model === 'mock' ? {
         reasoning: {
           efforts: [
-            { id: ReasoningEffortId('low'), name: 'Low' },
-            { id: ReasoningEffortId('high'), name: 'High' },
+            { id: brandString<ReasoningEffortId>('low'), name: 'Low' },
+            { id: brandString<ReasoningEffortId>('high'), name: 'High' },
           ],
-          defaultEffort: ReasoningEffortId('high'),
+          defaultEffort: brandString<ReasoningEffortId>('high'),
         },
       } : {},
     })
@@ -131,7 +133,7 @@ class MemoryAttachmentStore extends AttachmentStore {
     this.saved.push(input)
     const digest = createHash('sha256').update(input.data).digest('hex')
     const ref: ImageAttachmentRef = {
-      attachmentId: AttachmentId(`sha256:${digest}`),
+      attachmentId: brandString<AttachmentId>(`sha256:${digest}`),
       mediaType: input.mediaType,
       bytes: input.data.byteLength,
       width: 1,
@@ -209,9 +211,9 @@ export interface BridgeHarness {
   replacePrimaryProviders: (providers: string[]) => void
   closeClientTransport: () => Promise<void>
   abortClientTransport: () => Promise<void>
-  acpFiber: Awaited<ReturnType<Context['plugin']>>
+  acpFiber: Awaited<ReturnType<Context['use']>>
   /** The AgentLoop fiber, so a test can reload the loop out from under the bridge. */
-  loopFiber: Awaited<ReturnType<Context['plugin']>>
+  loopFiber: Awaited<ReturnType<Context['use']>>
   dispose: () => Promise<void>
 }
 
@@ -231,10 +233,10 @@ export async function makeBridgeHarness(options: {
   const ownsPersistenceRoot = options.persistenceRoot === undefined
   const persistenceRoot = options.persistenceRoot ?? await mkdtemp(join(tmpdir(), 'dsh-acp-test-'))
   await mountAgentLoopTestDependencies(ctx, { systemPrompt: { personaPrefix: options.persona ?? '' } })
-  await ctx.plugin(JsonlSessionPersistence, { root: persistenceRoot, compression: 'none' })
-  await ctx.plugin(TokenMeter)
-  if (options.attachments !== false) await ctx.plugin(MemoryAttachmentStore)
-  const loopFiber = await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.use(JsonlSessionPersistence, { root: persistenceRoot, compression: 'none' })
+  await ctx.use(TokenMeter)
+  if (options.attachments !== false) await ctx.use(MemoryAttachmentStore)
+  const loopFiber = await ctx.use(AgentLoop, {})
   const primaryAdapter = ctx.llm.registerAdapter(['mock'], adapter)
 
   const agentToClient = new TransformStream<Uint8Array, Uint8Array>()
@@ -287,7 +289,7 @@ export async function makeBridgeHarness(options: {
   const config = { stream: agentStream, ...options.config } as AcpConfig
   if (!(options.config && 'provider' in options.config)) config.provider = 'mock'
   if (!(options.config && 'model' in options.config)) config.model = 'mock'
-  harness.acpFiber = await ctx.plugin({
+  harness.acpFiber = await ctx.use({
     name: 'acp-test',
     inject: [...AcpPlugin.inject],
     apply: (inner: Context) => { AcpPlugin.apply(inner, config) },

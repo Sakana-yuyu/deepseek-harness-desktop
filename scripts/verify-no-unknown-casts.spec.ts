@@ -1,39 +1,18 @@
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync, symlinkSync, unlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { runInventoryGate } from './baseline-inventory.ts'
+import { createInventoryRepo, gitFixture as git, removeInventoryRepos, writeFixture as write } from './baseline-inventory.fixture.ts'
 import { countUnknownCasts, findUnknownCasts, scanUnknownCasts, verifyNoUnknownCasts } from './verify-no-unknown-casts.ts'
 
-const roots: string[] = []
 const baselinePath = 'scripts/no-unknown-casts.baseline.json'
 const sourcePath = 'packages/example/src/index.ts'
 const assertion = 'const result = value as unknown\n'
 
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
-})
-
-function write(root: string, file: string, contents: string): void {
-  const path = join(root, file)
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, contents)
-}
-
-function git(root: string, ...args: string[]): void {
-  execFileSync('git', args, { cwd: root, stdio: 'pipe' })
-}
+afterEach(removeInventoryRepos)
 
 function fixture(): string {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-unknown-casts-'))
-  roots.push(root)
-  git(root, 'init', '--quiet')
-  for (const area of ['packages', 'apps', 'scripts', 'website']) {
-    write(root, `${area}/seed.ts`, 'export {}\n')
-  }
-  write(root, baselinePath, '{}\n')
-  git(root, 'add', '.')
-  return root
+  return createInventoryRepo(baselinePath, 'export {}\n')
 }
 
 function recordBaseline(root: string): string {
@@ -150,14 +129,15 @@ describe('unknown assertion inventory', () => {
     expect(() => verifyNoUnknownCasts(root)).toThrow(`${sourcePath}:1`)
   })
 
-  it('requires pruning retired counts while preserving the remaining assertion', () => {
+  it('tolerates retired counts during ordinary checks and prunes them on demand', () => {
     const root = fixture()
     write(root, sourcePath, `${assertion}${assertion}`)
     write(root, 'apps/retired.ts', 'const retired = input as unknown\n')
-    recordBaseline(root)
+    const baseline = recordBaseline(root)
     write(root, sourcePath, assertion)
     unlinkSync(join(root, 'apps/retired.ts'))
-    expect(() => verifyNoUnknownCasts(root)).toThrow(/remove retired baseline entries/u)
+    expect(verifyNoUnknownCasts(root)).toBe(1)
+    expect(readFileSync(join(root, baselinePath), 'utf8')).toBe(baseline)
     expect(verifyNoUnknownCasts(root, true)).toBe(1)
     expect(JSON.parse(readFileSync(join(root, baselinePath), 'utf8'))).toEqual(
       countUnknownCasts(findUnknownCasts(sourcePath, assertion)),
@@ -165,13 +145,14 @@ describe('unknown assertion inventory', () => {
     expect(verifyNoUnknownCasts(root)).toBe(1)
   })
 
-  it('prunes a deleted tracked file without treating it as a discovery failure', () => {
+  it('tolerates and prunes a deleted tracked file without treating it as a discovery failure', () => {
     const root = fixture()
     write(root, sourcePath, assertion)
     git(root, 'add', sourcePath)
-    recordBaseline(root)
+    const baseline = recordBaseline(root)
     unlinkSync(join(root, sourcePath))
-    expect(() => verifyNoUnknownCasts(root)).toThrow(/remove retired baseline entries/u)
+    expect(verifyNoUnknownCasts(root)).toBe(0)
+    expect(readFileSync(join(root, baselinePath), 'utf8')).toBe(baseline)
     expect(verifyNoUnknownCasts(root, true)).toBe(0)
     expect(readFileSync(join(root, baselinePath), 'utf8')).toBe('{}\n')
   })
@@ -258,6 +239,35 @@ describe('unknown assertion source discovery', () => {
       expect(() => verifyNoUnknownCasts(root)).toThrow('source symlink is unsupported: scripts/linked.ts')
     } finally {
       unlinkSync(link)
+    }
+  })
+
+  it('reports stale baseline entries with the prune command during ordinary CLI runs without editing the baseline', () => {
+    const root = fixture()
+    write(root, sourcePath, assertion)
+    const initial = recordBaseline(root)
+    write(root, sourcePath, 'const result: unknown = value\n')
+    const gate = {
+      name: 'verify-no-unknown-casts',
+      baselinePath,
+      scan: scanUnknownCasts,
+      rejection: 'new assertions',
+      describe: (item: { file: string; line: number }) => `${item.file}:${String(item.line)}`,
+      success: (count: number) => `verify-no-unknown-casts: ${String(count)} remain.`,
+    }
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      runInventoryGate(gate, root, [])
+      const output = logSpy.mock.calls.map(call => call.join(' ')).join('\n')
+      expect(output).toContain('1 stale baseline entry can be retired with `pnpm run verify-no-unknown-casts --prune`:')
+      expect(output).toContain('packages/example/src/index.ts')
+      expect(readFileSync(join(root, baselinePath), 'utf8')).toBe(initial)
+      logSpy.mockClear()
+      runInventoryGate(gate, root, ['--prune'])
+      expect(logSpy.mock.calls.map(call => call.join(' ')).join('\n')).not.toMatch(/stale baseline/u)
+      expect(JSON.parse(readFileSync(join(root, baselinePath), 'utf8'))).toEqual({})
+    } finally {
+      logSpy.mockRestore()
     }
   })
 })

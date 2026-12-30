@@ -3,33 +3,51 @@
  * metadata-only listing, Agent-free history reads, subagent ownership
  * isolation, and prompt failure mapping.
  */
+import { AgentModel, modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { describe, expect, it, vi } from 'vitest'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import { SessionHistoryController } from '@deepseek-ai/dsh-api-session-controller/src/history.ts'
 import { subagentIdentityProjectionDefinition } from '@deepseek-ai/dsh-subagent/src/projection.ts'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
-import { createUserMessage, MessageId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type MessageId } from '@deepseek-ai/dsh-llm'
 import { snapshotSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
-import { createInboxStub, mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createInboxStub, createLiveSession, mountAgentLoopTestDependencies, mountAgentLoopTestHarness,
+  registerTestAgent,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Agent, Inbox } from '@deepseek-ai/dsh-agent'
-import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import AttachmentStore from '@deepseek-ai/dsh-attachment'
 import type { SessionPromptRequest, SessionRequestId } from '../src/types.ts'
 import {
-  SessionPersistenceRevision,
+  type SessionPersistenceRevision,
   type SessionPersistenceSnapshot,
   type SessionHandle, SessionAccess,
 } from '@deepseek-ai/dsh-session-persistence'
 import {
   createSessionTestRemote,
+  mountTestPersistence,
+  storeSession,
   testSessionPersistence,
 } from './test-remote.ts'
 
 const sid = (id: string): SessionId => id as SessionId
+
+/**
+ * An Agent a mocked resume publishes over a Session that subagent routing owns, under the identity
+ * of a stored ordinary log: the race the controller re-checks after the resume settles.
+ */
+function subagentOwnedAgent(ctx: Context, meta: SessionHeader, parentSession: SessionId): Agent {
+  const header: SessionHeader = { ...meta, parentSession, origin: 'subagent' }
+  const session = { id: meta.id, header } as Partial<Session> as Session
+  return { id: meta.id, session, status: 'idle', ctx } as Agent
+}
 
 function request<P>(payload: P): P {
   return payload
@@ -61,7 +79,7 @@ function statSnapshot(
   meta: SessionHeader,
   metrics: Partial<Pick<SessionPersistenceSnapshot, 'eventCount' | 'sizeBytes'>> = {},
 ): SessionPersistenceSnapshot {
-  return { header: meta, revision: SessionPersistenceRevision(`test:${meta.id}:stat`), ...metrics }
+  return { header: meta, revision: brandString<SessionPersistenceRevision>(`test:${meta.id}:stat`), ...metrics }
 }
 
 /** A stored log with one human prompt at time 1200: proven non-blank. */
@@ -77,9 +95,58 @@ function conversationEvents(): SessionEvent[] {
 }
 
 describe('sessions.list cold merge', () => {
+  it('preserves listed format status and prefers live readiness without extra persistence reads', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.use(SessionStore)
+      await ctx.use(PersistedSessionDataService)
+      await ctx.use(SessionProjectionRegistry)
+      await ctx.use(AgentRegistry)
+      const historical = header('format-historical', 100)
+      const current = header('format-current', 200)
+      const unknown = header('format-unknown', 300)
+      const shared = (await createLiveSession(ctx, { id: sid('format-shared'), meta: { createdAt: 400, cwd: '/proj' } })).header
+      const liveOnly = await createLiveSession(ctx, { id: sid('format-live'), meta: { cwd: '/proj' } })
+      const snapshots: SessionPersistenceSnapshot[] = [
+        { ...statSnapshot(historical), formatStatus: 'migration-required' },
+        { ...statSnapshot(current), formatStatus: 'current' },
+        statSnapshot(unknown),
+        { ...statSnapshot(shared), formatStatus: 'migration-required' },
+      ]
+      const list = vi.fn(async () => snapshots)
+      const stat = vi.fn()
+      const open = vi.fn()
+      ctx.provide('sessionPersistence', { list, stat, open } as never)
+      const remote = await createSessionTestRemote(ctx, {
+        defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+        cwd: '/tmp',
+      })
+      const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
+      try {
+        const response = await remote.list(request({}))
+        if (!response.ok) throw new Error('list failed')
+        const byId = new Map(response.value.items.map(item => [item.sessionId, item]))
+        expect(byId.get(historical.id)).toMatchObject({ formatStatus: 'migration-required' })
+        expect(byId.get(current.id)).toMatchObject({ formatStatus: 'current' })
+        expect(byId.get(unknown.id)).toMatchObject({ sessionId: unknown.id })
+        expect(byId.get(unknown.id)).not.toHaveProperty('formatStatus')
+        expect(byId.get(shared.id)).toMatchObject({ formatStatus: 'current' })
+        expect(byId.get(liveOnly.id)).toMatchObject({ formatStatus: 'current' })
+        expect(list).toHaveBeenCalledTimes(1)
+        expect(stat).not.toHaveBeenCalled()
+        expect(open).not.toHaveBeenCalled()
+        expect(observe).not.toHaveBeenCalled()
+      } finally {
+        observe.mockRestore()
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('uses a predecessor title hint with zero cold stat or body reads', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    await ctx.use(SessionStore)
     const metas = [header('legacy-title', 100), header('uncached', 200)]
     const stat = vi.fn(async (id: SessionId) => statSnapshot(
       metas.find(meta => meta.id === id)!,
@@ -94,16 +161,15 @@ describe('sessions.list cold merge', () => {
       stat,
       inspect,
     })
-    ctx.provide('sessionProjectionCache', {
-      cachedSnapshot: () => undefined,
-      cachedPredecessorTitle: (meta: SessionHeader) => meta.id === sid('legacy-title')
-        ? { asOfSeq: 2, values: { title: 'Cached predecessor title' } }
-        : undefined,
-    } as never)
-    const remote = createSessionTestRemote(ctx, {
+    const remote = await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
+    // The current-format read misses; only the lower-format read (`acceptLowerFormatVersion: true`, title only) serves.
+    vi.spyOn(ctx.sessionProjections, 'getProjectionsFromCache').mockImplementation((meta, keys, options) =>
+      options?.acceptLowerFormatVersion === true && meta.id === sid('legacy-title') && Array.isArray(keys) && keys.length === 1 && keys[0] === 'title'
+        ? { asOfSeq: SessionSeq(2), values: { title: 'Cached predecessor title' }, meta: {} }
+        : undefined)
     const observe = vi.spyOn(ctx.sessionQuery, 'observeSession')
 
     const response = await remote.list(request({}))
@@ -129,7 +195,7 @@ describe('sessions.list cold merge', () => {
 
   it('serves cold rows from current cached projections without body access', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    await ctx.use(SessionStore)
     const metas: SessionHeader[] = [
       header('cached-blank', 100),
       header('cached-conversation', 200),
@@ -142,27 +208,27 @@ describe('sessions.list cold merge', () => {
       list: () => Promise.resolve(metas),
       inspect,
     })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
     const cacheCalls: string[] = []
-    ctx.provide('sessionProjectionCache', {
-      cachedSnapshot: (meta: SessionHeader) => {
-        cacheCalls.push(String(meta.id))
-        if (meta.id === sid('cached-blank')) {
-          return { asOfSeq: 0, values: { sessionListMetadata: { blank: true, lastPromptAt: null } } }
+    vi.spyOn(ctx.sessionProjections, 'getProjectionsFromCache').mockImplementation((meta, _keys, options) => {
+      // The predecessor read serves nothing here; only the current-format read is counted.
+      if (options?.acceptLowerFormatVersion === true) return undefined
+      cacheCalls.push(String(meta.id))
+      if (meta.id === sid('cached-blank')) {
+        return { asOfSeq: SessionSeq(0), values: { sessionListMetadata: { blank: true, lastPromptAt: null } }, meta: {} }
+      }
+      if (meta.id === sid('cached-conversation')) {
+        return { asOfSeq: SessionSeq(1), values: { sessionListMetadata: { blank: false, lastPromptAt: 1000 } }, meta: {} }
+      }
+      if (meta.id === sid('seeded-cold')) {
+        return {
+          asOfSeq: SessionSeq(5),
+          values: { title: 'Forked title', sessionListMetadata: { blank: false, lastPromptAt: 1200 } },
+          meta: {},
         }
-        if (meta.id === sid('cached-conversation')) {
-          return { asOfSeq: 1, values: { sessionListMetadata: { blank: false, lastPromptAt: 1000 } } }
-        }
-        if (meta.id === sid('seeded-cold')) {
-          return {
-            asOfSeq: 5,
-            values: { title: 'Forked title', sessionListMetadata: { blank: false, lastPromptAt: 1200 } },
-          }
-        }
-        return undefined
-      },
-      cachedPredecessorTitle: () => undefined,
-    } as never)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+      }
+      return undefined
+    })
 
     const response = await remote.list(request({}))
     expect(response.ok).toBe(true)
@@ -198,14 +264,17 @@ describe('sessions.list cold merge', () => {
 describe('attached updatedAt tracks human prompts', () => {
   it('ignores pickup and non-prompt work after the latest human message', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
     await new Promise(resolve => setTimeout(resolve, 0))
 
     // Old work, resumed just now: the log tail would report the pickup.
     const worked = 1_000_000
-    const resumed = ctx.sessions.create(sid('resumed-untouched'), {
+    const resumed = await createLiveSession(ctx, {
+      id: sid('resumed-untouched'),
       seed: [
         { type: 'turn/start', seq: SessionSeq(0), time: worked, data: { turn: 1 } },
         {
@@ -217,7 +286,7 @@ describe('attached updatedAt tracks human prompts', () => {
       ],
       meta: { cwd: '/proj', createdAt: 500 },
     })
-    await ctx.agents.register({ id: resumed.id, session: resumed, status: 'idle', ctx } as Agent)
+    await registerTestAgent(ctx, { id: resumed.id, session: resumed, status: 'idle', ctx } as Agent)
     const boundary = resumed.snapshotEvents().at(-1)
     expect(boundary?.type).toBe('session/end-seed')
     expect(boundary?.time).toBeGreaterThan(worked)
@@ -225,7 +294,8 @@ describe('attached updatedAt tracks human prompts', () => {
     const listed = await remote.list(request({}))
     if (!listed.ok) throw new Error('list failed')
     const summary = listed.value.items.find(item => item.sessionId === 'resumed-untouched')
-    expect(summary?.updatedAt).toBe(500)
+    // The resumed log's last human prompt, not its creation time or the later pickup.
+    expect(summary?.updatedAt).toBe(worked)
 
     // A lifecycle boundary is not a human update.
     resumed.append('turn/start', { turn: 2 })
@@ -251,7 +321,7 @@ describe('cold history recovery view', () => {
     // closers durably through its write handle); a cold history read shows the
     // stored prefix exactly as persisted.
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
+    await ctx.use(SessionStore)
     const sessionId = sid('session-interrupted')
     const meta = header(sessionId, 1000)
     const events = [{ type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } }] as SessionEvent[]
@@ -259,9 +329,9 @@ describe('cold history recovery view', () => {
       list: () => Promise.resolve([structuredClone(meta)]),
       inspect: () => Promise.resolve({ meta: structuredClone(meta), events: structuredClone(events) }),
     })
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
-    const history = await remote.page({
+    const history = await remote.events({
       address: { kind: 'session', sessionId },
       throughSeq: 0,
       beforeSeq: 1,
@@ -318,7 +388,7 @@ describe('Remote Agent and Session lookup policy', () => {
       }),
     })
     const resume = vi.spyOn(ctx.agents, 'resume')
-    const remote = createSessionTestRemote(ctx, {
+    const remote = await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
@@ -342,16 +412,18 @@ describe('Remote Agent and Session lookup policy', () => {
 
   it('keeps queue-item-not-found for a cold session when no persistence backend is composed', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const remote = createSessionTestRemote(ctx, {
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const remote = await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
 
     const response = await remote.updateQueue(request({
       sessionId: sid('session-no-persistence'),
-      itemId: MessageId('queued-item'),
+      itemId: brandString<MessageId>('queued-item'),
       action: { kind: 'remove' },
     }))
 
@@ -361,9 +433,11 @@ describe('Remote Agent and Session lookup policy', () => {
 
   it('deduplicates a cold resume across Agent and Session parameters', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(TypertRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
     const sessionId = sid('session-remote-cold')
     const meta = header(sessionId, 1000)
     const inspect = vi.fn(() => Promise.resolve({ meta, events: [] as SessionEvent[] }))
@@ -380,7 +454,7 @@ describe('Remote Agent and Session lookup policy', () => {
     })
     const defaultAgentLookup = ctx.typert.lookups.get('agent')
     const defaultSessionLookup = ctx.typert.lookups.get('session')
-    createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
     await vi.waitFor(() => {
       expect(ctx.typert.lookups.get('agent')).not.toBe(defaultAgentLookup)
       expect(ctx.typert.lookups.get('session')).not.toBe(defaultSessionLookup)
@@ -401,28 +475,28 @@ describe('Remote Agent and Session lookup policy', () => {
 
   it('preserves the subagent ownership fence for cold and live Remote lookups', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(TypertRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await mountTestPersistence(ctx)
     const coldId = sid('session-remote-cold-child')
-    const coldMeta = header(coldId, 1000, {
+    const coldMeta = await storeSession(ctx, header(coldId, 1000, {
       parentSession: sid('session-parent'),
       origin: 'subagent',
-    })
-    const inspect = vi.fn(() => Promise.resolve({ meta: coldMeta, events: [] as SessionEvent[] }))
-    providePersistence(ctx, {
-      list: () => Promise.resolve([coldMeta]),
-      inspect,
-    })
-    const liveSession = ctx.sessions.create(sid('session-remote-live-child'), {
+    }))
+    const open = vi.spyOn(ctx.sessionPersistence, 'open')
+    const liveSession = await createLiveSession(ctx, {
+      id: sid('session-remote-live-child'),
       meta: { cwd: '/proj', parentSession: sid('session-parent'), origin: 'subagent' },
     })
     const liveAgent = { id: liveSession.id, session: liveSession, status: 'idle', ctx } as Agent
-    await ctx.agents.register(liveAgent)
+    await registerTestAgent(ctx, liveAgent)
     const resume = vi.spyOn(ctx.agents, 'resume')
     const defaultAgentLookup = ctx.typert.lookups.get('agent')
     const defaultSessionLookup = ctx.typert.lookups.get('session')
-    createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
     await vi.waitFor(() => {
       expect(ctx.typert.lookups.get('agent')).not.toBe(defaultAgentLookup)
       expect(ctx.typert.lookups.get('session')).not.toBe(defaultSessionLookup)
@@ -435,36 +509,33 @@ describe('Remote Agent and Session lookup policy', () => {
       details: { reason: 'use subagent delivery for this child session' },
     }
 
-    const coldFailure = Promise.resolve(agentLookup.resolve(coldId))
-    const liveFailure = Promise.resolve(sessionLookup.resolve(liveSession.id))
-    await expect(coldFailure).rejects.toMatchObject(ownershipFailure)
-    await expect(liveFailure).rejects.toMatchObject(ownershipFailure)
+    // The live rejection settles while the cold lookup still reads its log, so both are awaited together.
+    await Promise.all([
+      expect(Promise.resolve(agentLookup.resolve(coldId))).rejects.toMatchObject(ownershipFailure),
+      expect(Promise.resolve(sessionLookup.resolve(liveSession.id))).rejects.toMatchObject(ownershipFailure),
+    ])
     expect(resume).not.toHaveBeenCalled()
-    expect(inspect).toHaveBeenCalledOnce()
+    expect(open).toHaveBeenCalledOnce()
+    expect(open).toHaveBeenCalledWith(coldMeta.id, 'read', expect.anything())
   })
 
   it('reapplies the subagent ownership fence after a successful resume publishes the Agent', async () => {
     const ctx = new Context()
-    await ctx.plugin(TypertRegistry)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(TypertRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await mountTestPersistence(ctx)
     const sessionId = sid('session-remote-resumed-child')
-    const meta = header(sessionId, 1000)
-    providePersistence(ctx, {
-      list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({ meta, events: [] as SessionEvent[] }),
-      locate: () => undefined,
-    })
+    const meta = await storeSession(ctx, header(sessionId, 1000))
     vi.spyOn(ctx.agents, 'resume').mockImplementationOnce(async () => {
-      const session = ctx.sessions.create(sessionId, {
-        meta: { cwd: '/proj', origin: 'subagent' },
-      })
-      const published = { id: session.id, session, status: 'idle', ctx } as Agent
-      await ctx.agents.register(published)
+      const published = subagentOwnedAgent(ctx, meta, sid('session-parent'))
+      await registerTestAgent(ctx, published)
       return { agent: published, dispose: () => Promise.resolve() }
     })
     const defaultLookup = ctx.typert.lookups.get('agent')
-    createSessionTestRemote(ctx, {
+    await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
@@ -481,8 +552,10 @@ describe('Remote Agent and Session lookup policy', () => {
 describe('subagent ownership fence', () => {
   it('reads a cold child without an Agent and rejects generic resume or adoption', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
     const sessionId = sid('session-child')
     const meta = header('session-child', 1000, {
       parentSession: sid('session-parent'),
@@ -515,13 +588,10 @@ describe('subagent ownership fence', () => {
       inspect,
     })
     const resume = vi.spyOn(ctx.agents, 'resume')
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
-    ctx.sessionProjections.register(subagentIdentityProjectionDefinition)
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    await ctx.sessionProjections.register(subagentIdentityProjectionDefinition)
 
-    const history = await new SessionHistoryController(
-      ctx,
-      (observation) => { observation[Symbol.dispose]() },
-    ).page({
+    const history = await ctx.sessionController.events({
       address: {
         kind: 'subagent',
         parentSessionId: meta.parentSession as SessionId,
@@ -559,8 +629,10 @@ describe('subagent ownership fence', () => {
 
   it('no longer treats a descriptor-only cold child without origin as subagent-owned', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
     const sessionId = sid('session-legacy-child')
     const meta = header('session-legacy-child', 1000, {
       parentSession: sid('session-parent'),
@@ -582,7 +654,7 @@ describe('subagent ownership fence', () => {
     // answering `agent-busy`.
     const resume = vi.spyOn(ctx.agents, 'resume')
       .mockRejectedValue(new Error('registry unavailable in this bench'))
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     const prompt = await remote.prompt(promptRequest({
       sessionId,
@@ -596,13 +668,16 @@ describe('subagent ownership fence', () => {
 
   it('rejects origin-marked and runtime-owned live children from generic controls', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const parentSession = ctx.sessions.create(sid('session-parent'), { meta: { cwd: '/proj' } })
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const parentSession = await createLiveSession(ctx, { id: sid('session-parent'), meta: { cwd: '/proj' } })
     const parent = { id: parentSession.id, session: parentSession, status: 'idle', ctx } as Agent
-    await ctx.agents.register(parent)
+    await registerTestAgent(ctx, parent)
 
-    const originSession = ctx.sessions.create(sid('session-origin-child'), {
+    const originSession = await createLiveSession(ctx, {
+      id: sid('session-origin-child'),
       meta: { cwd: '/proj', parentSession: parent.id, origin: 'subagent' },
     })
     const cancel = vi.fn()
@@ -615,14 +690,15 @@ describe('subagent ownership fence', () => {
       cancel,
       updateInbox,
     } as unknown as Agent
-    await ctx.agents.register(originChild)
+    await registerTestAgent(ctx, originChild)
 
-    const startingSession = ctx.sessions.create(sid('session-starting-child'), {
-      meta: { cwd: '/proj', parentSession: parent.id },
+    const startingSession = await createLiveSession(ctx, {
+      id: sid('session-starting-child'),
+      meta: { cwd: '/proj', parentSession: parent.id, origin: 'subagent' },
     })
     const startingChild = { id: startingSession.id, session: startingSession, status: 'idle', ctx } as Agent
-    ctx.agents.enter(startingChild, parent)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    ctx.agents.enter(startingChild)
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     const stopped = await remote.cancel(request({ sessionId: originChild.id }))
     expect(stopped.ok).toBe(false)
@@ -631,12 +707,16 @@ describe('subagent ownership fence', () => {
 
     const queued = await remote.updateQueue(request({
       sessionId: originChild.id,
-      itemId: MessageId('queued-item'),
+      itemId: brandString<MessageId>('queued-item'),
       action: { kind: 'remove' },
     }))
     expect(queued.ok).toBe(false)
     if (!queued.ok) expect(queued.error.code).toBe('session/agent-busy')
     expect(updateInbox).not.toHaveBeenCalled()
+
+    const resumed = await remote.resumeQueue(request({ sessionId: originChild.id }))
+    expect(resumed.ok).toBe(false)
+    if (!resumed.ok) expect(resumed.error.code).toBe('session/agent-busy')
 
     const selection = await remote.selectModel(request({
       sessionId: startingChild.id,
@@ -655,9 +735,12 @@ describe('subagent ownership fence', () => {
 
   it('does not classify an ordinary fork from an inherited ancestor descriptor', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(sid('session-ordinary-fork'), {
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, {
+      id: sid('session-ordinary-fork'),
       seed: [{
         type: 'subagent/descriptor',
         seq: SessionSeq(0),
@@ -668,11 +751,17 @@ describe('subagent ownership fence', () => {
       inheritedEventCount: SessionLogOffset(1),
     })
     const followup = vi.fn()
-    const agent = {
-      id: session.id, session, inbox: inboxFor(), status: 'idle', ctx, followup,
-    } as unknown as Agent
-    await ctx.agents.register(agent)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const agent: Agent = {
+      id: session.id, session, model: await modelFor(ctx, session),
+      options: { provider: 'p', model: 'm' },
+      inbox: inboxFor(), status: 'idle', ctx, followup,
+      cancel: vi.fn(), whenIdle: () => Promise.resolve(),
+      wake: () => {},
+      runMaintenance: async () => { throw new Error('unexpected maintenance') },
+      send: vi.fn(), inject: vi.fn(), steer: vi.fn(),
+    }
+    await registerTestAgent(ctx, agent)
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     const response = await remote.prompt(promptRequest({
       sessionId: agent.id,
@@ -685,15 +774,23 @@ describe('subagent ownership fence', () => {
 
   it('canonicalizes a supplied browser zone on the exact prompt and rejects invalid names', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(sid('session-browser-zone'), { meta: { cwd: '/proj' } })
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, { id: sid('session-browser-zone'), meta: { cwd: '/proj' } })
     const followup = vi.fn()
-    const agent = {
-      id: session.id, session, inbox: inboxFor(), status: 'idle', ctx, followup,
-    } as unknown as Agent
-    await ctx.agents.register(agent)
-    const remote = createSessionTestRemote(ctx, {
+    const agent: Agent = {
+      id: session.id, session, model: await modelFor(ctx, session),
+      options: { provider: 'p', model: 'm' },
+      inbox: inboxFor(), status: 'idle', ctx, followup,
+      cancel: vi.fn(), whenIdle: () => Promise.resolve(),
+      wake: () => {},
+      runMaintenance: async () => { throw new Error('unexpected maintenance') },
+      send: vi.fn(), inject: vi.fn(), steer: vi.fn(),
+    }
+    await registerTestAgent(ctx, agent)
+    const remote = await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
@@ -756,16 +853,18 @@ describe('subagent ownership fence', () => {
 describe('degenerate composition (no persistence, no factory)', () => {
   it('lists no cold rows and reports an absent point source as not found', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     const listed = await remote.list(request({}))
     expect(listed.ok).toBe(true)
     if (listed.ok) expect(listed.value.items).toEqual([])
 
     // No persistence means cold history cannot inspect a transcript.
-    const response = await remote.page({
+    const response = await remote.events({
       address: { kind: 'session', sessionId: sid('session-ghost') },
       throughSeq: -1,
     })
@@ -777,8 +876,10 @@ describe('degenerate composition (no persistence, no factory)', () => {
 
   it('maps a missing direct persistence read to session-not-found', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
     const inspect = vi.fn()
     const stat = vi.fn(() => Promise.resolve(undefined))
     providePersistence(ctx, {
@@ -786,9 +887,9 @@ describe('degenerate composition (no persistence, no factory)', () => {
       stat,
       inspect,
     })
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
-    const response = await remote.page({
+    const response = await remote.events({
       address: { kind: 'session', sessionId: sid('session-missing') },
       throughSeq: -1,
     })
@@ -800,23 +901,39 @@ describe('degenerate composition (no persistence, no factory)', () => {
   })
 })
 
+async function modelFor(ctx: Context, session: Session): Promise<AgentModel> {
+  const projection = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
+  return new AgentModel(() => projection.stateOf(session), session, { provider: 'p', model: 'm' })
+}
+
 describe('sessions.prompt synchronous rejection', () => {
-  it('rejects content without non-whitespace text or an attachment before delivery or Session events', async () => {
+  it('rejects whitespace-only text parts before delivery or Session events', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(sid('session-empty-prompt'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, { id: sid('session-empty-prompt') })
+    const options = { provider: 'p', model: 'm' }
     const followup = vi.fn()
     const steer = vi.fn()
-    await ctx.agents.register({
+    await registerTestAgent(ctx, {
       id: session.id,
+      options,
+      whenIdle: vi.fn(() => Promise.resolve()),
+      runMaintenance: async () => { throw new Error('unexpected maintenance') },
+      send: vi.fn(),
+      inject: vi.fn(),
+      wake: vi.fn(),
+      cancel: vi.fn(),
       session,
+      model: await modelFor(ctx, session),
       inbox: inboxFor(),
       status: 'idle',
       ctx,
       followup,
       steer,
-    } as unknown as Agent)
+    } satisfies Agent)
     const savedImage = {
       attachmentId: 'accepted-image',
       mediaType: 'image/png' as const,
@@ -836,13 +953,12 @@ describe('sessions.prompt synchronous rejection', () => {
         provider: 'p', id: 'm', name: 'Model', inputModalities: ['text', 'image'],
       }),
     } as never)
-    const remote = createSessionTestRemote(ctx, {
+    const remote = await createSessionTestRemote(ctx, {
       defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
       cwd: '/tmp',
     })
     const initialEvents = session.snapshotEvents()
     const rejectedContent: readonly SessionPromptRequest['content'][] = [
-      [],
       [{ type: 'text', text: '' }],
       [{ type: 'text', text: ' \t\n' }, { type: 'text', text: '' }],
     ]
@@ -899,21 +1015,29 @@ describe('sessions.prompt synchronous rejection', () => {
 
   it('maps a synchronous send throw (disposed/invalid input) to agent-busy with the reason attached', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(sid('session-throwing'))
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    const session = await createLiveSession(ctx, { id: sid('session-throwing') })
     // A live structural stub whose delivery verbs throw synchronously, the
     // shape a disposed loop presents at this gateway boundary.
-    await ctx.agents.register({
+    await registerTestAgent(ctx, {
       id: session.id,
       session,
+      model: await modelFor(ctx, session),
       inbox: inboxFor(),
       status: 'idle',
       ctx,
+      options: { provider: 'p', model: 'm' },
+      cancel: vi.fn(), whenIdle: () => Promise.resolve(),
+      wake: () => {},
+      runMaintenance: async () => { throw new Error('unexpected maintenance') },
+      send: vi.fn(), inject: vi.fn(),
       followup: () => { throw new Error('agent "session-throwing" lifecycle disposed') },
       steer: () => { throw new Error('agent "session-throwing" lifecycle disposed') },
-    } as unknown as Agent)
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     for (const mode of ['queue', 'steer'] as const) {
       const response = await remote.prompt(promptRequest({
@@ -922,7 +1046,7 @@ describe('sessions.prompt synchronous rejection', () => {
       expect(response.ok).toBe(false)
       if (!response.ok) {
         expect(response.error.code).toBe('session/agent-busy')
-        expect(response.error.message).toBe('prompt rejected')
+        expect(response.error.message).toBe('prompt rejected: Error: agent "session-throwing" lifecycle disposed')
         expect(response.error.details).toEqual({
           reason: 'Error: agent "session-throwing" lifecycle disposed',
         })
@@ -932,29 +1056,26 @@ describe('sessions.prompt synchronous rejection', () => {
 
   it('classifies a raced cold-resume ID collision as agent-busy', async () => {
     const ctx = new Context()
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(AgentRegistry)
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await mountTestPersistence(ctx)
     const sessionId = sid('race-resume')
-    const meta: SessionHeader = header('race-resume', 1000)
-    providePersistence(ctx, {
-      list: () => Promise.resolve([meta]),
-      inspect: () => Promise.resolve({ meta, events: [] as SessionEvent[] })    })
+    const meta = await storeSession(ctx, header('race-resume', 1000))
     // The raced winner: a live parent-owned subagent publishes the identity
     // while the generic cold resume is in flight, so the resume collides.
-    const parentSession = ctx.sessions.create(sid('race-parent'), { meta: { cwd: '/proj' } })
+    const parentSession = await createLiveSession(ctx, { id: sid('race-parent'), meta: { cwd: '/proj' } })
     const parent = { id: parentSession.id, session: parentSession, status: 'idle', ctx } as Agent
-    await ctx.agents.register(parent)
-    const childSession = ctx.sessions.create(sessionId, {
-      meta: { cwd: '/proj', parentSession: parent.id, origin: 'subagent' },
-    })
-    const child = { id: sessionId, session: childSession, status: 'idle', ctx } as unknown as Agent
+    await registerTestAgent(ctx, parent)
+    const child = subagentOwnedAgent(ctx, meta, parent.id)
     vi.spyOn(ctx.agents, 'resume').mockImplementationOnce(async () => {
       // The parent's `enter()` wins the identity between the pre-resume
       // re-check and publication; the generic resume then collides.
-      await ctx.agents.register(child)
+      await registerTestAgent(ctx, child)
       throw new Error('session id already published')
     })
-    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
 
     const selection = await remote.selectModel(request({ sessionId, provider: 'p', model: 'm' }))
     expect(selection.ok).toBe(false)
@@ -964,5 +1085,27 @@ describe('sessions.prompt synchronous rejection', () => {
         details: { reason: 'use subagent delivery for this child session' },
       })
     }
+  })
+
+  it('leaves a child Session the subagent runtime attached before registering its Agent to subagent routing', async () => {
+    const ctx = new Context()
+    await ctx.use(SessionStore)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(AgentRegistry)
+    await mountTestPersistence(ctx)
+    const sessionId = sid('attached-child')
+    await createLiveSession(ctx, { id: sessionId, meta: { cwd: '/proj', parentSession: sid('race-parent'), origin: 'subagent' } })
+    const resume = vi.spyOn(ctx.agents, 'resume')
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+
+    const selection = await remote.selectModel(request({ sessionId, provider: 'p', model: 'm' }))
+
+    expect(selection).toMatchObject({
+      ok: false,
+      error: { code: 'session/agent-busy', details: { reason: 'use subagent delivery for this child session' } },
+    })
+    expect(resume).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
   })
 })

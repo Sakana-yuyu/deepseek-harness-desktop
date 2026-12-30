@@ -6,7 +6,7 @@ import type {
   SearchBlockLabels,
   TerminalBlockLabels,
   WebBlockLabels,
-} from '../src/index.ts'
+} from '../src/client/index.ts'
 
 export const markdownLabels: MarkdownLabels = {
   code: { copyLabel: '复制', copiedLabel: '复制成功' },
@@ -42,6 +42,7 @@ export const searchBlockLabels: SearchBlockLabels = {
 }
 
 export const terminalBlockLabels: TerminalBlockLabels = {
+  commandLine: line => `命令第 ${line} 行`,
   signal: signal => `信号 ${signal}`,
   exitCode: code => `退出码 ${code}`,
   noExitCode: '未正常退出',

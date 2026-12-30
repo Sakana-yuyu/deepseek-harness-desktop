@@ -76,6 +76,9 @@ function stabilize(
 }
 const RECORD_SRC = fileURLToPath(new URL('./fixtures/record-suite', import.meta.url))
 
+/** Every cwd the harness generated for the scenario that fixes its cwd text length. */
+const fixedLengthCwds: string[] = []
+
 // Replay pins explicit header classes; recording covers the default fallback.
 const REPLAY_SCENARIOS: Scenario[] = [
   {
@@ -112,7 +115,14 @@ const REPLAY_SCENARIOS: Scenario[] = [
       writeFileSync(join(cwd, 'seed.txt'), 'prepared at runtime')
     },
   },
-  { name: 'no-model', hasModelTurn: false, recorded: false, headerClass: 'main' },
+  {
+    name: 'no-model',
+    hasModelTurn: false,
+    recorded: false,
+    headerClass: 'main',
+    cwdTextLength: 192,
+    prepareWorkspace: (cwd) => { fixedLengthCwds.push(cwd) },
+  },
   { name: 'blocked-log', hasModelTurn: false, comparesLog: true, recorded: false, headerClass: 'main' },
   { name: 'authored-error', hasModelTurn: true, recorded: false, overridden: true, headerClass: 'main' },
 ]
@@ -182,6 +192,13 @@ describe('defineAcpSnapshotSuite: record mode', () => {
 
 describe('defineAcpSnapshotSuite: refresh mode', () => {
   defineAcpSnapshotSuite({ agent: AGENT, snapshotsDir: refreshDir, scenarios: REPLAY_SCENARIOS, mode: 'refresh' })
+})
+
+describe('defineAcpSnapshotSuite: fixed cwd text length', () => {
+  it('generates the scenario cwd at the declared JSON-quoted length in replay and refresh', () => {
+    expect(fixedLengthCwds).toHaveLength(2)
+    for (const cwd of fixedLengthCwds) expect(JSON.stringify(cwd)).toHaveLength(192)
+  })
 })
 
 describe('defineAcpSnapshotSuite: refresh write-back', () => {
@@ -482,10 +499,25 @@ describe('shared snapshot content', () => {
     ])
     expect(() => {
       assertUniqueSnapshotContents('prompt', [
-        { path: 'one/system-prompt.expected.md', content: 'same\n' },
         { path: 'two/system-prompt.expected.md', content: 'same\n' },
+        { path: 'one/system-prompt.expected.md', content: 'same\n' },
       ])
-    }).toThrow(/identical prompt snapshots appear in one\/system-prompt\.expected\.md and two\/system-prompt\.expected\.md/)
+    }).toThrow(
+      'session-snapshot: identical prompt snapshots appear at multiple paths (reuse one source):\n'
+      + '  one/system-prompt.expected.md, two/system-prompt.expected.md',
+    )
+    expect(() => {
+      assertUniqueSnapshotContents('system-prompt.expected.md', [
+        { path: 'web/d/system-prompt.expected.md', content: 'group-b\n' },
+        { path: 'web/b/system-prompt.expected.md', content: 'group-a\n' },
+        { path: 'session/c/system-prompt.expected.md', content: 'group-b\n' },
+        { path: 'session/a/system-prompt.expected.md', content: 'group-a\n' },
+      ], 'header.systemPromptSource')
+    }).toThrow(
+      'session-snapshot: identical system-prompt.expected.md snapshots appear at multiple paths (reuse one source via header.systemPromptSource):\n'
+      + '  session/a/system-prompt.expected.md, web/b/system-prompt.expected.md\n'
+      + '  session/c/system-prompt.expected.md, web/d/system-prompt.expected.md',
+    )
   })
 })
 
@@ -748,6 +780,18 @@ describe('normalizedSystemPrompts', () => {
     expect(normalizedSystemPrompts(log, { sessionIds: [], cwd: '/w' })).toEqual(['work in {{cwd}}', '', 'replaced'])
   })
 
+  it('renders independent sections and ignores legacy separator blocks', () => {
+    const log = [
+      '{"type":"session","id":"a","createdAt":5,"cwd":"/w"}',
+      systemMessage(0, { turn: 1, step: 1, message: { role: 'system', content: [
+        { type: 'text', text: 'First' }, { type: 'text', text: ' part.' },
+        { type: 'text', text: '\n\n' }, { type: 'text', text: 'Second.' },
+      ] } }),
+      '',
+    ].join('\n')
+    expect(normalizedSystemPrompts(log, { sessionIds: [], cwd: '/w' })).toEqual(['First\n\npart.\n\nSecond.'])
+  })
+
   it('omits system/message records without a text block', () => {
     const log = [
       '{"type":"session","id":"a","createdAt":5,"cwd":"/w"}',
@@ -782,7 +826,7 @@ describe('systemPromptPrecedesRequests', () => {
 })
 
 describe('normalizedToolSchemas', () => {
-  it('extracts normalized schema arrays and omits absent or non-array fields', () => {
+  it('extracts normalized schema arrays, preserves empty headers, and omits invalid fields', () => {
     const log = [
       '{"type":"session","id":"a","createdAt":5,"cwd":"/w"}',
       '{"type":"request/header","seq":0,"time":9,"data":{"header":{"tools":[{"name":"read","description":"work in /w"}]}}}',
@@ -794,6 +838,7 @@ describe('normalizedToolSchemas', () => {
     ].join('\n')
     expect(normalizedToolSchemas(log, { sessionIds: [], cwd: '/w' })).toEqual([
       [{ name: 'read', description: 'work in {{cwd}}' }],
+      [],
     ])
   })
 })
@@ -891,6 +936,12 @@ describe('tool-schema snapshots', () => {
   it('restores initial schemas into the pinned header token', () => {
     expect(restorePinnedToolSchemas({ system: '{{system}}', tools: '{{tools}}' }, snapshot.initial))
       .toEqual({ system: '{{system}}', tools: snapshot.initial })
+  })
+
+  it('preserves absent tools only for an empty sidecar', () => {
+    const header = { config: { model: 'test' } }
+    expect(restorePinnedToolSchemas(header, [])).toBe(header)
+    expect(() => restorePinnedToolSchemas(header, snapshot.initial)).toThrow(/must equal/)
   })
 
   it('restores ordered tool names only when they match the sidecar', () => {
@@ -1361,6 +1412,23 @@ describe('stabilizeRefreshLog', () => {
     ].join('\n'))
   })
 
+  it('keeps job identities consistent across registration, tool text, and later calls during refresh', () => {
+    const log = (jobIds: string[], guidance: string): string => [
+      { type: 'session', id: 'same', createdAt: 1, cwd: '/same' },
+      { type: 'user/message', data: { content: [{ type: 'text', text: guidance }] } },
+      ...jobIds.flatMap(jobId => [
+        { type: 'job/registered', data: { jobId, startedAt: 1 } },
+        { type: 'tool/result', data: { text: `started background job ${jobId}` } },
+        { type: 'tool/call', data: { name: 'job_output', arguments: JSON.stringify({ job_id: jobId }) } },
+        { type: 'job/settled', data: { jobId, startedAt: 1, finishedAt: 2 } },
+      ]),
+    ].map(record => JSON.stringify(record)).join('\n') + '\n'
+    const fresh = log(['bash-1111111111111111', 'bash-2222222222222222'], 'new guidance')
+    const existing = log(['{{id:1}}', '{{id:2}}'], 'old guidance')
+
+    expect(stabilize(fresh, existing)).toBe(log(['{{id:1}}', '{{id:2}}'], 'new guidance'))
+  })
+
   it('preserves normalized volatile fields while accepting fresh semantic fields', () => {
     const freshApprovalId = '11111111-1111-4111-8111-111111111111'
     const existingApprovalId = '22222222-2222-4222-8222-222222222222'
@@ -1594,19 +1662,21 @@ describe('stabilizeRefreshLog', () => {
 
 describe('raw parent and child catalog clocks', () => {
   const child = '{"type":"session","id":"child","createdAt":100}\n'
-  const parent = (time: number) => [
+  const parent = (time: number, type: 'subagent/catalog' | 'plugin:client-ui-sidechat/forked' = 'subagent/catalog') => [
     { type: 'session', id: 'parent', createdAt: 1 },
-    { type: 'subagent/catalog', seq: 0, time: 2, data: { version: 0, childId: 'child', childCreatedAt: time, mode: 'one-shot' } },
+    type === 'subagent/catalog'
+      ? { type, seq: 0, time: 2, data: { version: 0, childId: 'child', childCreatedAt: time, mode: 'one-shot' } }
+      : { type, seq: 0, time: 2, ignorable: true, data: { sourceId: 'parent', childId: 'child', childCreatedAt: time } },
   ].map(row => JSON.stringify(row) + '\n').join('')
 
-  it('rejects mismatched raw clocks before normalization can erase them', () => {
-    expect(() => reconcileCatalogCreationTimes([parent(200), child], 'validate')).toThrow('creation time 200 disagrees with child header 100')
-    expect(reconcileCatalogCreationTimes([parent(100), child], 'validate')).toEqual([parent(100), child])
+  it.each(['subagent/catalog', 'plugin:client-ui-sidechat/forked'] as const)('rejects mismatched raw clocks in %s before normalization can erase them', (type) => {
+    expect(() => reconcileCatalogCreationTimes([parent(200, type), child], 'validate')).toThrow('creation time 200 disagrees with child header 100')
+    expect(reconcileCatalogCreationTimes([parent(100, type), child], 'validate')).toEqual([parent(100, type), child])
   })
 
-  it('keeps retained child clocks in newly generated catalog fixtures', () => {
-    const output = reconcileCatalogCreationTimes([parent(200), child], 'preserve-headers')
-    expect(output).toEqual([parent(100), child])
+  it.each(['subagent/catalog', 'plugin:client-ui-sidechat/forked'] as const)('keeps retained child clocks in newly generated %s fixtures', (type) => {
+    const output = reconcileCatalogCreationTimes([parent(200, type), child], 'preserve-headers')
+    expect(output).toEqual([parent(100, type), child])
     expect(reconcileCatalogCreationTimes(output, 'validate')).toEqual(output)
     expect(reconcileCatalogCreationTimes(output, 'preserve-headers')).toEqual(output)
   })

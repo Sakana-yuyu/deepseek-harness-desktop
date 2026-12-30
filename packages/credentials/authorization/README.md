@@ -99,7 +99,6 @@ This section explains the design decisions behind the seam and points at the cod
 |---|---|
 | [`src/index.ts`](src/index.ts) | Service Definition: flow registry, one-attempt-per-key lifecycle, interaction routing, commit confirmation |
 | [`src/types.ts`](src/types.ts) | Wire-safe vocabulary: methods, notices, prompts, outcomes, entries |
-| [`src/invariant.ts`](src/invariant.ts) | Invariant companion: `authorization/settled` always names a released key |
 
 ### Lifecycle
 
@@ -120,13 +119,12 @@ During the attempt the seam watches `credentials/record-updated` for the flow's 
 <a id="further-exploration"></a>
 ## Further Exploration
 
-Read these pages when the package-level contract is not enough. They move from the shared credential vocabulary to the record store the flows write through and the decision evidence behind the seam.
+Read these pages when the package-level contract is not enough. They move from the shared credential vocabulary to the record store the flows write through and the capability-seam structure.
 
 - [Credentials subsystem reference](../../../docs/subsystems/credentials.md) — the two key spaces and the generated cordis surface for both seams.
 - [Credentials package map](../README.md) — the credential-reference, local-store, and authorization packages.
 - [Credential-reference seam](../credentials/README.md) — the record store every flow commits through.
 - [Capability seams](../../../docs/capability-seams.md) — the Service Definition / Service Provider / Consumer split this seam follows.
-- [Credential records and authorization flows](../../../.agents/notes/implemented/architecture/2026-08-13-credential-records-and-authorization-flows.md) — the rationale and decisions behind the record half and this seam.
 
 -----
 
@@ -156,9 +154,9 @@ These limits define when this package is a poor fit or needs special care. They 
 <details>
 <summary>Working context for maintainers — click to expand</summary>
 
-This Dev Note is working context for maintainers: open questions and undecided directions. It is explicitly non-authoritative — shipped behavior, limits, and accepted rationale live in the sections above, the package code, and the linked Agent Note.
+This Dev Note is working context for maintainers: open questions and undecided directions. It is explicitly non-authoritative — shipped behavior, limits, and accepted rationale live in the sections above and the package code.
 
-The limitations above name the open directions — resumable attempts, server-side revocation, orphaned-record discovery — each needing its own design and store before landing. The invariant companion is the one load-bearing runtime check: settlement must always find the key released, because a wedged key is indistinguishable from a busy one and only a restart frees it.
+The limitations above name the open directions — resumable attempts, server-side revocation, orphaned-record discovery — each needing its own design and store before landing.
 
 </details>
 

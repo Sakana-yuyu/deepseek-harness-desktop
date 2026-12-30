@@ -1,65 +1,13 @@
 /** Host-driven integration over an isolated Client fixture. */
 
 import { createServer, type Server } from 'node:http'
+import { connect } from 'node:net'
 import { createContext, runInContext } from 'node:vm'
-import WebSocket, { type RawData } from 'ws'
+import { WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { startInspector, type InspectorHandle } from '../src/host/bridge/controller.ts'
+import { TestCdpClient, type CdpMessage } from './fixtures/cdp-client.host.ts'
 import { InspectorClientFixture } from './fixtures/client-source.host.ts'
-
-interface CdpMessage {
-  readonly id?: number
-  readonly method?: string
-  readonly params?: Record<string, unknown>
-  readonly result?: Record<string, unknown>
-  readonly error?: { message: string }
-}
-
-class TestCdpClient {
-  private nextId = 0
-  private readonly pending = new Map<number, (message: CdpMessage) => void>()
-  readonly events: CdpMessage[] = []
-
-  private constructor(private readonly socket: WebSocket) {
-    socket.on('message', (data) => {
-      const message = JSON.parse(rawText(data)) as CdpMessage
-      if (message.id !== undefined) this.pending.get(message.id)?.(message)
-      else this.events.push(message)
-    })
-  }
-
-  static async connect(url: string): Promise<TestCdpClient> {
-    const socket = new WebSocket(url)
-    await new Promise<void>((resolve, reject) => {
-      socket.once('open', () => { resolve() })
-      socket.once('error', reject)
-    })
-    return new TestCdpClient(socket)
-  }
-
-  call(method: string, params: Record<string, unknown> = {}): Promise<CdpMessage> {
-    const id = ++this.nextId
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`CDP call timed out: ${method}`))
-      }, 5_000)
-      this.pending.set(id, (message) => {
-        clearTimeout(timer)
-        this.pending.delete(id)
-        resolve(message)
-      })
-      this.socket.send(JSON.stringify({ id, method, params }))
-    })
-  }
-
-  async close(): Promise<void> {
-    if (this.socket.readyState === WebSocket.CLOSED) return
-    const closed = new Promise<void>((resolve) => { this.socket.once('close', () => { resolve() }) })
-    this.socket.close()
-    await closed
-  }
-}
 
 describe('experimental Inspector real Worker', () => {
   let inspector: InspectorHandle | undefined
@@ -81,8 +29,136 @@ describe('experimental Inspector real Worker', () => {
     server = undefined
   })
 
+  it('settles pending fixture calls when their WebSocket closes', async () => {
+    server = createServer()
+    const transport = new WebSocketServer({ server })
+    try {
+      const received = new Promise<void>((resolve) => {
+        transport.once('connection', (socket) => { socket.once('message', () => { resolve() }) })
+      })
+      await new Promise<void>((resolve) => { server!.listen(0, '127.0.0.1', resolve) })
+      const address = server.address()
+      if (address === null || typeof address === 'string') throw new Error('test server has no TCP address')
+      cdp = await TestCdpClient.connect(`ws://127.0.0.1:${String(address.port)}`)
+      const pending = cdp.call('Fixture.pending')
+      const disconnected = expect(pending).rejects.toThrow('CDP connection closed')
+      await received
+      await cdp.close()
+      await disconnected
+    } finally {
+      await cdp?.close()
+      await new Promise<void>((resolve) => { transport.close(() => { resolve() }) })
+    }
+  })
+
+  it('limits an embedded connection to its Client while direct connections retain every Client', async (test) => {
+    inspector = await startInspector({
+      port: 0, captureFetch: false, profileStalls: false, clientReconnectBaseMs: 10, clientReconnectMaxMs: 20,
+    })
+    const sourceCatalog = (name: string) => ({
+      sourceText: `globalThis.clientName = ${JSON.stringify(name)}`,
+      sourceMap: JSON.stringify({ version: 3, sources: [`${name}.ts`], mappings: 'AAAA' }),
+      sourceUrl: `http://client.test/${name}.js`, sourceMapUrl: `http://client.test/${name}.js.map`,
+    })
+    client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Embedded', sourceCatalog: sourceCatalog('embedded') })
+    cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
+    let sourceId: string | undefined
+    await vi.waitFor(async () => {
+      const sources = recordArray((await cdp!.call('DSHInspector.getSources')).result?.sources)
+      const selected = sources.find(source => source.label === 'Embedded')
+      expect(typeof selected?.sourceId).toBe('string')
+      sourceId = String(selected!.sourceId)
+    })
+    const endpoint = new URL(inspector.endpoint.webSocketDebuggerUrl)
+    endpoint.searchParams.set('clientSourceId', sourceId!)
+    secondCdp = await TestCdpClient.connect(endpoint.href)
+    await Promise.all([cdp.call('Runtime.enable'), secondCdp.call('Runtime.enable')])
+    await Promise.all([cdp.call('Debugger.enable'), secondCdp.call('Debugger.enable')])
+    await secondCdp.call('DSHInspector.enable')
+    const other = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Other', sourceCatalog: sourceCatalog('other') })
+    test.onTestFinished(() => other.close())
+    await vi.waitFor(() => {
+      expect(runtimeContexts(cdp!).map(context => context.name).sort()).toEqual(['Client — Embedded', 'Client — Other', 'Host'])
+      expect(runtimeContexts(secondCdp!).map(context => context.name).sort()).toEqual(['Client — Embedded', 'Host'])
+      expect(cdp!.events.some(event => event.method === 'Debugger.scriptParsed' && event.params?.url === 'http://client.test/other.js')).toBe(true)
+    })
+    expect(secondCdp.events.some(event => event.method === 'Debugger.scriptParsed' && event.params?.url === 'http://client.test/other.js')).toBe(false)
+    const otherContext = runtimeContexts(cdp).find(context => context.name === 'Client — Other')!
+    const selectedContext = runtimeContexts(secondCdp).find(context => context.name === 'Client — Embedded')!
+    expect((await secondCdp.call('Runtime.evaluate', { expression: '1', contextId: otherContext.id })).error).toBeDefined()
+    await other.log('other-value', 'other-console')
+    await client.log('own-value', 'own-console')
+    await vi.waitFor(() => {
+      expect(consoleEvent(cdp!, Number(otherContext.id), 'other-console')).toBeDefined()
+      expect(consoleEvent(secondCdp!, Number(selectedContext.id), 'own-console')).toBeDefined()
+    })
+    expect(consoleEvent(secondCdp, Number(otherContext.id), 'other-console')).toBeUndefined()
+    const filteredSources = recordArray((await secondCdp.call('DSHInspector.getSources')).result?.sources)
+    expect(filteredSources.filter(source => source.kind === 'client').map(source => source.label)).toEqual(['Embedded'])
+    for (const event of secondCdp.events.filter(event => event.method === 'DSHInspector.sourcesChanged')) {
+      expect(recordArray(event.params?.sources).filter(source => source.kind === 'client').map(source => source.label)).toEqual(['Embedded'])
+    }
+    const scopedTree = asRecord((await secondCdp.call('DSHInspector.getCordisTree')).result?.tree)
+    const fullTree = asRecord((await cdp.call('DSHInspector.getCordisTree')).result?.tree)
+    expect(recordArray(scopedTree.clients).map(realm => asRecord(realm.source).label)).toEqual(['Embedded'])
+    expect(recordArray(fullTree.clients)).toHaveLength(2)
+    const root = asRecord((await secondCdp.call('DOM.getDocument', { depth: 3 })).result?.root)
+    const clients = recordArray(root.children).find(node => node.localName === 'clients')!
+    expect(recordArray(clients.children)).toHaveLength(1)
+    await client.disconnect()
+    await vi.waitFor(() => {
+      expect(secondCdp!.events.some(event => event.method === 'Runtime.executionContextDestroyed'
+        && event.params?.executionContextId === selectedContext.id)).toBe(true)
+      const reconnected = runtimeContexts(secondCdp!).filter(context => context.name === 'Client — Embedded')
+      expect(reconnected).toHaveLength(2)
+      expect(reconnected[1]?.id).not.toBe(selectedContext.id)
+    })
+    expect(runtimeContexts(secondCdp).some(context => context.name === 'Client — Other')).toBe(false)
+    expect(recordArray((await cdp.call('DSHInspector.getSources')).result?.sources).filter(source => source.kind === 'client')).toHaveLength(2)
+    endpoint.searchParams.set('clientSourceId', 'absent-client')
+    const absent = await TestCdpClient.connect(endpoint.href)
+    test.onTestFinished(() => absent.close())
+    await absent.call('Runtime.enable')
+    expect(runtimeContexts(absent).map(context => context.name)).toEqual(['Host'])
+    expect(recordArray((await absent.call('DSHInspector.getSources')).result?.sources).every(source => source.kind === 'host')).toBe(true)
+  })
+
+  it('rejects malformed Client selectors before admitting a CDP connection', async () => {
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
+    for (const query of ['clientSourceId=', 'clientSourceId=a&clientSourceId=b']) {
+      await expect(TestCdpClient.connect(`${inspector.endpoint.webSocketDebuggerUrl}?${query}`))
+        .rejects.toThrow('400')
+    }
+    cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
+    expect((await cdp.call('Runtime.enable')).error).toBeUndefined()
+  })
+
+  it('keeps the Worker running when the peer of a rejected upgrade resets its connection', async () => {
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
+    const target = new URL(inspector.endpoint.webSocketDebuggerUrl)
+    const failure = vi.spyOn(console, 'error')
+    try {
+      for (const path of [`${target.pathname}?clientSourceId=`, '/ingest']) {
+        const socket = connect(Number(target.port), target.hostname)
+        socket.on('error', (error) => { void error /* The reset below is the tested input. */ })
+        await new Promise<void>((resolve) => { socket.once('connect', resolve) })
+        socket.write(`GET ${path} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
+        const status = await new Promise<string>((resolve) => { socket.once('data', (data: Buffer) => { resolve(data.toString('latin1')) }) })
+        expect(status).toMatch(/^HTTP\/1\.1 40[03] /)
+        socket.resetAndDestroy()
+      }
+      cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
+      expect((await cdp.call('Runtime.enable')).error).toBeUndefined()
+      expect(failure.mock.calls.flat().join(' ')).not.toContain('Worker stopped unexpectedly')
+    } finally {
+      failure.mockRestore()
+    }
+  })
+
   it('switches between Host and Client contexts and routes Client RemoteObjects', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false, clientReconnectBaseMs: 10, clientReconnectMaxMs: 20 })
+    inspector = await startInspector({
+      port: 0, captureFetch: false, profileStalls: false, clientReconnectBaseMs: 10, clientReconnectMaxMs: 20,
+    })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     inspector.source.publish('host/probe', { value: 1 })
     client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Test Client' })
@@ -100,7 +176,7 @@ describe('experimental Inspector real Worker', () => {
     let clientContextId: number | undefined
     let clientUniqueContextId: string | undefined
     await vi.waitFor(() => {
-      expect(runtimeContexts(cdp!).some(context => context.name === 'Host')).toBe(true)
+      expect(runtimeContexts(cdp!).map(context => context.name).sort()).toEqual(['Client — Test Client', 'Host'])
       const clientContext = cdp!.events
         .filter(event => event.method === 'Runtime.executionContextCreated')
         .map(event => event.params?.context as Record<string, unknown> | undefined)
@@ -207,7 +283,7 @@ describe('experimental Inspector real Worker', () => {
   })
 
   it('isolates Client object ids and object groups by DevTools connection', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false })
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
     client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Shared Client' })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     secondCdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
@@ -252,7 +328,12 @@ describe('experimental Inspector real Worker', () => {
   })
 
   it('cancels Client Runtime work when the Worker deadline expires', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false, clientRuntimeTimeoutMs: 20 })
+    // The follow-up evaluation shares this deadline, so it must exceed one real
+    // Client Runtime round trip under concurrent CI load and stay below
+    // the fixture's CDP call timeout and the 5 s default test budget. The never-settling
+    // promise makes the deadline fire regardless of its value.
+    const deadlineMs = 1_000
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false, clientRuntimeTimeoutMs: deadlineMs })
     client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Timeout Client' })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Runtime.enable')
@@ -263,7 +344,7 @@ describe('experimental Inspector real Worker', () => {
       contextId,
       awaitPromise: true,
     })
-    expect(timedOut.error?.message).toContain('timed out after 20ms')
+    expect(timedOut.error?.message).toContain(`timed out after ${String(deadlineMs)}ms`)
     expect((await cdp.call('Runtime.evaluate', {
       expression: '42',
       contextId,
@@ -271,8 +352,8 @@ describe('experimental Inspector real Worker', () => {
     })).result?.result).toMatchObject({ type: 'number', value: 42 })
   })
 
-  it('preserves native Host execution-context selectors', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false })
+  it('advertises only the default Host context and preserves its numeric and unique selectors', async () => {
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Runtime.enable')
     const context = createContext({}, { name: 'Inspector VM Context' })
@@ -281,34 +362,35 @@ describe('experimental Inspector real Worker', () => {
     let contextId: number | undefined
     let uniqueContextId: string | undefined
     await vi.waitFor(() => {
-      const created = runtimeContexts(cdp!).find(candidate => candidate.name === 'Inspector VM Context')
+      const created = runtimeContexts(cdp!).find(candidate => candidate.name === 'Host')
       contextId = created?.id as number | undefined
       uniqueContextId = created?.uniqueId as string | undefined
       expect(contextId).toBeTypeOf('number')
       expect(uniqueContextId).toBeTypeOf('string')
     })
     const evaluated = await cdp.call('Runtime.evaluate', {
-      expression: 'globalThis.vmMarker',
+      expression: 'process.pid',
       contextId,
       returnByValue: true,
     })
-    expect(evaluated.result?.result).toMatchObject({ type: 'string', value: 'selected-vm' })
+    expect(evaluated.result?.result).toMatchObject({ type: 'number', value: process.pid })
     expect((await cdp.call('Runtime.evaluate', {
-      expression: 'globalThis.vmMarker',
+      expression: 'process.pid',
       uniqueContextId,
       returnByValue: true,
-    })).result?.result).toMatchObject({ type: 'string', value: 'selected-vm' })
+    })).result?.result).toMatchObject({ type: 'number', value: process.pid })
     expect((await cdp.call('Runtime.callFunctionOn', {
       executionContextId: contextId,
-      functionDeclaration: 'function () { return globalThis.vmMarker }',
+      functionDeclaration: 'function () { return process.pid }',
       returnByValue: true,
-    })).result?.result).toMatchObject({ type: 'string', value: 'selected-vm' })
+    })).result?.result).toMatchObject({ type: 'number', value: process.pid })
     expect((await cdp.call('Runtime.globalLexicalScopeNames', { executionContextId: contextId })).result?.names)
-      .toContain('vmLexicalMarker')
+      .not.toContain('vmLexicalMarker')
+    expect(runtimeContexts(cdp).map(candidate => candidate.name)).toEqual(['Host'])
   })
 
   it('uses the same Runtime value model for Host and Client realms', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false })
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
     client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Compatibility Client' })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Runtime.enable')
@@ -363,7 +445,7 @@ describe('experimental Inspector real Worker', () => {
   })
 
   it('forwards Client Console objects through isolated realm sessions', async () => {
-    inspector = await startInspector({ port: 0, captureFetch: false })
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false })
     client = await InspectorClientFixture.start(inspector.endpoint.client, { label: 'Console Client' })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     secondCdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
@@ -430,7 +512,7 @@ describe('experimental Inspector real Worker', () => {
     const sourceMap = JSON.stringify({ version: 3, sources: ['client/index.ts'], mappings: 'AAAA' })
     const sourceUrl = 'http://client.test/plugins/inspector/client.js?rev=test'
     const sourceMapUrl = 'http://client.test/plugins/inspector/client.js.map?rev=test'
-    inspector = await startInspector({ port: 0, captureFetch: false, maxClientSourceBytes: 1_000_000 })
+    inspector = await startInspector({ port: 0, captureFetch: false, profileStalls: false, maxClientSourceBytes: 1_000_000 })
     client = await InspectorClientFixture.start(inspector.endpoint.client, {
       label: 'Source Client',
       sourceCatalog: { sourceText, sourceMap, sourceUrl, sourceMapUrl },
@@ -493,7 +575,7 @@ describe('experimental Inspector real Worker', () => {
     })
     await new Promise<void>((resolve) => { server!.listen(0, '127.0.0.1', () => { resolve() }) })
     const port = (server.address() as import('node:net').AddressInfo).port
-    inspector = await startInspector({ port: 0 })
+    inspector = await startInspector({ port: 0, profileStalls: false })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Network.enable')
 
@@ -535,7 +617,7 @@ describe('experimental Inspector real Worker', () => {
     })
     await new Promise<void>((resolve) => { server!.listen(0, '127.0.0.1', () => { resolve() }) })
     const port = (server.address() as import('node:net').AddressInfo).port
-    inspector = await startInspector({ port: 0 })
+    inspector = await startInspector({ port: 0, profileStalls: false })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Network.enable')
 
@@ -608,7 +690,7 @@ describe('experimental Inspector real Worker', () => {
     })
     await new Promise<void>((resolve) => { server!.listen(0, '127.0.0.1', () => { resolve() }) })
     const port = (server.address() as import('node:net').AddressInfo).port
-    inspector = await startInspector({ port: 0 })
+    inspector = await startInspector({ port: 0, profileStalls: false })
     cdp = await TestCdpClient.connect(inspector.endpoint.webSocketDebuggerUrl)
     await cdp.call('Network.enable')
     const abort = new AbortController()
@@ -679,10 +761,4 @@ function recordArray(value: unknown): Readonly<Record<string, unknown>>[] {
 function asRecord(value: unknown): Readonly<Record<string, unknown>> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('expected a record')
   return value as Readonly<Record<string, unknown>>
-}
-
-function rawText(data: RawData): string {
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8')
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8')
-  return Buffer.from(data).toString('utf8')
 }

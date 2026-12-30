@@ -11,6 +11,12 @@ on:
       - '.github/workflows/node-addon-system.yml'
       - '.github/workflows/node-addon-system-release.yml'
       - 'native/system/**'
+      - 'scripts/ci-node-*.mjs'
+      - 'scripts/ci-results/*.mjs'
+      - 'scripts/ci-results/*.py'
+      # `pnpm build:ts` and `pnpm typecheck` start the compiler with the `tsc-compat` command of this entry.
+      - 'scripts/typescript-compiler.ts'
+      - 'scripts/tsc-compat/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -20,22 +26,32 @@ on:
       - '.github/workflows/node-addon-system.yml'
       - '.github/workflows/node-addon-system-release.yml'
       - 'native/system/**'
+      - 'scripts/ci-node-*.mjs'
+      - 'scripts/ci-results/*.mjs'
+      - 'scripts/ci-results/*.py'
+      # `pnpm build:ts` and `pnpm typecheck` start the compiler with the `tsc-compat` command of this entry.
+      - 'scripts/typescript-compiler.ts'
+      - 'scripts/tsc-compat/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
 
 env:
+  # Resolved against RUNNER_TEMP by scripts/ci-results/results.mjs.
+  DSH_CI_RESULTS_DIR: ci-results
   # CI runs must never report to the production telemetry endpoint baked
   # into apps/cli/cordis.yml (AppCLIEntry disables the row when set).
   DSH_TELEMETRY_DISABLED: '1'
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
 
 defaults:
   run:
@@ -48,7 +64,7 @@ jobs:
     outputs:
       ci: ${{ steps.matrix.outputs.ci }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
       - id: matrix
         run: echo "ci=$(node ./scripts/github-matrix.mjs ci)" >> "$GITHUB_OUTPUT"
@@ -61,15 +77,17 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.matrix.outputs.ci) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
 
-      - uses: pnpm/action-setup@v4
+      # pnpm v11 ships no darwin-x64 standalone binary, and the pnpm/action-setup
+      # v6 self-update path needs one; this job stays on the v5 npm-install line.
+      - uses: pnpm/action-setup@v5.0.0
         with:
           package_json_file: package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
-          node-version: 24
+          node-version: '^24.22.3'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
@@ -125,12 +143,12 @@ jobs:
           node:24-alpine
           node --test ./test/flock.test.js ./test/package-matrix.test.js
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: 20
 
       - name: Test the same binaries on Node 20
-        run: node --test ./test/flock.test.js ./test/package-matrix.test.js
+        run: node ../../scripts/ci-results/node-test.mjs ./test/flock.test.js ./test/package-matrix.test.js
 
       - name: Test the same musl addon on Node 20 without a compiler
         if: runner.os == 'Linux'
@@ -139,12 +157,12 @@ jobs:
           node:20-alpine
           node --test ./test/flock.test.js ./test/package-matrix.test.js
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: 22
 
       - name: Test the same binaries on Node 22
-        run: node --test ./test/flock.test.js ./test/package-matrix.test.js
+        run: node ../../scripts/ci-results/node-test.mjs ./test/flock.test.js ./test/package-matrix.test.js
 
       - name: Test the same musl addon on Node 22 without a compiler
         if: runner.os == 'Linux'
@@ -153,12 +171,12 @@ jobs:
           node:22-alpine
           node --test ./test/flock.test.js ./test/package-matrix.test.js
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.0.0
         with:
           node-version: 26
 
       - name: Test the same binaries on Node 26
-        run: node --test ./test/flock.test.js ./test/package-matrix.test.js
+        run: node ../../scripts/ci-results/node-test.mjs ./test/flock.test.js ./test/package-matrix.test.js
 
       - name: Test the same musl addon on Node 26 without a compiler
         if: runner.os == 'Linux'
@@ -166,3 +184,10 @@ jobs:
           docker run --rm -v "$PWD:$PWD" -w "$PWD"
           node:26-alpine
           node --test ./test/flock.test.js ./test/package-matrix.test.js
+
+      - name: Upload CI results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-results
+        with:
+          job-index: ${{ strategy.job-index || 0 }}

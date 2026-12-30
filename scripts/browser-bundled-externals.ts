@@ -96,6 +96,7 @@ async function collectClientBundles(
     const client = configs.find(config => config.name === `${manifest.name}/client`)
     if (client === undefined) throw new Error(`browser notices: ${manifest.name} has no browser build config`)
     if (typeof client.inputOptions === 'function') throw new Error(`browser notices: ${manifest.name} needs resolved input options`)
+    if (typeof client.outputOptions === 'function') throw new Error(`browser notices: ${manifest.name} needs resolved output options`)
     const bundle = await Rolldown.rolldown({
       ...client.inputOptions,
       cwd: dir,
@@ -106,7 +107,7 @@ async function collectClientBundles(
       tsconfig: resolve(root, 'tsconfig.base.client.json'),
     })
     try {
-      await bundle.generate({ format: 'cjs', sourcemap: false })
+      await bundle.generate({ format: 'cjs', ...client.outputOptions, sourcemap: false })
     } finally {
       await bundle.close()
     }
@@ -169,7 +170,7 @@ export async function browserBundledExternals(root: string): Promise<Set<string>
   // Vite resolves HTML through native realpath, including Windows 8.3 alias expansion.
   root = realpathSync.native(root)
   const manifests = new Map<string, Manifest>()
-  for (const glob of ['packages/*/*/package.json', 'vendor/*/package.json']) {
+  for (const glob of ['packages/*/*/package.json', 'vendor/*/package.json', 'vendor/im/*/package.json']) {
     for (const path of globSync(glob, { cwd: root }).sort()) {
       const absolute = resolve(root, path)
       manifests.set(absolute, readManifest(absolute))

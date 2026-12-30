@@ -1,14 +1,16 @@
-import { MessageId, createMessage } from '@deepseek-ai/dsh-llm'
+import { type MessageId, createMessage } from '@deepseek-ai/dsh-llm'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { appendFile, mkdtemp, mkdir, rm, readFile, writeFile, readdir, stat, symlink } from 'node:fs/promises'
+import { appendFile, mkdtemp, mkdir, open, rm, readFile, writeFile, readdir, stat, symlink, utimes } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { scheduler } from 'node:timers/promises'
-import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath,
   logPath, parseGenerationLogFilename, projectDir, projectKey, scanLog, sessionDir, SessionLogScanner,
@@ -18,9 +20,11 @@ import {
   runPersistenceContract, meta, oneTurnLog, releasedV1OneTurnLog,
 } from '../../session-persistence/tests/contract.ts'
 import { runLiveWritePathContract } from '../../session-persistence/tests/live-write-contract.ts'
-import { LIVE_WRITE_BATCH_MAX_DELAY_MS, type JsonlSessionHandle } from '../src/storage.ts'
+import { LIVE_WRITE_BATCH_MAX_DELAY_MS, type JsonlSessionHandle, type JsonlHandleStorage } from '../src/storage.ts'
 import { JsonlGenerationSourceChangedError } from '../src/generation.ts'
-import SessionStore from '@deepseek-ai/dsh-session'
+import { DURABLE_MKDIR_STAGING_PREFIX } from '../src/win32.ts'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 const statRace = vi.hoisted(() => ({
   path: undefined as string | undefined,
@@ -37,6 +41,20 @@ const statFailure = vi.hoisted(() => ({
 const readdirFailure = vi.hoisted(() => ({
   path: undefined as string | undefined,
   error: undefined as Error | undefined,
+}))
+
+/**
+ * While active, every `readdir` and `stat` waits `delayMs`, records its path
+ * and how many such calls overlap, and fails with the error registered for its path.
+ */
+const listingProbe = vi.hoisted(() => ({
+  active: false,
+  delayMs: 0,
+  inFlight: 0,
+  maxInFlight: 0,
+  paths: [] as string[],
+  failures: new Map<string, Error>(),
+  beforeRead: undefined as ((path: string) => Promise<void> | void) | undefined,
 }))
 
 const readTally = vi.hoisted(() => ({
@@ -62,9 +80,24 @@ const pausedRead = vi.hoisted(() => ({
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const probeListingRead = async <T>(path: string, read: () => Promise<T>): Promise<T> => {
+    listingProbe.paths.push(path)
+    listingProbe.inFlight += 1
+    listingProbe.maxInFlight = Math.max(listingProbe.maxInFlight, listingProbe.inFlight)
+    try {
+      await new Promise(resolvePromise => setTimeout(resolvePromise, listingProbe.delayMs))
+      await listingProbe.beforeRead?.(path)
+      const failure = listingProbe.failures.get(path)
+      if (failure !== undefined) throw failure
+      return await read()
+    } finally {
+      listingProbe.inFlight -= 1
+    }
+  }
   return {
     ...actual,
     stat: (async (...args: Parameters<typeof actual.stat>) => {
+      if (listingProbe.active) return probeListingRead(String(args[0]), () => actual.stat(...args))
       if (String(args[0]) === statFailure.path && statFailure.error !== undefined) throw statFailure.error
       const identity = await actual.stat(...args)
       if (String(args[0]) !== statRace.path || !('mtimeNs' in identity)) return identity
@@ -95,6 +128,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
     }) as typeof actual.readFile,
     readdir: (async (...args: Parameters<typeof actual.readdir>) => {
+      if (listingProbe.active) return probeListingRead(String(args[0]), () => actual.readdir(...args))
       if (String(args[0]) === readdirFailure.path && readdirFailure.error !== undefined) {
         throw readdirFailure.error
       }
@@ -311,16 +345,18 @@ afterEach(async () => {
 
 runPersistenceContract('jsonl-none', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-'))
-  const instance = async (): Promise<{ persistence: SessionPersistence; dispose: () => Promise<void> }> => {
+  const instance = async (): Promise<{ context: Context; persistence: SessionPersistence; dispose: () => Promise<void> }> => {
     const ctx = new Context()
-    const fiber = await ctx.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    const fiber = await ctx.use(JsonlSessionPersistence, { root: dir, compression: 'none' })
     return {
+      context: ctx,
       persistence: ctx.sessionPersistence,
       dispose: async () => { await fiber.dispose() },
     }
   }
   const primary = await instance()
   return {
+    context: primary.context,
     persistence: primary.persistence,
     dispose: async () => {
       await primary.dispose()
@@ -341,8 +377,9 @@ runLiveWritePathContract('jsonl', LIVE_WRITE_BATCH_MAX_DELAY_MS, async () => {
   const mount = async (): Promise<Context> => {
     const ctx = new Context()
     liveContexts.push(ctx)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    await ctx.use(SessionStore)
+    await ctx.use(MemorySessionDataService)
+    await ctx.use(JsonlSessionPersistence, { root: dir, compression: 'none' })
     return ctx
   }
   return { ctx: await mount(), remount: mount }
@@ -413,10 +450,10 @@ describe('JsonlSessionPersistence: format helpers', () => {
   it('round-trips every optional header field through the header line', () => {
     const full: SessionHeader = {
       version: SESSION_FORMAT_VERSION,
-      id: SessionId('full-header'),
+      id: brandString<SessionId>('full-header'),
       createdAt: 5,
       cwd: '/w',
-      parentSession: SessionId('parent'),
+      parentSession: brandString<SessionId>('parent'),
       isSeeded: true,
       origin: 'subagent',
       delegationDepth: 2,
@@ -433,6 +470,12 @@ describe('JsonlSessionPersistence: format helpers', () => {
     ))
     expect(scan.meta).toEqual(full)
     expect(scan.inheritedEventCount).toBe(3)
+    for (const origin of ['side', 'rewind'] as const) {
+      const child: SessionHeader = { ...full, origin }
+      expect(scanLog(Buffer.from(
+        `${[toHeaderLine(child, SessionLogOffset(3)), ...events].map(value => JSON.stringify(value)).join('\n')}\n`,
+      )).meta).toEqual(child)
+    }
   })
 
   it.each([
@@ -456,7 +499,7 @@ describe('JsonlSessionPersistence: format helpers', () => {
     const line = {
       type: 'session',
       version: SESSION_FORMAT_VERSION,
-      id: SessionId(`physical-seed-${_case}`),
+      id: brandString<SessionId>(`physical-seed-${_case}`),
       createdAt: 1000,
       isSeeded,
       delegationDepth: 0,
@@ -496,7 +539,7 @@ describe('JsonlSessionPersistence: format helpers', () => {
   it('resolves a relative custom root before storing a session', async () => {
     const absoluteRoot = await freshRoot()
     const ctx = new Context()
-    const fiber = await ctx.plugin(JsonlSessionPersistence, {
+    const fiber = await ctx.use(JsonlSessionPersistence, {
       root: relative(process.cwd(), absoluteRoot),
       compression: 'none',
     })
@@ -512,14 +555,14 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
   beforeEach(async () => {
     root = await freshRoot()
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
   afterEach(async () => { await ctx.fiber.dispose() })
 
   it('propagates a non-format header failure from stat and list unchanged', async () => {
     // Only foreign-version refusals are enriched (stat) or skipped (list);
     // any other header failure stays fail-loud on both paths.
-    const id = SessionId('retired-policy-header')
+    const id = brandString<SessionId>('retired-policy-header')
     const path = rawLogPath(root, '/work', id)
     await mkdir(dirname(path), { recursive: true })
     const line = {
@@ -539,7 +582,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
     // A future format need not satisfy this build's header shape at all (no
     // createdAt, unknown fields): the version must be refused before shape
     // validation, so the user sees the upgrade direction — never "not found".
-    const id = SessionId('future-shape')
+    const id = brandString<SessionId>('future-shape')
     const path = generationLogPath(root, '/work', id, 42, 'none')
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, `${JSON.stringify({ type: 'session', version: 42, id, futureOnly: true })}\n{"future":"row"}\n`)
@@ -554,7 +597,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
   })
 
   it('classifies an unparsable future generation header as corruption', async () => {
-    const id = SessionId('future-malformed')
+    const id = brandString<SessionId>('future-malformed')
     const path = generationLogPath(root, '/work', id, 42, 'none')
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, '{not-json}\n')
@@ -568,7 +611,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
     // A header that satisfies the current shape but carries a future version:
     // stat can parse it, and the open still refuses before handing out a
     // handle whose every read would fail.
-    const id = SessionId('future-version')
+    const id = brandString<SessionId>('future-version')
     const path = generationLogPath(root, '/work', id, 42, 'none')
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, `${JSON.stringify({ type: 'session', version: 42, id, createdAt: 1, cwd: '/work', delegationDepth: 0 })}\n`)
@@ -581,7 +624,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
   it('keeps a non-object header line a corruption, not a format refusal', async () => {
     // Valid JSON that is no object carries no version to compare, so the
     // version guard must pass it through to the corruption diagnostics.
-    const id = SessionId('scalar-header')
+    const id = brandString<SessionId>('scalar-header')
     const path = rawLogPath(root, '/work', id)
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, '42\n')
@@ -595,7 +638,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
     ['invalid JSON', 'not json\n', /not valid JSON/],
     ['missing header newline', '{"type":"session"}', /header-less session log/],
   ])('classifies a %s current log as corruption with its raw path', async (name, content, reason) => {
-    const id = SessionId(`corrupt-${name.replaceAll(' ', '-')}`)
+    const id = brandString<SessionId>(`corrupt-${name.replaceAll(' ', '-')}`)
     const path = rawLogPath(root, '/work', id)
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, content)
@@ -609,7 +652,7 @@ describe('JsonlSessionPersistence: stored-format refusals', () => {
   it('names a foreign-version header by its stringified non-string id', async () => {
     // A future header's id field is as untrusted as the rest of its shape:
     // the refusal must still name the session it read, not crash on the type.
-    const id = SessionId('numeric-id')
+    const id = brandString<SessionId>('numeric-id')
     const path = generationLogPath(root, '/work', id, 42, 'none')
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, `${JSON.stringify({ type: 'session', version: 42, id: 123 })}\n`)
@@ -693,7 +736,7 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
   beforeEach(async () => {
     root = await freshRoot()
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
 
   afterEach(async () => { await ctx.fiber.dispose() })
@@ -753,11 +796,16 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     await mkdir(dirname(sourcePath), { recursive: true })
     await writeFile(sourcePath, source)
 
+    readTally.enabled = true
+    const formatStatus = 'migration-required'
     expect(await ctx.sessionPersistence.stat(header.id)).toMatchObject({
       header: { id: header.id, version: SESSION_FORMAT_VERSION },
+      formatStatus,
     })
     const [listed] = await ctx.sessionPersistence.list()
     expect(listed?.header).toMatchObject({ id: header.id, version: SESSION_FORMAT_VERSION })
+    expect(listed?.formatStatus).toBe(formatStatus)
+    expect(readTally.bySuffix.get(sourcePath) ?? 0).toBe(0)
     expect(await readFile(sourcePath)).toEqual(source)
     await expect(stat(currentPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
@@ -780,6 +828,9 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     const userMessage = restored.events.find(event => event.type === 'user/message')
     expect(userMessage).toBeDefined()
     expect(Object.isFrozen(userMessage?.data)).toBe(true)
+    const formatStatus = 'migration-required'
+    expect((await ctx.sessionPersistence.stat(header.id))?.formatStatus).toBe(formatStatus)
+    expect((await ctx.sessionPersistence.list()).find(item => item.header.id === header.id)?.formatStatus).toBe(formatStatus)
     expect(await readFile(sourcePath)).toEqual(source)
     await expect(readFile(currentPath)).rejects.toMatchObject({ code: 'ENOENT' })
     expect((await readdir(dirname(sourcePath))).filter(name => name.startsWith('session')).sort())
@@ -787,8 +838,8 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
   })
 
   it('resolves absent, current, and historical current-generation paths', async () => {
-    const persistence = ctx.sessionPersistence as JsonlSessionPersistence
-    expect(await persistence.resolveCurrentLog(SessionId('missing-generation'))).toBeUndefined()
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    expect(await persistence.resolveCurrentLog(brandString<SessionId>('missing-generation'))).toBeUndefined()
 
     const current = meta('resolved-current', '/work')
     const currentHandle = await ctx.sessionPersistence.create(current)
@@ -928,7 +979,7 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
   })
 
   it.each(['read', 'write'] as const)('refuses the frozen pre-step V0 fixture on %s open without publishing a successor', async (access) => {
-    const id = SessionId('released-v0-real-shapes')
+    const id = brandString<SessionId>('released-v0-real-shapes')
     const sourcePath = historicalLogPath(root, '/work', id)
     const currentPath = rawLogPath(root, '/work', id)
     const source = await readFile(resolve(
@@ -989,6 +1040,9 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
       } else {
         await expect(readFile(currentPath)).rejects.toMatchObject({ code: 'ENOENT' })
       }
+      const formatStatus = access === 'write' ? 'current' : 'migration-required'
+      expect((await ctx.sessionPersistence.stat(header.id))?.formatStatus).toBe(formatStatus)
+      expect((await ctx.sessionPersistence.list()).find(item => item.header.id === header.id)?.formatStatus).toBe(formatStatus)
       expect(await readFile(sourcePath)).toEqual(source)
     } finally {
       await handle.close()
@@ -1048,7 +1102,7 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     const currentPath = rawLogPath(root, header.cwd, header.id)
     await mkdir(dirname(sourcePath), { recursive: true })
     await writeFile(sourcePath, `${JSON.stringify(releasedV0Header(header))}\n`)
-    const persistence = ctx.sessionPersistence as JsonlSessionPersistence
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
 
     await expect(persistence.resolveCurrentLog(header.id, new AbortController().signal)).resolves.toBeUndefined()
     expect(await readFile(sourcePath, 'utf8')).toBe(`${JSON.stringify(releasedV0Header(header))}\n`)
@@ -1153,7 +1207,7 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
   it('materializes a seeded current header at its exact inherited cut', async () => {
     const header: SessionHeader = {
       ...meta('seeded-current', '/work'),
-      parentSession: SessionId('seed-parent'),
+      parentSession: brandString<SessionId>('seed-parent'),
       isSeeded: true,
       origin: 'subagent',
     }
@@ -1176,6 +1230,48 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     })
   })
 
+  it('reports format metadata from the highest physical generation without body reads', async () => {
+    const header = meta('metadata-highest', '/work')
+    readTally.enabled = true
+    for (const version of [0, 3, SESSION_FORMAT_VERSION]) {
+      const path = generationLogPath(root, header.cwd, header.id, version, 'none')
+      await mkdir(dirname(path), { recursive: true })
+      const physical = version === 0 ? releasedV0Header(header) : { ...toHeaderLine(header), version }
+      await writeFile(path, `${JSON.stringify(physical)}\n`)
+      const formatStatus = version === SESSION_FORMAT_VERSION ? 'current' : 'migration-required'
+      expect(await ctx.sessionPersistence.stat(header.id)).toMatchObject({
+        header: { version: SESSION_FORMAT_VERSION },
+        formatStatus,
+        location: { kind: 'jsonl', path },
+      })
+      const [listed] = await ctx.sessionPersistence.list()
+      expect(listed?.formatStatus).toBe(formatStatus)
+      expect(listed?.location).toEqual({ kind: 'jsonl', path })
+      expect(readTally.bySuffix.size).toBe(0)
+    }
+  })
+
+
+  it('reports the selected compressed artifact path in stat and list metadata', async () => {
+    const compressedRoot = await freshRoot()
+    const compressed = new Context()
+    try {
+      await compressed.use(JsonlSessionPersistence, { root: compressedRoot, compression: 'zstd' })
+      const header = meta('zstd-location', '/work')
+      const handle = await compressed.sessionPersistence.create(header)
+      await handle.append(oneTurnLog())
+      await handle.flush()
+      await handle.close()
+      const path = logPath(compressedRoot, header.cwd, header.id, 'zstd')
+      expect((await compressed.sessionPersistence.stat(header.id))?.location)
+        .toEqual({ kind: 'jsonl', path })
+      const [listed] = await compressed.sessionPersistence.list()
+      expect(listed?.location).toEqual({ kind: 'jsonl', path })
+    } finally {
+      await compressed.fiber.dispose()
+    }
+  })
+
   it('selects a retained future generation above readable historical bytes', async () => {
     const header = meta('future-wins', '/work')
     const sourcePath = historicalLogPath(root, header.cwd, header.id)
@@ -1187,6 +1283,8 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     await expect(ctx.sessionPersistence.open(header.id, 'read')).rejects.toMatchObject({
       name: 'SessionFormatUnsupportedError',
     })
+    await expect(ctx.sessionPersistence.stat(header.id)).rejects.toMatchObject({ name: 'SessionFormatUnsupportedError' })
+    expect(await ctx.sessionPersistence.list()).toEqual([])
     expect(await readFile(sourcePath, 'utf8')).toBe(`${JSON.stringify(releasedV0Header(header))}\n`)
     await expect(stat(rawLogPath(root, header.cwd, header.id))).rejects.toMatchObject({ code: 'ENOENT' })
   })
@@ -1325,7 +1423,7 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
   it('refuses a current Zstandard path without a complete header frame', async () => {
     const compressedRoot = await freshRoot()
     const compressed = new Context()
-    await compressed.plugin(JsonlSessionPersistence, { root: compressedRoot, compression: 'zstd' })
+    await compressed.use(JsonlSessionPersistence, { root: compressedRoot, compression: 'zstd' })
     const header = meta('empty-zstd-generation', '/work')
     const path = logPath(compressedRoot, header.cwd, header.id, 'zstd')
     await mkdir(dirname(path), { recursive: true })
@@ -1347,7 +1445,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
   beforeEach(async () => {
     root = await freshRoot()
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
   afterEach(async () => { await ctx.fiber.dispose() })
 
@@ -1359,13 +1457,26 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     // created session is already visible to this process.
     const dir = sessionDir(root, '/work', m.id)
     await expect(stat(rawLogPath(root, '/work', m.id))).rejects.toThrow()
-    expect((await ctx.sessionPersistence.list()).map(s => s.header.id)).toContain(m.id)
-    expect((await ctx.sessionPersistence.stat(m.id))?.sizeBytes).toBeUndefined()
+    const pending = await ctx.sessionPersistence.stat(m.id)
+    const pendingRows = await ctx.sessionPersistence.list()
+    expect(pendingRows.map(s => s.header.id)).toContain(m.id)
+    expect(pending?.sizeBytes).toBeUndefined()
+    expect(pending?.formatStatus).toBeUndefined()
+    expect(pending?.location).toBeUndefined()
+    expect(pendingRows.find(s => s.header.id === m.id)?.formatStatus).toBeUndefined()
+    expect(pendingRows.find(s => s.header.id === m.id)?.location).toBeUndefined()
 
     await handle.append(oneTurnLog())
     expect((await stat(dir)).isDirectory()).toBe(true)
     expect((await stat(rawLogPath(root, '/work', m.id))).isFile()).toBe(true)
+    const materializedPath = rawLogPath(root, '/work', m.id)
     expect((await ctx.sessionPersistence.list()).map(s => s.header.id)).toContain(m.id)
+    expect(await ctx.sessionPersistence.stat(m.id)).toMatchObject({
+      formatStatus: 'current',
+      location: { kind: 'jsonl', path: materializedPath },
+    })
+    expect((await ctx.sessionPersistence.list()).find(s => s.header.id === m.id)?.location)
+      .toEqual({ kind: 'jsonl', path: materializedPath })
     await handle.close()
   })
 
@@ -1411,7 +1522,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     await closing
 
     const reopened = new Context()
-    await reopened.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await reopened.use(JsonlSessionPersistence, { root, compression: 'none' })
     await expect(readAll(reopened.sessionPersistence, m.id))
       .resolves.toMatchObject({ events: oneTurnLog() })
     await reopened.fiber.dispose()
@@ -1460,13 +1571,13 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
     // A fresh backend over the SAME root reports the same revision…
     const reopenedCtx = new Context()
-    await reopenedCtx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await reopenedCtx.use(JsonlSessionPersistence, { root, compression: 'none' })
     expect((await reopenedCtx.sessionPersistence.stat(m.id))?.revision).toBe(revision)
 
     // …while an identical log in a DIFFERENT root is a different source.
     const otherRoot = await freshRoot()
     const otherCtx = new Context()
-    await otherCtx.plugin(JsonlSessionPersistence, { root: otherRoot, compression: 'none' })
+    await otherCtx.use(JsonlSessionPersistence, { root: otherRoot, compression: 'none' })
     await writeLog(otherCtx.sessionPersistence, m, oneTurnLog())
     expect((await otherCtx.sessionPersistence.stat(m.id))?.revision).not.toBe(revision)
 
@@ -1512,7 +1623,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
     // Another backend instance over the same root appends behind this one's memo.
     const foreign = new Context()
-    await foreign.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await foreign.use(JsonlSessionPersistence, { root, compression: 'none' })
     const writer = await foreign.sessionPersistence.open(m.id, 'write')
     await writer.append([
       { type: 'turn/start', seq: SessionSeq(6), time: 9, data: { turn: 2 } },
@@ -1600,7 +1711,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
     const child: SessionHeader = {
       ...loaded.meta,
-      id: SessionId('location-child'),
+      id: brandString<SessionId>('location-child'),
       parentSession: parent.id,
       isSeeded: true,
     }
@@ -1796,7 +1907,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
   })
 
   it('path-traversal session ids are neutralized (no escape from root)', async () => {
-    const evil = SessionId('../../etc/pwn')
+    const evil = brandString<SessionId>('../../etc/pwn')
     const m: SessionHeader = {
       version: SESSION_FORMAT_VERSION,
       id: evil,
@@ -1849,7 +1960,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
   it('stat handles artifact removal and non-ENOENT failures after log discovery', async () => {
     const m = meta('stored-revision-race')
     await writeLog(ctx.sessionPersistence, m, oneTurnLog())
-    const persistence = ctx.sessionPersistence as JsonlSessionPersistence
+    const persistence = ctx.sessionPersistence
     const internals = persistence as unknown as {
       findLog(id: SessionId, signal?: AbortSignal): Promise<{
         sourcePath: string
@@ -1953,7 +2064,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
   it('backend dispose aggregates open-handle close failures into one reported error', async () => {
     const ctx2 = new Context()
-    const fiber = await ctx2.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    const fiber = await ctx2.use(JsonlSessionPersistence, { root, compression: 'none' })
     const reported = vi.spyOn(ctx2.logger, 'error').mockImplementation(() => undefined)
     const handle = await ctx2.sessionPersistence.create(meta('dispose-fail'))
     const failure = new Error('close exploded')
@@ -1972,13 +2083,13 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     const m = meta('vanishing-snapshot')
     await writeLog(ctx.sessionPersistence, m, oneTurnLog())
     const persistence = ctx.sessionPersistence as unknown as {
-      listArtifacts(): Promise<Array<{ header: SessionHeader; path: string }>>
+      listGenerations(): Promise<Array<{ sourcePath: string }>>
     }
-    const listArtifacts = persistence.listArtifacts.bind(persistence)
-    const discovery = vi.spyOn(persistence, 'listArtifacts').mockImplementation(async () => {
-      const artifacts = await listArtifacts()
-      await rm(artifacts[0]!.path)
-      return artifacts
+    const listGenerations = persistence.listGenerations.bind(persistence)
+    const discovery = vi.spyOn(persistence, 'listGenerations').mockImplementation(async () => {
+      const generations = await listGenerations()
+      await rm(generations[0]!.sourcePath)
+      return generations
     })
 
     await expect(ctx.sessionPersistence.list()).resolves.toEqual([])
@@ -1987,11 +2098,13 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
   it('surfaces non-ENOENT stat failures during listing', async () => {
     const persistence = ctx.sessionPersistence as unknown as {
-      listArtifacts(): Promise<Array<{ header: SessionHeader; path: string }>>
+      listGenerations(): Promise<Array<{ sourcePath: string; sourceVersion: number; currentPath: string }>>
     }
-    const discovery = vi.spyOn(persistence, 'listArtifacts').mockResolvedValue([{
-      header: meta('snapshot-stat-failure'),
-      path: `${root}\0snapshot-stat-failure`,
+    const path = `${root}\0snapshot-stat-failure`
+    const discovery = vi.spyOn(persistence, 'listGenerations').mockResolvedValue([{
+      sourcePath: path,
+      sourceVersion: SESSION_FORMAT_VERSION,
+      currentPath: path,
     }])
 
     await expect(ctx.sessionPersistence.list()).rejects.toThrow(/null bytes/)
@@ -2000,7 +2113,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
 
   it('forwards list cancellation and awaits in-flight discovery cleanup', async () => {
     const persistence = ctx.sessionPersistence as unknown as {
-      listArtifacts(signal?: AbortSignal): Promise<Array<{ header: SessionHeader; path: string }>>
+      listArtifacts(signal?: AbortSignal): Promise<{ artifacts: never[]; revisions: never[] }>
     }
     const started = Promise.withResolvers<AbortSignal>()
     const cleanup = Promise.withResolvers<undefined>()
@@ -2008,7 +2121,7 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
       if (signal === undefined) throw new Error('expected list signal')
       started.resolve(signal)
       await cleanup.promise
-      return []
+      return { artifacts: [], revisions: [] }
     })
     const reason = new Error('JSONL list discovery cancelled')
     const controller = new AbortController()
@@ -2032,11 +2145,13 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     const m = meta('snapshot-stat-cancellation')
     await writeLog(ctx.sessionPersistence, m, oneTurnLog())
     const persistence = ctx.sessionPersistence as unknown as {
-      listArtifacts(signal?: AbortSignal): Promise<Array<{ header: SessionHeader; path: string }>>
+      listGenerations(signal?: AbortSignal): Promise<Array<{ sourcePath: string; sourceVersion: number; currentPath: string }>>
     }
-    const discovery = vi.spyOn(persistence, 'listArtifacts').mockResolvedValue([{
-      header: m,
-      path: rawLogPath(root, m.cwd, m.id),
+    const path = rawLogPath(root, m.cwd, m.id)
+    const discovery = vi.spyOn(persistence, 'listGenerations').mockResolvedValue([{
+      sourcePath: path,
+      sourceVersion: SESSION_FORMAT_VERSION,
+      currentPath: path,
     }])
     const reason = new Error('JSONL list stat cancelled')
     const controller = new AbortController()
@@ -2198,7 +2313,7 @@ describe('JsonlSessionPersistence: scanLog unit', () => {
   it('round-trips the agent preset a session was composed from', () => {
     const line = toHeaderLine({
       version: SESSION_FORMAT_VERSION,
-      id: SessionId('composed'),
+      id: brandString<SessionId>('composed'),
       isSeeded: false,
       createdAt: 1,
       delegationDepth: 0,
@@ -2330,7 +2445,7 @@ describe('JsonlSessionPersistence: nested Assistant streams', () => {
     root = await freshRoot()
     ctx = new Context()
     // compression: 'none' — these tests assert the textual current row layout.
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
   afterEach(async () => { await ctx.fiber.dispose() })
 
@@ -2481,7 +2596,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
   beforeEach(async () => {
     root = await freshRoot()
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
   afterEach(async () => { await ctx.fiber.dispose() })
 
@@ -2494,8 +2609,8 @@ describe('JsonlSessionPersistence: edge cases', () => {
     await handle.append(oneTurnLog())
     await handle.close()
     // The log materialized under the ORIGINAL cwd, not the mutated one.
-    expect((await stat(rawLogPath(root, '/orig', SessionId('create-snap')))).isFile()).toBe(true)
-    await expect(stat(rawLogPath(root, '/mutated', SessionId('create-snap')))).rejects.toThrow()
+    expect((await stat(rawLogPath(root, '/orig', brandString<SessionId>('create-snap')))).isFile()).toBe(true)
+    await expect(stat(rawLogPath(root, '/mutated', brandString<SessionId>('create-snap')))).rejects.toThrow()
   })
 
   it('create rejects non-JSON metadata and a fractional creation timestamp without reserving the id', async () => {
@@ -2536,6 +2651,53 @@ describe('JsonlSessionPersistence: edge cases', () => {
 
   it('list on an empty root returns nothing', async () => {
     expect(await ctx.sessionPersistence.list()).toEqual([])
+  })
+
+  it('list re-reads only the headers of logs whose file changed', async () => {
+    const kept = meta('memo-kept', '/memo')
+    const changed = meta('memo-changed', '/memo')
+    const removed = meta('memo-removed', '/memo')
+    const corrupt = meta('memo-corrupt', '/memo')
+    for (const m of [kept, changed, removed]) await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    const corruptPath = rawLogPath(root, corrupt.cwd, corrupt.id)
+    await mkdir(dirname(corruptPath), { recursive: true })
+    await writeFile(corruptPath, 'not json\n')
+    const created = (ids: readonly { header: SessionHeader }[]) =>
+      Object.fromEntries(ids.map(({ header }) => [header.id, header.createdAt]))
+    const first = await ctx.sessionPersistence.list()
+    expect(created(first))
+      .toEqual({ [kept.id]: kept.createdAt, [changed.id]: changed.createdAt, [removed.id]: removed.createdAt })
+    // A caller's copy is detached from the headers later listings reuse.
+    mutableHeader(first.find(({ header }) => header.id === kept.id)!.header).createdAt = 0
+
+    const path = rawLogPath(root, changed.cwd, changed.id)
+    const probe = await open(path, 'r')
+    const handles = Object.getPrototypeOf(probe) as Pick<FileHandle, 'read'>
+    await probe.close()
+    const reads = vi.spyOn(handles, 'read')
+    expect(created(await ctx.sessionPersistence.list()))
+      .toEqual({ [kept.id]: kept.createdAt, [changed.id]: changed.createdAt, [removed.id]: removed.createdAt })
+    expect(reads).not.toHaveBeenCalled()
+
+    // An explicit mtime keeps each revision distinct on coarse-timestamp filesystems.
+    const later = new Date(Date.now() + 60_000)
+    await writeFile(path, [
+      JSON.stringify(toHeaderLine({ ...changed, createdAt: changed.createdAt + 1 })),
+      ...oneTurnLog().map(event => JSON.stringify(event)),
+      '',
+    ].join('\n'))
+    await utimes(path, later, later)
+    await writeFile(corruptPath, [
+      JSON.stringify(toHeaderLine(corrupt)),
+      ...oneTurnLog().map(event => JSON.stringify(event)),
+      '',
+    ].join('\n'))
+    await utimes(corruptPath, later, later)
+    await rm(sessionDir(root, removed.cwd, removed.id), { recursive: true })
+    expect(created(await ctx.sessionPersistence.list()))
+      .toEqual({ [kept.id]: kept.createdAt, [changed.id]: changed.createdAt + 1, [corrupt.id]: corrupt.createdAt })
+    expect(reads).toHaveBeenCalledTimes(2)
+    reads.mockRestore()
   })
 
   it('keeps the transcript in an extensible session-owned directory', async () => {
@@ -2588,8 +2750,8 @@ describe('JsonlSessionPersistence: edge cases', () => {
       ['notheader', '{"type":"turn/start"}\n'],
       ['badjson', 'not json at all\n'],
     ] as const) {
-      const path = rawLogPath(root, undefined, SessionId(id))
-      await mkdir(sessionDir(root, undefined, SessionId(id)), { recursive: true })
+      const path = rawLogPath(root, undefined, brandString<SessionId>(id))
+      await mkdir(sessionDir(root, undefined, brandString<SessionId>(id)), { recursive: true })
       await writeFile(path, content)
     }
 
@@ -2600,7 +2762,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
   it('list reads a header line longer than the 8KB read chunk', async () => {
     // A tolerated extra field makes this valid header exceed the 8192-byte read buffer, proving
     // `readFirstLine` accumulates chunks before `list()` parses it.
-    const id = SessionId('big')
+    const id = brandString<SessionId>('big')
     await mkdir(sessionDir(root, undefined, id), { recursive: true })
     const bigHeader = JSON.stringify({
       type: 'session',
@@ -2658,7 +2820,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
   })
 
   it('open and list reject one id materialized in multiple project directories', async () => {
-    const id = SessionId('duplicate')
+    const id = brandString<SessionId>('duplicate')
     for (const cwd of ['/a', '/b']) {
       const m = meta(id, cwd)
       await mkdir(sessionDir(root, cwd, id), { recursive: true })
@@ -2678,7 +2840,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
     // opens identify by id across all projects, so a second log would make
     // resume nondeterministic. create scans every project, not just meta.cwd's.
     const ctx2 = new Context()
-    await ctx2.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx2.use(JsonlSessionPersistence, { root, compression: 'none' })
     await expect(ctx2.sessionPersistence.create(meta('dup-id', '/projB')))
       .rejects.toThrow(/already exists/)
     await ctx2.fiber.dispose()
@@ -2686,7 +2848,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
 
   it('list returns nothing when the root directory does not exist', async () => {
     const ctx2 = new Context()
-    await ctx2.plugin(JsonlSessionPersistence, {
+    await ctx2.use(JsonlSessionPersistence, {
       root: join(root, 'does-not-exist-yet'),
       compression: 'none',
     })
@@ -2698,7 +2860,7 @@ describe('JsonlSessionPersistence: edge cases', () => {
     const filePath = join(root, 'not-a-dir')
     await writeFile(filePath, 'x')
     const ctx2 = new Context()
-    await expect(ctx2.plugin(JsonlSessionPersistence, { root: filePath, compression: 'none' })).rejects.toThrow(/ENOTDIR/)
+    await expect(ctx2.use(JsonlSessionPersistence, { root: filePath, compression: 'none' })).rejects.toThrow(/ENOTDIR/)
     await ctx2.fiber.dispose()
   })
 
@@ -2737,19 +2899,154 @@ describe('JsonlSessionPersistence: edge cases', () => {
     ])).rejects.toThrow(/on a closed handle/)
     // Reload the backend so the shared afterEach dispose stays valid.
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
 
   it('accepts well-formed JSON values (null, booleans, nested arrays/objects)', async () => {
     const m = meta('json-ok')
-    const events = [{ type: 'user/message', seq: SessionSeq(0), time: 1, data: {
-      id: MessageId('json-ok'),
-      role: 'user',
-      content: [{ type: 'text', text: 'x' }],
-      source: { kind: 'user' },
+    const data = {
+      id: brandString<MessageId>('json-ok'),
+      role: 'user' as const,
+      content: [{ type: 'text' as const, text: 'x' }],
+      source: { kind: 'user' as const },
       extra: { a: null, b: true, c: [1, 2, { d: 'nested' }] },
-    }, surfaceOp: 'append' }] as unknown as SessionEvent[]
+    }
+    const events: SessionEvent[] = [{ type: 'user/message', seq: SessionSeq(0), time: 1, data, surfaceOp: 'append' }]
     await writeLog(ctx.sessionPersistence, m, events)
     expect((await readAll(ctx.sessionPersistence, m.id)).events).toEqual(events)
+  })
+})
+
+describe('JsonlSessionPersistence listing concurrency', () => {
+  let listingRoot: string
+  let listingCtx: Context
+
+  beforeEach(async () => {
+    listingRoot = await mkdtemp(join(tmpdir(), 'dsh-jsonl-listing-'))
+    listingCtx = new Context()
+    await listingCtx.use(JsonlSessionPersistence, { root: listingRoot, compression: 'none', listConcurrency: 2 })
+  })
+
+  afterEach(async () => {
+    listingProbe.active = false
+    listingProbe.delayMs = 0
+    listingProbe.inFlight = 0
+    listingProbe.maxInFlight = 0
+    listingProbe.paths.length = 0
+    listingProbe.failures.clear()
+    listingProbe.beforeRead = undefined
+    await listingCtx.fiber.dispose()
+    await rm(listingRoot, { recursive: true, force: true })
+  })
+
+  /** Persist one-turn Sessions under one cwd. */
+  async function seed(cwd: string, ids: readonly string[]): Promise<void> {
+    for (const id of ids) await writeLog(listingCtx.sessionPersistence, meta(id, cwd), oneTurnLog())
+  }
+
+  /** Directory entries in the order the backend's listing reads them. */
+  async function directoriesOf(dir: string): Promise<string[]> {
+    return (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => join(dir, entry.name))
+  }
+
+  it('validates listConcurrency as a positive integer that defaults to 3', () => {
+    expect(JsonlSessionPersistence.Config({ root: listingRoot }).listConcurrency).toBe(3)
+    expect(JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 1 }).listConcurrency).toBe(1)
+    expect(() => JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 0 })).toThrow()
+    expect(() => JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 1.5 })).toThrow()
+  })
+
+  it('bounds directory and stat reads across concurrent listings of one backend', async () => {
+    await seed('/work-a', ['bound-a1', 'bound-a2', 'bound-a3'])
+    await seed('/work-b', ['bound-b1', 'bound-b2', 'bound-b3'])
+    const expected = ['bound-a1', 'bound-a2', 'bound-a3', 'bound-b1', 'bound-b2', 'bound-b3']
+    expect((await listingCtx.sessionPersistence.list()).map(s => s.header.id).sort()).toEqual(expected)
+
+    listingProbe.delayMs = 5
+    listingProbe.active = true
+    const listings = await Promise.all([
+      listingCtx.sessionPersistence.list(),
+      listingCtx.sessionPersistence.list(),
+    ])
+    listingProbe.active = false
+
+    expect(listingProbe.maxInFlight).toBe(2)
+    for (const listing of listings) expect(listing.map(s => s.header.id).sort()).toEqual(expected)
+  })
+
+  it('reads the root, each project, and each Session directory once in a cold listing', async () => {
+    await seed('/work-a', ['once-a1', 'once-a2'])
+    await seed('/work-b', ['once-b1'])
+    const projects = await directoriesOf(listingRoot)
+    const sessions = (await Promise.all(projects.map(directoriesOf))).flat()
+    const directories = [listingRoot, ...projects, ...sessions]
+    const cold = new Context()
+    try {
+      await cold.use(JsonlSessionPersistence, { root: listingRoot, compression: 'none', listConcurrency: 2 })
+      listingProbe.active = true
+      expect((await cold.sessionPersistence.list()).map(s => s.header.id).sort()).toEqual(['once-a1', 'once-a2', 'once-b1'])
+      listingProbe.active = false
+    } finally {
+      await cold.fiber.dispose()
+    }
+    expect(listingProbe.paths.filter(path => directories.includes(path)).sort()).toEqual([...directories].sort())
+  })
+
+  it('reports the failure a sequential traversal would reach first', async () => {
+    await seed('/work-a', ['order-a1', 'order-a2'])
+    await seed('/work-b', ['order-b1', 'order-b2'])
+    await listingCtx.sessionPersistence.list()
+    const [earlierProject, laterProject] = await directoriesOf(listingRoot) as [string, string]
+    const [earlierSession, laterSession] = await directoriesOf(earlierProject) as [string, string]
+    const projectFailure = Object.assign(new Error('later project denied'), { code: 'EACCES' })
+    const laterSessionFailure = Object.assign(new Error('later session denied'), { code: 'EACCES' })
+    const earlierSessionFailure = Object.assign(new Error('earlier session denied'), { code: 'EACCES' })
+    listingProbe.active = true
+
+    listingProbe.failures.set(laterProject, projectFailure)
+    await expect(listingCtx.sessionPersistence.list()).rejects.toBe(projectFailure)
+    listingProbe.failures.set(laterSession, laterSessionFailure)
+    await expect(listingCtx.sessionPersistence.list()).rejects.toBe(laterSessionFailure)
+    listingProbe.failures.set(earlierSession, earlierSessionFailure)
+    await expect(listingCtx.sessionPersistence.list()).rejects.toBe(earlierSessionFailure)
+  })
+
+  it('skips durable-mkdir staging directories under the root during listing and lookup', async () => {
+    await seed('/work-a', ['staging-kept'])
+    const staging = join(listingRoot, `${DURABLE_MKDIR_STAGING_PREFIX}cMduhM`)
+    await mkdir(staging)
+    const cold = new Context()
+    try {
+      await cold.use(JsonlSessionPersistence, { root: listingRoot, compression: 'none', listConcurrency: 2 })
+      listingProbe.beforeRead = async (path) => {
+        if (path === staging) await rm(staging, { recursive: true, force: true })
+      }
+      listingProbe.active = true
+      expect((await cold.sessionPersistence.list()).map(s => s.header.id)).toEqual(['staging-kept'])
+      expect(await cold.sessionPersistence.stat(brandString<SessionId>('absent'))).toBeUndefined()
+      listingProbe.active = false
+    } finally {
+      await cold.fiber.dispose()
+    }
+    expect(listingProbe.paths).not.toContain(staging)
+  })
+
+  it('ignores a project directory that vanishes between root discovery and project scan', async () => {
+    await seed('/work-a', ['vanish-kept'])
+    await seed('/work-b', ['vanish-gone'])
+    const vanishedProject = projectDir(listingRoot, '/work-b')
+    const cold = new Context()
+    try {
+      await cold.use(JsonlSessionPersistence, { root: listingRoot, compression: 'none', listConcurrency: 2 })
+      listingProbe.beforeRead = async (path) => {
+        if (path === vanishedProject) await rm(vanishedProject, { recursive: true, force: true })
+      }
+      listingProbe.active = true
+      expect((await cold.sessionPersistence.list()).map(s => s.header.id)).toEqual(['vanish-kept'])
+      listingProbe.active = false
+    } finally {
+      await cold.fiber.dispose()
+    }
+    expect(listingProbe.paths).toContain(vanishedProject)
   })
 })

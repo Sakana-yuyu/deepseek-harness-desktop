@@ -25,6 +25,7 @@ import {
   translationPairSourcePredicate,
 } from './translation-pairing.ts'
 import { githubSlug } from './verify-md-links.ts'
+import { resolveLocal } from './verify-package-dependencies.ts'
 
 const root = resolve(import.meta.dirname, '..')
 const PATHS = translationPairPaths('docs/config-catalog.md')
@@ -61,7 +62,7 @@ interface TypeRef {
 interface Paste {
   /** Full source text: leading JSDoc (when present) through the closing token. */
   text: string
-  /** Source pointer `packages/…/file.ts:line` of the declaration. */
+  /** Repository-relative source file of the declaration. */
   source: string
 }
 
@@ -71,7 +72,7 @@ export interface CatalogEntry {
   pkg: string
   /** Repo-relative package dir, e.g. `packages/core/agent-loop`. */
   dir: string
-  /** Repo-relative entry file, `<dir>/src/index.ts`. */
+  /** Repo-relative entry file that `./src/index.js` resolves to from `<dir>`, such as `<dir>/src/index.ts`. */
   entry: string
   kind: Kind
   /** Service keys the plugin `inject`s (empty when none declared). */
@@ -293,7 +294,9 @@ function schemaAlias(world: World, ctx: FileCtx, name: string): { ctx: FileCtx; 
   if (imported === undefined || imported.typeOnly || imported.imported === '*' || imported.imported === 'default') {
     throw new Error(`schema alias '${name}' must name a const or named value import`)
   }
-  const target = loadWorkspaceSource(world, ctx, imported.specifier)
+  const target = imported.specifier.startsWith('.') && imported.specifier.endsWith('.ts')
+    ? loadRelative(world, ctx, imported.specifier)
+    : loadWorkspaceSource(world, ctx, imported.specifier)
   const expr = schemaConst(target, imported.imported, true)
   if (expr === null) throw new Error(`schema import '${imported.specifier}' has no exported const '${imported.imported}'`)
   return { ctx: target, expr }
@@ -497,12 +500,68 @@ function unwrapExpr(expr: ts.Expression): ts.Expression {
   return e
 }
 
+/** Resolve object fields and ordered spreads through local or imported const aliases. */
+function schemaObjectFields(
+  world: World, ctx: FileCtx, expression: ts.Expression, where: string, violations: string[], aliases: Set<string>,
+): Map<string, { ctx: FileCtx; value?: ts.Expression }> {
+  const expr = unwrapExpr(expression)
+  if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'dict' && ts.isIdentifier(expr.expression)) {
+    const name = expr.expression.text
+    const identity = `${ctx.abs}#${name}`
+    if (aliases.has(identity)) {
+      violations.push(`${where}: cyclic schema alias '${name}' in ${ctx.rel}.`)
+      return new Map()
+    }
+    try {
+      const target = schemaAlias(world, ctx, name)
+      const object = unwrapExpr(target.expr)
+      if (!ts.isCallExpression(object) || !ts.isPropertyAccessExpression(object.expression)
+        || object.expression.name.text !== 'object' || !object.arguments[0]) {
+        throw new Error(`schema spread '${expr.getText(ctx.sf)}' must refer directly to an object schema`)
+      }
+      return schemaObjectFields(world, target.ctx, object.arguments[0], where, violations, new Set([...aliases, identity]))
+    } catch (error) {
+      violations.push(`${where}: ${error instanceof Error ? error.message : String(error)}.`)
+      return new Map()
+    }
+  }
+  if (ts.isIdentifier(expr)) {
+    const identity = `${ctx.abs}#${expr.text}`
+    if (aliases.has(identity)) {
+      violations.push(`${where}: cyclic schema object alias '${expr.text}'.`)
+      return new Map()
+    }
+    try {
+      const target = schemaAlias(world, ctx, expr.text)
+      return schemaObjectFields(world, target.ctx, target.expr, where, violations, new Set([...aliases, identity]))
+    } catch (error) {
+      violations.push(`${where}: object schema fields: ${error instanceof Error ? error.message : String(error)}.`)
+      return new Map()
+    }
+  }
+  const fields = new Map<string, { ctx: FileCtx; value?: ts.Expression }>()
+  if (!ts.isObjectLiteralExpression(expr)) {
+    violations.push(`${where}: schema object fields must be an object literal or const alias.`)
+    return fields
+  }
+  for (const property of expr.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      for (const [key, value] of schemaObjectFields(world, ctx, property.expression, where, violations, aliases)) fields.set(key, value)
+    } else if ((ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property))
+      && !ts.isComputedPropertyName(property.name)) {
+      const key = ts.isStringLiteral(property.name) ? property.name.text : property.name.getText(ctx.sf)
+      fields.set(key, { ctx, ...ts.isPropertyAssignment(property) ? { value: property.initializer } : {} })
+    } else violations.push(`${where}: schema object property '${property.getText(ctx.sf)}' is not a plain key.`)
+  }
+  return fields
+}
+
 /**
  * Statically walk a schemastery schema expression to its key paths plus the
  * packages whose schemas an intersect composes. A key path is the top-level
  * key or a nested path through object/array compositions (`agents[].id`).
  * Handles object/union calls, chained refinements, named const schema imports
- * through public workspace source paths, and `z.intersect([X.Config, …])`; errors on
+ * through public workspace source paths, object-schema dict spreads, and `z.intersect([X.Config, …])`; errors on
  * anything else, so a schema the walk cannot see fails the gate instead of
  * silently thinning it. Nested values that are neither `object` nor `array`
  * compositions (primitives, unions, dynamic-key dicts) contribute no paths.
@@ -519,25 +578,23 @@ function walkSchemaExpr(
   const composes: string[] = []
   // Nested paths under one object property's VALUE expression: recurse through
   // chained refinements toward the base call, descending into object/array.
-  const collectValuePaths = (value: ts.Expression, base: string): void => {
+  const collectValuePaths = (value: ts.Expression, base: string, valueCtx = ctx): void => {
     const call = unwrapExpr(value)
     if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) return
     const method = call.expression.name.text
-    if (method === 'object' && call.arguments[0] && ts.isObjectLiteralExpression(call.arguments[0])) {
-      for (const prop of call.arguments[0].properties) {
-        if (!ts.isPropertyAssignment(prop)) continue
-        const key = ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText(ctx.sf)
+    if (method === 'object' && call.arguments[0]) {
+      for (const [key, field] of schemaObjectFields(world, valueCtx, call.arguments[0], where, violations, aliases)) {
         keys.push(`${base}.${key}`)
-        collectValuePaths(prop.initializer, `${base}.${key}`)
+        if (field.value) collectValuePaths(field.value, `${base}.${key}`, field.ctx)
       }
       return
     }
     if (method === 'array' && call.arguments[0]) {
-      collectValuePaths(call.arguments[0], `${base}[]`)
+      collectValuePaths(call.arguments[0], `${base}[]`, valueCtx)
       return
     }
     const inner = unwrapExpr(call.expression.expression)
-    if (ts.isCallExpression(inner)) collectValuePaths(inner, base)
+    if (ts.isCallExpression(inner)) collectValuePaths(inner, base, valueCtx)
   }
   const visit = (e: ts.Expression): void => {
     const call = unwrapExpr(e)
@@ -562,15 +619,10 @@ function walkSchemaExpr(
       return
     }
     const method = call.expression.name.text
-    if (method === 'object' && call.arguments[0] && ts.isObjectLiteralExpression(call.arguments[0])) {
-      for (const prop of call.arguments[0].properties) {
-        if (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop)) {
-          const key = ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText(ctx.sf)
-          keys.push(key)
-          if (ts.isPropertyAssignment(prop)) collectValuePaths(prop.initializer, key)
-        } else {
-          violations.push(`${where}: schema object property '${prop.getText(ctx.sf)}' is not a plain key.`)
-        }
+    if (method === 'object' && call.arguments[0]) {
+      for (const [key, field] of schemaObjectFields(world, ctx, call.arguments[0], where, violations, aliases)) {
+        keys.push(key)
+        if (field.value) collectValuePaths(field.value, key, field.ctx)
       }
       return
     }
@@ -711,12 +763,18 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
   const world: World = { scanRoot, cache, pkgDirByName, pkgExportsByName }
 
   for (const { dir, pkg } of manifests) {
-    const entryRel = `${dir}/src/index.ts`
+    // The entry is the source of the built `lib/index.js`, resolved like a local `./src/index.js` import.
+    const entryPath = resolveLocal(resolve(scanRoot, dir, 'package.json'), './src/index.js')
+    if (entryPath === undefined) {
+      violations.push(`${pkg}: entry ${dir}/src/index.js has no source module.`)
+      continue
+    }
+    const entryRel = relative(scanRoot, entryPath).split(sep).join('/')
     let ctx: FileCtx
     try {
-      ctx = loadFile(resolve(scanRoot, entryRel), entryRel, cache)
+      ctx = loadFile(entryPath, entryRel, cache)
     } catch {
-      // A package without src/index.ts cannot be classified — that is the
+      // A package without a readable entry cannot be classified — that is the
       // violation itself; nothing else in this loop body can run without it.
       violations.push(`${pkg}: entry ${entryRel} is missing or unreadable.`)
       continue
@@ -813,7 +871,7 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
         continue
       }
       pastedDeclByName.set(name, declKey)
-      pastes.push({ text: pasteText(resolved.ctx, resolved.decl), source: declKey })
+      pastes.push({ text: pasteText(resolved.ctx, resolved.decl), source: resolved.ctx.rel })
       checkMemberDocs(resolved.ctx, resolved.decl, violations)
       const names = new Set<string>()
       collectTypeNames(resolved.decl, names)
@@ -858,7 +916,7 @@ export function collectConfigCatalog(scanRoot: string = root): CatalogEntry[] {
     }
     const allKeys = foldComposed(entry)
     const mainPaste = entry.pastes?.[0]
-    const mainFile = mainPaste?.source.split(':')[0]
+    const mainFile = mainPaste?.source
     const mainCtx = mainFile !== undefined ? cache.get(resolve(scanRoot, mainFile)) : undefined
     const mainDecl = mainCtx && entry.configTypeName !== undefined ? findTypeDecl(mainCtx, entry.configTypeName) : null
     if (!mainCtx || !mainDecl) {
@@ -920,7 +978,7 @@ const TEXT: Record<Locale, {
     ],
     seam: [
       '## Seam packages (not directly loadable)',
-      'Abstract service classes — a deployment loads a concrete implementation package instead ([capability seams](../.agents/notes/implemented/architecture/2026-06-13-capability-seams.md)).',
+      'Abstract service classes — a deployment loads a concrete implementation package instead ([capability seams](glossary.md#capability-seam)).',
     ],
     library: [
       '## Library packages (no plugin entry)',
@@ -945,7 +1003,7 @@ const TEXT: Record<Locale, {
     ],
     seam: [
       '## Seam 包（不可直接加载）',
-      '抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](../.agents/notes/implemented/architecture/2026-06-13-capability-seams.md)）。',
+      '抽象服务类——部署时应改为加载具体的实现包（参见[能力 seam](glossary.zh.md#capability-seam)）。',
     ],
     library: [
       '## 库包（无插件入口）',
@@ -958,8 +1016,8 @@ function codeList(values: readonly string[]): string {
   return values.map(value => `\`${value}\``).join(' · ')
 }
 
-function sourceLink(source: string): string {
-  return `[\`${source}\`](../${source.split(':')[0]})`
+function sourceLink(file: string): string {
+  return `[\`${file}\`](../${file})`
 }
 
 /** Render one configurable plugin as a generated region shared by both languages. */

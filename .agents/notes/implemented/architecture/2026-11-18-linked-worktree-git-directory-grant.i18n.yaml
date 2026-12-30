@@ -1,0 +1,19 @@
+# Bilingual-pair consistency record for 2026-11-18-linked-worktree-git-directory-grant.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-11-18-linked-worktree-git-directory-grant.md
+/agent-note-linked-worktrees-get-a-validated-grant-of-the-repository-git-directory:
+  en: 1d8614c24434ab6e
+  zh: a635c9c615796ea0
+/agent-note-linked-worktrees-get-a-validated-grant-of-the-repository-git-directory/problem:
+  en: 399aee8ec0660283
+  zh: 01aaa08aa832c88c
+/agent-note-linked-worktrees-get-a-validated-grant-of-the-repository-git-directory/decision:
+  en: 2b2ca5a775bae2a4
+  zh: af6d45549e434672
+/agent-note-linked-worktrees-get-a-validated-grant-of-the-repository-git-directory/alternatives-considered:
+  en: b1341fb5295008d9
+  zh: 3d282903adf2d14a
+/agent-note-linked-worktrees-get-a-validated-grant-of-the-repository-git-directory/consequences:
+  en: dfb5b9f40c7e5253
+  zh: 876a9a69441e5306

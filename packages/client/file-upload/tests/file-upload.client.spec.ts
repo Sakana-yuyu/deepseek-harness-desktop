@@ -217,7 +217,7 @@ describe('file upload service', () => {
       Promise.resolve(new Response('accepted', { status: 202 })))
     ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = { fetch }
     const ctx = new Context()
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
     const blob = new Blob(['opaque'])
     const signal = new AbortController().signal
@@ -240,7 +240,7 @@ describe('file upload service', () => {
     const fetch = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })))
     ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = { fetch }
     const ctx = new Context()
-    const fiber = ctx.plugin({ apply })
+    const fiber = ctx.use({ apply })
     await fiber
     const body = new Blob()
     await (ctx.fileUpload as FileUploadRuntime).post({ path: 'api/session/uploadFileBinary', body })
@@ -253,7 +253,7 @@ describe('file upload service', () => {
   it('fails loud when a served browser has no Worker implementation', async () => {
     vi.stubGlobal('Worker', undefined)
     const ctx = new Context()
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
     await expect((ctx.fileUpload as FileUploadRuntime).post({ path: 'upload', body: new Blob() }))
       .rejects.toThrow('background upload requires Web Worker support')
@@ -274,7 +274,7 @@ describe('file upload service', () => {
     vi.stubGlobal('Worker', FakeWorker)
     vi.stubGlobal('document', { baseURI: 'https://harness.test/mount/' })
     const ctx = new Context()
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
     const progress = vi.fn()
     const blob = new Blob(['bytes'])
@@ -313,7 +313,7 @@ describe('file upload service', () => {
     vi.stubGlobal('Worker', FakeWorker)
     vi.stubGlobal('document', { baseURI: 'https://harness.test/mount/' })
     const ctx = new Context()
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
     const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.close() } })
     const pending = (ctx.fileUpload as FileUploadRuntime).post({ path: 'stream', body: stream })
@@ -339,7 +339,7 @@ describe('file upload service', () => {
     vi.stubGlobal('Worker', FakeWorker)
     vi.stubGlobal('document', { baseURI: 'https://harness.test/mount/' })
     const ctx = new Context()
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
 
     const reported = (ctx.fileUpload as FileUploadRuntime).post({ path: 'upload', body: new Blob() })
@@ -384,7 +384,7 @@ describe('Session-addressed file upload', () => {
       },
     }))
     ctx.provide('remote', { fileUploads: { upload: remote } } as never)
-    const fiber = ctx.plugin(FileUploadRuntime)
+    const fiber = ctx.use(FileUploadRuntime)
     await fiber
     return { ctx, fiber, remote, service: ctx.fileUpload }
   }
@@ -491,5 +491,54 @@ describe('Session-addressed file upload', () => {
       },
     })
     await failed.fiber.dispose()
+  })
+
+  it('uploads an image with its media type and parses the stored image', async () => {
+    const image = {
+      attachmentId: 'image-1', mediaType: 'image/png', bytes: 4, width: 2, height: 2,
+      name: 'shot.png', originalDimensions: { width: 4, height: 4 },
+    }
+    const fetch = vi.fn(() => Promise.resolve(new Response(JSON.stringify({
+      ok: true, value: { receiptId: 'receipt-2', image },
+    }), { status: 200 })))
+    ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = { fetch }
+    const { fiber, service } = await scopedService()
+    const file = new Blob(['data'], { type: 'image/png' })
+    await expect(service.uploadImage(SESSION_ID, file, 'image/png', 'shot.png')).resolves.toEqual({
+      ok: true, value: { receiptId: 'receipt-2', image },
+    })
+    expect(fetch).toHaveBeenCalledWith(
+      'api/session/uploadFileBinary?sessionId=s1&mediaType=image%2Fpng&name=shot.png',
+      expect.objectContaining({ method: 'POST', body: file }),
+    )
+    await fiber.dispose()
+
+    const plain = { attachmentId: 'image-2', mediaType: 'image/webp', bytes: 1, width: 1, height: 1 }
+    ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = {
+      fetch: () => Promise.resolve(new Response(JSON.stringify({
+        ok: true, value: { receiptId: 'receipt-4', image: plain },
+      }), { status: 200 })),
+    }
+    const unnamed = await scopedService()
+    await expect(unnamed.service.uploadImage(SESSION_ID, file, 'image/webp')).resolves.toEqual({
+      ok: true, value: { receiptId: 'receipt-4', image: plain },
+    })
+    await unnamed.fiber.dispose()
+
+    for (const malformed of [
+      null,
+      { receiptId: 'receipt-3', image: { ...image, mediaType: 'image/bmp' } },
+      { receiptId: 'receipt-3', image: { ...image, width: -1 } },
+      { receiptId: 'receipt-3', image: { ...image, name: 3 } },
+      { receiptId: 'receipt-3', image: { ...image, originalDimensions: { width: 1 } } },
+    ]) {
+      ;(globalThis as UploadGlobal).__DSH_FILE_UPLOAD__ = {
+        fetch: () => Promise.resolve(new Response(JSON.stringify({ ok: true, value: malformed }), { status: 200 })),
+      }
+      const rejected = await scopedService()
+      await expect(rejected.service.uploadImage(SESSION_ID, file, 'image/png'))
+        .rejects.toThrow('file upload transport returned an invalid image receipt')
+      await rejected.fiber.dispose()
+    }
   })
 })

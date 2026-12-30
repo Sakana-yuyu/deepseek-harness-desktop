@@ -25,9 +25,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import BrowserUse from '@deepseek-ai/dsh-browser-use'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mountSessionMcp } from '../src/mcp.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const FIXTURE = fileURLToPath(new URL('./mcp-fixture.mjs', import.meta.url))
 const TOOL = 'mcp__browser-fixture__visit'
@@ -45,14 +46,23 @@ async function load(): Promise<{ ctx: Context; root: string }> {
   roots.push(root)
   const ctx = new Context()
   contexts.push(ctx)
-  await mountAgentLoopTestDependencies(ctx)
+  await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
   await mountAgentLoopTestHarness(ctx)
-  await ctx.plugin(BrowserUse)
+  await ctx.use(BrowserUse)
   return { ctx, root }
 }
 
 const toolNames = (ctx: Context, agent?: Agent): string[] =>
-  ctx.tools.schemas(agent).map(schema => schema.name)
+  ctx.tools.getAll(agent).map(schema => schema.name)
+
+it('rejects a missing working-directory provider before mounting browser resources', () => {
+  const ctx = new Context()
+  contexts.push(ctx)
+  expect(() => { mountSessionMcp(ctx, {
+    name: 'browser-fixture', exclusive: false, command: process.execPath, args: [FIXTURE],
+  }) }).toThrow('browser-fixture: browser MCP requires a working-directory provider')
+  expect(ctx.get('browserUse')).toBeUndefined()
+})
 
 it('reproduces the second-Agent failure a profile install causes', async () => {
   const { ctx, root } = await load()
@@ -62,21 +72,21 @@ it('reproduces the second-Agent failure a profile install causes', async () => {
   const profileScope = await import('@deepseek-ai/dsh-scope')
   const profileMcpClient = await import('@deepseek-ai/dsh-mcp-client')
   ctx.on('agent/created', async ({ agent }) => {
-    await profileScope.createScope(ctx, agent).ctx.plugin(profileMcpClient, profileMcpClient.Config({
+    await profileScope.createScope(ctx, agent).ctx.use(profileMcpClient, profileMcpClient.Config({
       transport: 'stdio', serverName: 'browser-fixture', command: process.execPath, args: [FIXTURE, root],
       failOnStartupError: true, reconnect: { enabled: false },
     }))
   }, { prepend: true })
 
-  await ctx.agents.create({ sessionId: SessionId('first'), meta: { cwd: root } })
+  await ctx.agents.create({ sessionId: brandString<SessionId>('first'), meta: { cwd: root } })
   expect(toolNames(ctx)).toContain(TOOL)
-  await expect(ctx.agents.create({ sessionId: SessionId('second'), meta: { cwd: root } }))
+  await expect(ctx.agents.create({ sessionId: brandString<SessionId>('second'), meta: { cwd: root } }))
     .rejects.toThrow('mcp-client(browser-fixture): initial connection or tool synchronization failed')
 })
 
 it('keeps every Agent browser tool in that Agent scope under the shipped layout', async () => {
   const { ctx, root } = await load()
-  await ctx.plugin({
+  await ctx.use({
     inject: ['browserUse', 'agents', 'tools', 'systemPrompt'],
     apply(provider: Context) {
       mountSessionMcp(provider, {
@@ -85,8 +95,8 @@ it('keeps every Agent browser tool in that Agent scope under the shipped layout'
     },
   })
 
-  const first = await ctx.agents.create({ sessionId: SessionId('first'), meta: { cwd: root } })
-  const second = await ctx.agents.create({ sessionId: SessionId('second'), meta: { cwd: root } })
+  const first = await ctx.agents.create({ sessionId: brandString<SessionId>('first'), meta: { cwd: root } })
+  const second = await ctx.agents.create({ sessionId: brandString<SessionId>('second'), meta: { cwd: root } })
   expect(toolNames(ctx)).toEqual([])
   for (const agent of [first.agent, second.agent]) {
     expect(toolNames(ctx, agent)).toContain(TOOL)

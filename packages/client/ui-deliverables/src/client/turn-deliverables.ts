@@ -1,13 +1,15 @@
 /**
  * Turn-scoped produced-file Definition and readers. Client-only and
- * model-free: produced paths come from successful first-party mutation calls,
- * changed files from the Host's recorded git summary, and deliveries from
- * `present`; never from presentation data or the closing prose.
+ * model-free: produced paths come from successful first-party mutation calls and
+ * their recorded file targets, changed files from the Host's recorded git
+ * summary, and deliveries from `present`; never from presentation data or
+ * the closing prose.
  */
-import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
+import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/types'
 import type { TurnTailOwnerProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ConversationNodeDefinition } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { PresentedFile } from '@deepseek-ai/dsh-tool-present/types'
 import { isChangesEvent } from '../changes.ts'
 import { basename, isPresentedData, isPresentedFile } from '../presented.ts'
@@ -19,8 +21,8 @@ export interface PresentedPath extends PresentedFile {
 }
 
 interface ProducedPath {
-  readonly seq: number
   readonly path: string
+  readonly argumentPath?: string
 }
 
 /** The latest `workspace/changes` announcement of one Turn; the Host serves its summary by this sequence. */
@@ -114,6 +116,13 @@ function pathValue(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value : null
 }
 
+/** Resolve a settled mutation from recorded metadata, retaining legacy argument paths. */
+function mutationResultPath(argumentPath: string, meta: unknown): string | null {
+  if (!isRecord(meta) || !Object.hasOwn(meta, 'path')) return argumentPath
+  if (typeof meta.path === 'string' && isAbsoluteWorkspacePath(meta.path)) return meta.path
+  return isAbsoluteWorkspacePath(argumentPath) ? argumentPath : null
+}
+
 /** Narrow parsed JSON to an argument object. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -122,8 +131,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Files produced by one Turn data value.
  *
- * The source is the arguments of successful `write`, `edit`, and mutating
- * `str_replace_editor` calls, not the closing prose: a produced file must be
+ * The source is successful `write`, `edit`, and mutating `str_replace_editor`
+ * calls and their recorded absolute targets; legacy results use arguments. A produced file must be
  * listed whether or not the model remembered to name it. Reads, unsupported
  * tools, malformed calls, and failed results contribute nothing. Paths keep
  * first-seen order and appear once, so a file written and then edited in the
@@ -131,20 +140,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * The Conversation Location index owns turn membership before this function
  * runs, so paths cannot spill across turns and this derivation does not infer
- * boundaries from neighboring presentation Nodes.
+ * boundaries from neighboring presentation Nodes. Mutations settled after the
+ * closing reply are included, matching {@link presentedForClosing}.
  * @param data - engine-published Deliverables data for one Turn.
- * @param seq - closing Assistant seq; later Tool settlements are excluded.
  * @returns Produced paths in first-seen order; empty when the turn wrote nothing.
  */
 export function producedForClosing(
   data: Readonly<DeliverablesTurnData> | undefined,
-  seq = Number.POSITIVE_INFINITY,
 ): readonly string[] {
   if (data === undefined) return []
   const paths: string[] = []
   const seen = new Set<string>()
   for (const produced of data.produced) {
-    if (produced.seq > seq || seen.has(produced.path)) continue
+    if (seen.has(produced.path)) continue
     seen.add(produced.path)
     paths.push(produced.path)
   }
@@ -157,7 +165,7 @@ export function producedForClosing(
  * @returns Produced paths as the component's match, or null to decline before mount.
  */
 export function selectProducedFiles(owner: TurnTailOwnerProps): readonly string[] | null {
-  const paths = producedForClosing(owner.turn.data.get('deliverables'), owner.seq)
+  const paths = producedForClosing(owner.turn.data.get('deliverables'))
   return paths.length === 0 ? null : paths
 }
 
@@ -202,10 +210,17 @@ export const deliverablesDefinition: ConversationNodeDefinition<DeliverablesStat
     if (match.event.type !== 'tool/result') return context.state
     if (match.event.data.message.isError === true) return context.state
     const callId = String(match.event.data.message.source.callId)
-    const path = context.state.calls.get(callId)
-    return path === null || path === undefined
+    const argumentPath = context.state.calls.get(callId)
+    if (argumentPath === null || argumentPath === undefined) return context.state
+    const path = mutationResultPath(argumentPath, match.event.data.meta)
+    return path === null
       ? context.state
-      : { ...context.state, produced: [...context.state.produced, { seq: match.event.seq, path }] }
+      : {
+        ...context.state,
+        produced: [...context.state.produced, {
+          path, ...path === argumentPath ? {} : { argumentPath },
+        }],
+      }
   },
   buildLocationData: (context, scope, previous) => {
     if (scope !== 'turn' || context.state === undefined) return null
@@ -238,15 +253,14 @@ export function changesForClosing(owner: TurnTailOwnerProps): ChangesTurnData | 
 }
 
 /**
- * Select the latest declaration of each path before the closing reply.
- * @param owner - closing turn and sequence.
+ * Select the latest declaration of each path in the closing turn, including
+ * declarations recorded after the closing reply.
+ * @param owner - closing turn.
  * @returns replayable deliveries in first-seen path order.
  */
 export function presentedForClosing(owner: TurnTailOwnerProps): PresentedPath[] {
   const files = new Map<string, PresentedPath>()
-  for (const file of owner.turn.data.get('deliverables')?.presented ?? []) {
-    if (file.seq < owner.seq) files.set(file.path, file)
-  }
+  for (const file of owner.turn.data.get('deliverables')?.presented ?? []) files.set(file.path, file)
   return [...files.values()]
 }
 
@@ -254,11 +268,13 @@ export { basename } from '../presented.ts'
 
 /**
  * Resolves inline-code references against one turn's produced or delivered
- * paths. Exact paths resolve directly; a basename resolves only when exactly
- * one supplied path has that basename. Ambiguous and unknown tokens stay inert.
+ * paths and explicit mutation arguments. A reference resolves only when every
+ * exact or basename match identifies one target. Ambiguous and unknown tokens stay inert.
  * @param paths - The turn's produced or delivered paths, already deduplicated.
  * @param openFile - The chat view's file opener.
  * @param label - Localizes the accessible open-label for a resolved path.
+ * @param operations - successful mutations whose literal arguments may name the same canonical targets.
+ * @param getFileTriggerProps - optional gesture bindings for the resolved original path.
  * @returns The resolver MarkdownText consumes; the full path rides `title`,
  * the same disambiguator the row's chips carry.
  */
@@ -266,18 +282,20 @@ export function producedFileMentions(
   paths: readonly string[],
   openFile: (path: string) => void,
   label: (path: string) => string,
+  operations: readonly Pick<ProducedPath, 'path' | 'argumentPath'>[] = [],
+  getFileTriggerProps?: (path: string) => NonNullable<ReturnType<MarkdownFileMentions['resolve']>>['contextMenuProps'],
 ): MarkdownFileMentions {
   return {
     resolve(value) {
-      const path = paths.includes(value) ? value : onlyPathWithBasename(paths, value)
+      const matches = new Set(paths.filter(path => path === value || basename(path) === value))
+      for (const operation of operations) {
+        if (operation.argumentPath === value) matches.add(operation.path)
+      }
+      const path = matches.size === 1 ? matches.values().next().value : undefined
       if (path === undefined) return undefined
-      return { open: () => { openFile(path) }, label: label(path), title: path }
+      const contextMenuProps = getFileTriggerProps?.(path)
+      return { open: () => { openFile(path) }, label: label(path), title: path,
+        ...(contextMenuProps === undefined ? {} : { contextMenuProps }) }
     },
   }
-}
-
-/** The single supplied path whose basename is exactly `value`, else undefined. */
-function onlyPathWithBasename(paths: readonly string[], value: string): string | undefined {
-  const matches = paths.filter(path => basename(path) === value)
-  return matches.length === 1 ? matches[0] : undefined
 }

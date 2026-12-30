@@ -7,12 +7,15 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   SessionTelemetryCoordinator,
   type SessionTelemetrySink,
   type SessionTelemetryRecord,
 } from '../src/index.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const FIXTURE_SECRET = 'sk-fixture1234567890'
 
@@ -27,8 +30,9 @@ class CollectingBackend implements SessionTelemetrySink {
 async function setup() {
   const backend = new CollectingBackend()
   const ctx = new Context()
-  await ctx.plugin(SessionStore)
-  const fiber = await ctx.plugin({
+  await ctx.use(SessionStore)
+  await ctx.use(MemorySessionDataService)
+  const fiber = await ctx.use({
     name: 'fake-telemetry',
     inject: ['sessions'],
     apply: (inner: Context) => void new SessionTelemetryCoordinator(inner, backend),
@@ -39,7 +43,7 @@ async function setup() {
 describe('session-telemetry/record waterfall', () => {
   it('passes records through unchanged when no listener is mounted', async () => {
     const { ctx, backend } = await setup()
-    const session = ctx.sessions.create(SessionId('w'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('w') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: `key ${FIXTURE_SECRET}` }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
@@ -53,7 +57,7 @@ describe('session-telemetry/record waterfall', () => {
       const record = next()
       return { ...record, body: { scrubbed: true } }
     })
-    const session = ctx.sessions.create(SessionId('rule'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('rule') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: FIXTURE_SECRET }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
@@ -68,7 +72,7 @@ describe('session-telemetry/record waterfall', () => {
   it('keeps the canonical log untouched by a mounted rule', async () => {
     const { ctx } = await setup()
     ctx.on('session-telemetry/record', (_record, next) => ({ ...next(), body: null }))
-    const session = ctx.sessions.create(SessionId('log'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('log') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: FIXTURE_SECRET }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
@@ -90,7 +94,7 @@ describe('session-telemetry/record waterfall', () => {
       const record = next()
       return { ...record, attributes: { ...record.attributes, inner: 1 } }
     })
-    const session = ctx.sessions.create(SessionId('stack'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('stack') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
@@ -106,7 +110,7 @@ describe('session-telemetry/record waterfall', () => {
       inner.called = true
       return next()
     })
-    const session = ctx.sessions.create(SessionId('veto'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('veto') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
@@ -119,7 +123,7 @@ describe('session-telemetry/record waterfall', () => {
     ctx.on('session-telemetry/record', () => {
       throw new Error('rule exploded')
     })
-    const session = ctx.sessions.create(SessionId('closed'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('closed') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })

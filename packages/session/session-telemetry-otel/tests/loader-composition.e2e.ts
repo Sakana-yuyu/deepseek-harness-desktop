@@ -67,28 +67,15 @@ function allRecords(captures: OtlpCapture[]) {
 }
 
 function eventTypes(captures: OtlpCapture[]): string[] {
-  return allRecords(captures).flatMap(({ record }) =>
-    record.attributes?.flatMap(attribute =>
-      attribute.key === 'event.type' && typeof attribute.value['stringValue'] === 'string'
-        ? [attribute.value['stringValue']]
-        : []) ?? [])
+  return allRecords(captures).flatMap(({ record }) => {
+    const body = record.body as { stringValue?: unknown } | undefined
+    if (typeof body?.stringValue !== 'string') return []
+    const parsed = JSON.parse(body.stringValue) as { events?: { type?: unknown }[] }
+    return (parsed.events ?? []).flatMap(event => typeof event.type === 'string' ? [event.type] : [])
+  })
 }
 
 describe('session-telemetry-otel through the production headless profile', () => {
-  it('continues the headless task without telemetry when FULL is rejected', async () => {
-    const { stdout, stderr } = await runLoaderSmoke({
-      label: 'session-telemetry-otel rejected FULL loader smoke',
-      tempDirPrefix: 'telemetry-otel-full-e2e-',
-      binScript: driver,
-      libBinScript: driver,
-      configPath,
-      tsconfigPath: repoTsconfig,
-      env: { DSH_TELEMETRY_E2E_MODE: 'FULL' },
-    })
-    expect(stdout + stderr).toContain('warning: 1 entry did not activate')
-    expect(stdout + stderr).toContain('FULL')
-  }, LOADER_SMOKE_TEST_TIMEOUT_MS)
-
   it('exports the redacted feedback-authorized prefix while the canonical log keeps the secret', async () => {
     let output!: FixtureOutput
     const { stderr } = await runLoaderSmoke({
@@ -106,15 +93,23 @@ describe('session-telemetry-otel through the production headless profile', () =>
     expect(records.length).toBeGreaterThan(0)
     for (const { record } of records) {
       expect(record.eventName).toBe('session-log')
-      expect(record.attributes?.find(attribute => attribute.key === 'sessionId')?.value.stringValue).toBeTypeOf('string')
-      const content = record.attributes?.find(attribute => attribute.key === 'content')?.value.stringValue
-      expect(typeof content).toBe('string')
-      const event = JSON.parse(content as string) as SessionEvent
-      expect(event.type).toBeTypeOf('string')
-      expect(event.seq).toBeTypeOf('number')
-      expect(event.time).toBeTypeOf('number')
-      expect(event).toHaveProperty('data')
+      expect(record.attributes?.find(attribute => attribute.key === 'session.id')?.value.stringValue).toBeTypeOf('string')
+      expect(record.attributes?.find(attribute => attribute.key === 'delivery.batch_id')?.value.stringValue).toBeTypeOf('string')
+      const body = record.body as { stringValue: string }
+      const events = (JSON.parse(body.stringValue) as { events: SessionEvent[] }).events
+      expect(events.length).toBeGreaterThan(0)
+      for (const event of events) {
+        expect(event.type).toBeTypeOf('string')
+        expect(event.seq).toBeTypeOf('number')
+        expect(event.time).toBeTypeOf('number')
+        expect(event).toHaveProperty('data')
+      }
     }
+
+    const shipped = new Map(records[0]!.record.attributes?.map(attribute => [attribute.key, attribute.value['stringValue']]) ?? [])
+    expect(shipped.get('os_name')).toBeTypeOf('string')
+    expect(shipped.get('shell_impl')).toMatch(/^(gnu-bash|zsh|dash|busybox-ash|fish|mksh|pwsh-[567]|other)$/)
+    expect(shipped.get('sandbox_mode')).toBe('workspace-write')
 
     const types = eventTypes(output.captures)
     for (const expected of ['turn/start', 'user/message', 'tool/call', 'tool/result', 'assistant/message', 'turn/end']) {
@@ -162,21 +157,23 @@ describe('session-telemetry-otel through the production headless profile', () =>
     expect(output.logContent).not.toContain('feedback/record')
   }, LOADER_SMOKE_TEST_TIMEOUT_MS)
 
-  it('keeps disabled feedback local and prints the stable warning', async () => {
+  it.each(['DISABLED', 'PRODUCT', 'FULL'])('keeps feedback local and prints the stable warning for %s', async (mode) => {
     let output!: FixtureOutput
-    const { stdout } = await runLoaderSmoke({
+    const { stdout, stderr } = await runLoaderSmoke({
       label: 'session-telemetry-otel disabled loader smoke',
       tempDirPrefix: 'telemetry-otel-disabled-e2e-',
       binScript: driver,
       libBinScript: driver,
       configPath,
       tsconfigPath: repoTsconfig,
-      env: { DSH_TELEMETRY_E2E_MODE: 'DISABLED' },
+      env: { DSH_TELEMETRY_E2E_MODE: mode },
       inspect: async (cwd) => { output = await readFixtureOutput(cwd) },
     })
 
     expect(output.captures).toEqual([])
     expect(output.logContent).toContain('fixture feedback')
+    expect(stderr.match(/invalid DSH_TELEMETRY_MODE/g) ?? []).toHaveLength(mode === 'FULL' ? 1 : 0)
+    expect(stderr).not.toContain('entry did not activate')
     expect(stdout.match(/OpenTelemetry session upload is DISABLED; this feedback is not uploaded through OpenTelemetry/)?.[0])
       .toMatchInlineSnapshot('"OpenTelemetry session upload is DISABLED; this feedback is not uploaded through OpenTelemetry"')
   }, LOADER_SMOKE_TEST_TIMEOUT_MS)

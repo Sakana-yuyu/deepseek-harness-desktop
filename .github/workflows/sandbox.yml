@@ -1,7 +1,5 @@
-# Sandbox CI: the keyless real-kernel confinement proofs, plus the darwin
-# unit-parity job (unit-darwin) that needs the matrix's macOS image. This
-# master-only reference stays outside the pull-request verdict; rationale lives in
-# .agents/notes/implemented/process/2026-07-21-serial-cross-platform-ci-reference.md.
+# Sandbox CI runs real-kernel confinement tests and the Darwin unit suite
+# outside the required pull-request checks.
 # A separate workflow from ci.yml because the axis is different — the e2e jobs
 # fan out over OS×runner (kernel capabilities), not node versions. The Landlock
 # launcher is built from native/system on each Landlock leg and installed
@@ -11,18 +9,25 @@ name: Sandbox
 on:
   push:
     branches: [master]
+  pull_request:
+    paths: ['.github/workflows/sandbox.yml']
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
 
 env:
+  # Resolved against RUNNER_TEMP by scripts/ci-results/results.mjs.
+  DSH_CI_RESULTS_DIR: ci-results
   # CI runs must never report to the production telemetry endpoint baked
   # into apps/cli/cordis.yml (AppCLIEntry disables the row when set).
   DSH_TELEMETRY_DISABLED: '1'
+  # Legacy TypeScript 6 compiler switch (docs/development.md#typescript-project-layout).
+  DSH_LEGACY_TYPESCRIPT_COMPILER: ${{ vars.DSH_LEGACY_TYPESCRIPT_COMPILER }}
 
 jobs:
   # Keyless real-kernel sandbox proofs (sandbox Agent Note § Testing): each ladder
@@ -50,14 +55,17 @@ jobs:
           # not enforce Landlock (the run-guard would turn the leg red) and
           # its macOS image is unverified, so those legs stay on GitHub's
           # images under every failover value — see
-          # .agents/notes/implemented/process/2026-09-09-blacksmith-failover-leg.md.
+          # .agents/notes/implemented/process/2026-07-26-ci-failover-runbook.md.
           - os: ubuntu-latest
             runner: bwrap
           - os: ubuntu-24.04
             runner: landlock
           - os: ubuntu-24.04-arm
             runner: landlock
+          # Seatbelt enforcement depends on the native kernel and system tools on each Mac image.
           - os: macos-latest
+            runner: seatbelt
+          - os: macos-15-intel
             runner: seatbelt
     name: sandbox e2e (${{ matrix.runner }}, ${{ matrix.os }})
     runs-on: >-
@@ -66,13 +74,15 @@ jobs:
           || matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7.0.1
         with:
-          node-version: 24
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v5.0.0
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
 
       - name: Install (immutable)
         run: pnpm install --frozen-lockfile
@@ -116,10 +126,12 @@ jobs:
 
       # Publish-path rehearsal, Landlock legs only. Build the launcher on its
       # native architecture, then install the local native and harness tarballs
-      # together so registry state cannot mask source/package drift.
+      # together so registry state cannot mask source/package drift. The build
+      # emits artifacts only: these standard runners lack the memory for the
+      # Host aggregate check, which ci.yml runs on the same push.
       - name: Build packages for the pack rehearsal
         if: matrix.runner == 'landlock'
-        run: pnpm run build:official
+        run: pnpm run build:artifacts --profile official --stage-dsh-docs
 
       - name: Packed-distribution e2e (pack → install → confine)
         if: matrix.runner == 'landlock'
@@ -133,29 +145,47 @@ jobs:
           [ "$status" -eq 0 ]
           echo "$out" | grep -qE 'Test Files[[:space:]]+1 passed \(1\)'
 
-  # The unit suite runs on ubuntu in ci.yml's Linux jobs; macos-latest is this
-  # workflow's only darwin runner, so the platform-dependent unit expectations
-  # (Seatbelt path canonicalization: /tmp IS /private/tmp — sandbox semantics,
-  # hence this workflow rather than ci-master.yml) take their darwin branch only
-  # here. A job of its own so the seatbelt e2e leg keeps the matrix budget. The
-  # budget below is a completion ceiling, not a latency target: the full suite
-  # takes 16 minutes on a fast macos-latest runner and was under half done at
-  # 20 on the slowest observed.
-  unit-darwin:
-    name: unit tests (darwin parity, macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v6
+      - &upload-results
+        name: Upload CI results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./.github/actions/ci-results
         with:
-          node-version: 24
+          job-index: ${{ strategy.job-index || 0 }}
+
+  # Keep the full unit suite independent of the shorter Seatbelt jobs.
+  # These limits bound completion time. The Intel estimate scales the
+  # Apple silicon limit by the runtime build and test ratio on these images.
+  unit-darwin:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            minutes: 60
+          - os: macos-15-intel
+            minutes: 150
+    name: unit tests (darwin parity, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v5.0.0
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
 
       - name: Install (immutable)
         run: pnpm install --frozen-lockfile
 
+      # Shared runners need the same per-test budget as the coverage jobs.
       - name: Unit tests (darwin parity)
-        run: pnpm run test
+        env:
+          DSH_COVERAGE_TEST_TIMEOUT_MS: '90000'
+        run: pnpm run check:ci:unit
+
+      - *upload-results

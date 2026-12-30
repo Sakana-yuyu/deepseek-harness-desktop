@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "API DeepSeek для веб-поиска и загрузки страниц",
+    "description": "Ищет в интернете через DeepSeek Search API и загружает основной текст веб-страниц через DeepSeek Fetch API."
+  }
+}

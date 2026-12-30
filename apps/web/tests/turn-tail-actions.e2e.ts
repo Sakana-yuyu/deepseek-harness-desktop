@@ -12,14 +12,15 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import type { Browser, Locator, Page } from 'playwright'
-import { chromium } from 'playwright'
-import { afterEach, describe, expect, it, onTestFailed, vi } from 'vitest'
+import { chromium, devices, webkit } from 'playwright'
+import { afterEach, describe, expect, it, onTestFailed, onTestFinished, vi } from 'vitest'
 import type { ReplayOverrideDoc } from '@deepseek-ai/dsh-llm-replay'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   acknowledgeReloadConnectionLoss, assertFixtureInventory, captureStableAria, compareOrRefreshGolden, fixtureUserPrompts,
-  launchWebScaffold, recordFixture, watchConsole, webSnapshotMode, type WebScaffold,
+  launchWebScaffold, recordFixture, seedSession, watchConsole, webSnapshotMode, type LaunchOptions, type WebScaffold,
 } from './scaffold.ts'
+import { createChatScrollFixture } from './chat-scroll-fixture.ts'
 import { openSettings, connectFreshWorkspace, expandOwningTurnProcess, newEnglishPage, saveFailureShot, WEB_FIXTURE_TIME } from './support.ts'
 
 const SNAPSHOT_DIR = fileURLToPath(new URL('../../../snapshots/web/turn-tail-actions', import.meta.url))
@@ -79,11 +80,10 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
   })
 
   /** Boot scaffold + page, materializing the sidecar before the replay row installs. */
-  async function launch(
-    buildOverride?: (sidecarHome: string) => ReplayOverrideDoc,
-    // Throughput snapshots require a nonzero interval between replayed chunks.
-    paceMs = 1,
-  ): Promise<void> {
+  async function launch(options: Pick<LaunchOptions, 'paceMs' | 'extraOverlayPath'> & {
+    buildOverride?: (sidecarHome: string) => ReplayOverrideDoc
+  } = {}): Promise<void> {
+    const { buildOverride, ...replayOptions } = options
     sessionEvents = []
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
@@ -100,16 +100,15 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
       overridePath = join(sidecarDir, 'replay.override.json')
       await writeFile(overridePath, JSON.stringify(buildOverride(sidecarDir)))
     }
-    scaffold = await launchWebScaffold(
-      MODE === 'record'
-        ? {}
-        : {
-          replayFixture: FIXTURE,
-          ...(overridePath === undefined ? {} : { replayOverride: overridePath }),
-          compareReplaySession: overridePath === undefined,
-          paceMs,
-        },
-    )
+    const replay = {
+      replayFixture: FIXTURE,
+      ...overridePath === undefined ? {} : { replayOverride: overridePath },
+      compareReplaySession: overridePath === undefined,
+      // Throughput snapshots require a nonzero interval between replayed chunks.
+      paceMs: 1,
+      ...replayOptions,
+    }
+    scaffold = await launchWebScaffold(MODE === 'record' ? {} : replay)
     scaffold.ctx.on('session/event', (_session, event: SessionEvent) => { sessionEvents.push(event) })
     tripwire = watchConsole(page)
     await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
@@ -141,14 +140,31 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
     await settled
   })
 
+  it.skipIf(MODE === 'record')('keeps usage without estimating activity from a loaded reply', async () => {
+    await launch({ extraOverlayPath: fileURLToPath(new URL('./no-session-stats.overlay.yml', import.meta.url)) })
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-usage-only'))
+    const { settled } = await sendPrompt()
+    await settled
+    await page.getByText('DONE', { exact: true }).waitFor()
+    const dock = page.locator('[data-composer-dock]')
+    await dock.getByRole('button', { name: '15.8K tok · Cache hit 50%' }).waitFor()
+    expect(await dock.locator('[data-composer-stat="activity"]').count()).toBe(0)
+    const reading = await captureStableAria(page, '[data-composer-dock]', scaffold!.workspaceCwd)
+    await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'usage-only.expected.md'), reading, MODE)
+    expect(tripwire.pageErrors).toEqual([])
+    expect(tripwire.warnings).toEqual([])
+  })
+
   it.skipIf(MODE === 'record')('withholds the footer while the turn runs and grants it at turn/end', async () => {
     expect(fixtureUserPrompts(await readFile(FIXTURE, 'utf8'))).toEqual([PROMPT])
     let marker = ''
     // Patch the SECOND call: the first one delivers the narration and the tool
     // call as recorded, so the park happens with a durable mid-turn message.
-    await launch((sidecarHome) => {
-      marker = join(sidecarHome, '.hang-ready')
-      return { patches: [{ at: 1, entry: { kind: 'hang', readyFile: marker } }] }
+    await launch({
+      buildOverride: (sidecarHome) => {
+        marker = join(sidecarHome, '.hang-ready')
+        return { patches: [{ at: 1, entry: { kind: 'hang', readyFile: marker } }] }
+      },
     })
     onTestFailed(() => saveFailureShot(page, 'web-e2e-turn-tail-actions'))
     // The barrier is armed before the park and awaited only after the stop
@@ -196,7 +212,7 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
   }, 120_000)
 
   it.skipIf(MODE === 'record')('shows exact completed-Turn usage and expands its available facts', async () => {
-    await launch(undefined, 5)
+    await launch({ paceMs: 5 })
     onTestFailed(() => saveFailureShot(page, 'web-e2e-turn-usage-expanded'))
     const { settled } = await sendPrompt(120_000)
     await settled
@@ -238,7 +254,7 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
   }, 120_000)
 
   it.skipIf(MODE === 'record')('folds the Turn process after the completed reply becomes the answer', async () => {
-    await launch(undefined, 5)
+    await launch({ paceMs: 5 })
     onTestFailed(() => saveFailureShot(page, 'web-e2e-turn-tail-actions-completed'))
     const { settled } = await sendPrompt()
     await settled
@@ -249,9 +265,10 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
     expect(await process.evaluate(element => getComputedStyle(element).borderBottomWidth)).toBe('1px')
     const processBottom = await process.evaluate(element =>
       element.closest<HTMLElement>('[data-chat-flow-kind="turn-process"]')?.getBoundingClientRect().bottom)
-    const answerTop = await page.getByText('DONE', { exact: true }).evaluate(element =>
+    // The hidden reasoning row separates the folded control from the intermediate reply, so it keeps the 12px reply gap.
+    const leadTop = await page.getByText('Reading the workspace now.', { exact: true }).evaluate(element =>
       element.closest<HTMLElement>('[data-chat-flow-kind="assistant-step"]')?.getBoundingClientRect().top)
-    expect(answerTop).toBe((processBottom ?? 0) + 16)
+    expect(leadTop).toBe((processBottom ?? 0) + 12)
     await process.focus()
     const completed = await captureStableAria(page, '[class*="centerCol"]', scaffold!.workspaceCwd)
     await compareOrRefreshGolden(COMPLETED_EXPECTED, completed, MODE)
@@ -316,7 +333,7 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
   }, 60_000)
 
   it.skipIf(MODE === 'record')('keeps a focused process member open when the completed reply arrives', async () => {
-    await launch(undefined, 200)
+    await launch({ paceMs: 200 })
     onTestFailed(() => saveFailureShot(page, 'web-e2e-turn-tail-actions-focused'))
     const { settled } = await sendPrompt()
     const tool = page.getByRole('button', { name: 'Bash Print alpha to stdout' })
@@ -341,8 +358,54 @@ describe('web e2e: assistant IconActions wait for the turn to end', () => {
       SNAPSHOT_DIR,
       [
         'completed.expected.md', 'focused.expected.md', 'running.expected.md', 'session.v3.jsonl',
-        'settled.expected.md', 'usage-expanded.expected.md',
+        'settled.expected.md', 'usage-expanded.expected.md', 'usage-only.expected.md',
       ],
     )
   })
+})
+
+it('keeps copy tooltips hidden during a WebKit touch copy', async () => {
+  const scaffold = await launchWebScaffold({})
+  const browserPromise = webkit.launch()
+  onTestFinished(async () => {
+    try { await (await browserPromise).close() }
+    finally { await scaffold.close() }
+  })
+  const browser = await browserPromise
+  const context = await browser.newContext({
+    ...devices['iPhone 13'], locale: 'en-US', viewport: { width: 1280, height: 900 },
+  })
+  const page = await context.newPage()
+  // LAN HTTP pages use the clipboard fallback on iOS.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+  })
+  const fixture = await createChatScrollFixture({ markerPrefix: 'TOOLTIP_TOUCH', title: 'Touch tooltips', turns: 1 })
+  await seedSession(scaffold, fixture.log, 'tooltip-touch-web-e2e')
+  await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+  await connectFreshWorkspace(page, scaffold.workspaceCwd, 'tooltip-touch')
+  await page.getByRole('button', { name: 'Search sessions' }).click()
+  await page.getByRole('textbox', { name: 'Search sessions', exact: true }).fill(fixture.markers.user(1))
+  const result = page.getByRole('tree', { name: 'Search results' }).getByRole('treeitem')
+  await expect.poll(() => result.count(), { timeout: 60_000 }).toBe(1)
+  await result.click()
+  await page.getByText(fixture.markers.assistant(1), { exact: false }).last().waitFor()
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => matchMedia('(any-hover: hover)').matches)).toBe(false)
+  const copy = page.getByRole('button', { name: 'Copy', exact: true }).last()
+  await copy.tap()
+  await expect.poll(() => page.getByRole('button', { name: 'Copied', exact: true }).count()).toBe(1)
+  const duringCopy = await page.getByRole('tooltip').count()
+  expect(duringCopy).toBe(0)
+  await expect.poll(() => page.getByRole('button', { name: 'Copied', exact: true }).count(), { timeout: 10_000 }).toBe(0)
+  // iOS may synthesize mouse entry when the checkmark is replaced by the copy icon.
+  await copy.dispatchEvent('pointerover', { pointerType: 'mouse', bubbles: true })
+  const afterCopy = await page.getByRole('tooltip').count()
+  expect(afterCopy).toBe(0)
+  await compareOrRefreshGolden(
+    fileURLToPath(new URL('./expected/tooltip-touch/copy.expected.md', import.meta.url)),
+    ['# Touch copy feedback', '', 'Copy succeeds and the button returns from Copied to Copy.',
+      `Tooltips during copy feedback: ${duringCopy}`, `Tooltips after emulated mouse entry: ${afterCopy}`].join('\n'),
+    webSnapshotMode(),
+  )
 })

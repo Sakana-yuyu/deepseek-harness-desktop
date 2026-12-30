@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   generationLogPath, logPath, scanLog, sessionDir, toHeaderLine, type JsonlCompression,
 } from '../src/format.ts'
@@ -21,6 +21,7 @@ import { PublicZstdFrameDecoder } from '../src/zstd-public-decoder.ts'
 import {
   runPersistenceContract, meta, oneTurnLog, releasedV1OneTurnLog,
 } from '../../session-persistence/tests/contract.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD])
 const roots: string[] = []
@@ -47,7 +48,7 @@ async function freshRoot(prefix = 'dsh-jsonl-zstd-'): Promise<string> {
 async function mount(root: string, compression?: JsonlCompression): Promise<Context> {
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(JsonlSessionPersistence, {
+  await ctx.use(JsonlSessionPersistence, {
     root,
     ...(compression === undefined ? {} : { compression }),
   })
@@ -116,13 +117,15 @@ async function tornFrame(plaintext: string, accepts: (decoded: string) => boolea
   for (const end of candidateEnds) {
     const candidate = frame.subarray(0, end)
     if (scanZstdFrames(candidate).tornStart !== 0) continue
+    let decoded: string
     try {
-      const decoded = (await decompressZstdPrefix(candidate)).toString('utf8')
-      if (accepts(decoded)) return candidate
-    } catch {
+      decoded = (await decompressZstdPrefix(candidate)).toString('utf8')
+    } catch (_undecodableCut) {
       // Some early cuts precede the first decodable block; keep searching for
       // a cut that exercises partial-plaintext recovery.
+      continue
     }
+    if (accepts(decoded)) return candidate
   }
   throw new Error('test fixture could not produce the requested torn Zstandard frame')
 }
@@ -156,16 +159,18 @@ afterEach(async () => {
 
 runPersistenceContract('jsonl-zstd', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-jsonl-zstd-contract-'))
-  const instance = async (): Promise<{ persistence: SessionPersistence; dispose: () => Promise<void> }> => {
+  const instance = async (): Promise<{ context: Context; persistence: SessionPersistence; dispose: () => Promise<void> }> => {
     const ctx = new Context()
-    const fiber = await ctx.plugin(JsonlSessionPersistence, { root })
+    const fiber = await ctx.use(JsonlSessionPersistence, { root })
     return {
+      context: ctx,
       persistence: ctx.sessionPersistence,
       dispose: async () => { await fiber.dispose() },
     }
   }
   const primary = await instance()
   return {
+    context: primary.context,
     persistence: primary.persistence,
     dispose: async () => {
       await primary.dispose()
@@ -467,10 +472,8 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     const root = await freshRoot()
     const ctx = new Context()
     contexts.push(ctx)
-    let backend!: JsonlSessionPersistence
-    await ctx.plugin((inner: Context) => {
-      backend = new JsonlSessionPersistence(inner, { root })
-    })
+    await ctx.use((inner: Context) => JsonlSessionPersistence.apply(inner, { root }))
+    const backend = ctx.sessionPersistence
     const header = meta('direct-default')
     const path = logPath(root, header.cwd, header.id, 'zstd')
 
@@ -520,7 +523,10 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     buffer[eventFrame.end - 1] = buffer[eventFrame.end - 1]! ^ 0xFF
     await writeFile(path, buffer)
 
-    expect((await ctx.sessionPersistence.list()).map(item => item.header.id)).toEqual([header.id])
+    const listed = await ctx.sessionPersistence.list()
+    expect(listed.map(item => item.header.id)).toEqual([header.id])
+    expect(listed[0]?.formatStatus).toBe('current')
+    expect((await ctx.sessionPersistence.stat(header.id))?.formatStatus).toBe('current')
     await expect(readAll(ctx.sessionPersistence, header.id)).rejects.toThrow(/frame at byte .* failed validation/)
   })
 
@@ -569,6 +575,8 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       await writeLog(ctx.sessionPersistence, header, oneTurnLog())
       await ctx.sessionPersistence.list()
       const path = logPath(root, header.cwd, header.id, compression)
+      // A changed revision makes the next listing read the header again.
+      await utimes(path, new Date(), new Date(Date.now() + 60_000))
       const probe = await open(path, 'r')
       const prototype = Object.getPrototypeOf(probe) as { read: HeaderRead }
       const originalRead = prototype.read
@@ -789,14 +797,14 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       ['partial', MAGIC],
       ['not-header', await compressZstdFrame('{"type":"turn/start"}\n')],
     ] as const) {
-      const sessionId = SessionId(id)
+      const sessionId = brandString<SessionId>(id)
       await mkdir(sessionDir(root, undefined, sessionId), { recursive: true })
       await writeFile(logPath(root, undefined, sessionId, 'zstd'), content)
     }
     const ctx = await mount(root)
     expect(await ctx.sessionPersistence.list()).toEqual([])
 
-    const twoLinesId = SessionId('two-lines')
+    const twoLinesId = brandString<SessionId>('two-lines')
     await mkdir(sessionDir(root, undefined, twoLinesId), { recursive: true })
     await writeFile(logPath(root, undefined, twoLinesId, 'zstd'), await compressZstdFrame([
       JSON.stringify(toHeaderLine(meta('two-lines'))),
@@ -811,23 +819,23 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
   it('rejects missing, empty, and checksum-corrupt header frames on targeted reads', async () => {
     const root = await freshRoot()
     for (const id of ['partial-only', 'empty-header', 'bad-checksum']) {
-      await mkdir(sessionDir(root, undefined, SessionId(id)), { recursive: true })
+      await mkdir(sessionDir(root, undefined, brandString<SessionId>(id)), { recursive: true })
     }
-    await writeFile(logPath(root, undefined, SessionId('partial-only'), 'zstd'), MAGIC)
-    await writeFile(logPath(root, undefined, SessionId('empty-header'), 'zstd'), await compressZstdFrame(''))
+    await writeFile(logPath(root, undefined, brandString<SessionId>('partial-only'), 'zstd'), MAGIC)
+    await writeFile(logPath(root, undefined, brandString<SessionId>('empty-header'), 'zstd'), await compressZstdFrame(''))
     const corruptHeader = Buffer.from(await compressZstdFrame(`${JSON.stringify(toHeaderLine(meta('bad-checksum')))}\n`))
     corruptHeader[corruptHeader.length - 1] = corruptHeader[corruptHeader.length - 1]! ^ 0xFF
-    await writeFile(logPath(root, undefined, SessionId('bad-checksum'), 'zstd'), corruptHeader)
+    await writeFile(logPath(root, undefined, brandString<SessionId>('bad-checksum'), 'zstd'), corruptHeader)
     const ctx = await mount(root)
 
-    await expect(ctx.sessionPersistence.open(SessionId('partial-only'), 'read'))
+    await expect(ctx.sessionPersistence.open(brandString<SessionId>('partial-only'), 'read'))
       .rejects.toThrow(/empty or header-less Zstandard session log/)
-    await expect(ctx.sessionPersistence.open(SessionId('empty-header'), 'read'))
+    await expect(ctx.sessionPersistence.open(brandString<SessionId>('empty-header'), 'read'))
       .rejects.toThrow(/first frame is not exactly one header line/)
     expect(await ctx.sessionPersistence.list()).toEqual([])
-    await expect(ctx.sessionPersistence.stat(SessionId('bad-checksum')))
+    await expect(ctx.sessionPersistence.stat(brandString<SessionId>('bad-checksum')))
       .rejects.toThrow(/header frame failed validation/)
-    await expect(ctx.sessionPersistence.open(SessionId('bad-checksum'), 'read'))
+    await expect(ctx.sessionPersistence.open(brandString<SessionId>('bad-checksum'), 'read'))
       .rejects.toThrow(/frame at byte 0 failed validation/)
   })
 })

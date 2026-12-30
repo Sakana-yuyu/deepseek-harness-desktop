@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for computer-use.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/user/guide/computer-use.md
+/computer-use:
+  en: 0d1a66214bc299f8
+  zh: 73ba9ba63939e298
+/computer-use/table-of-contents:
+  en: 17ccdedd7e96c52e
+  zh: 3f6de61a617b0bed
+/computer-use/turn-computer-use-on-or-off:
+  en: b2da2b6dd59fe0ad
+  zh: 37775d1301763ab9
+/computer-use/give-the-agent-a-task:
+  en: df40af8c8c93826c
+  zh: e2898381871f7451
+/computer-use/usage-tips-and-preferences:
+  en: 0024f2b619d40e00
+  zh: 1b664e6a6e5df3f6
+/computer-use/building-from-source-permissions-and-security:
+  en: a2d16ee9f284458e
+  zh: 28ffa5b3476413d4
+/computer-use/building-from-source-permissions-and-security/macos:
+  en: 058e7a4bc15145db
+  zh: bdd900e28b1990a3
+/computer-use/building-from-source-permissions-and-security/windows:
+  en: a959dfc0c8f6b8f8
+  zh: 7cd7ae7f715c3177
+/computer-use/building-from-source-permissions-and-security/windows/use-the-signed-desktop-helper:
+  en: 7699b94e6349a594
+  zh: f3a1ecde065b28bd
+/computer-use/limitations:
+  en: 0366c45ce3365537
+  zh: 6f0e9c038c30ff72
+/computer-use/further-exploration:
+  en: 44f10f9f5cd89298
+  zh: 2a189176f7e0a217

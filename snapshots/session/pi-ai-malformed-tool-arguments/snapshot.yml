@@ -1,0 +1,9 @@
+version: 1
+scenario: pi-ai-malformed-tool-arguments
+profile: headless
+composition: retry
+recording: authored
+header:
+  class: retry
+workspace:
+  final: true

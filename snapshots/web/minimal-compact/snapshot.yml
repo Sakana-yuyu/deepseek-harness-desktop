@@ -1,0 +1,10 @@
+version: 1
+scenario: minimal-compact
+profile: web
+composition: web-minimal-compact
+recording: authored
+header:
+  class: web-minimal-compact
+  pin: true
+  systemPromptSource: sdk/minimal-image-compaction
+  changes: 1

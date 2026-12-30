@@ -82,29 +82,13 @@ export interface AgentEventDispatch {
 }
 
 /**
- * Build the fused scope carrier for one agent subject.
- *
- * The carrier is a stateless routing object. {@link agentEvents} accepts an
- * existing carrier, so callers that dispatch repeatedly for the same agent
- * (the loop driver) build it once in the agent's constructor and reuse it,
- * keeping hot-path dispatches allocation-free.
- * @param agent - the subject agent and scope key.
- * @returns the carrier passed as the event dispatcher `this` value.
- */
-export function agentCarrier(agent: Agent): Scoped<Agent> {
-  return scopeTarget(agent, agent)
-}
-
-/**
  * Build a dispatcher that couples the agent subject to its scope carrier.
  * @param ctx - the context to dispatch through (any context of the app).
- * @param agent - the subject agent; also the scope-carrier key.
- * @param carrier - the scope carrier to dispatch through; defaults to
- * {@link agentCarrier} for the agent. Pass a constructor-built carrier to
- * avoid rebuilding it for every dispatch.
+ * @param agent - the event subject and scope key.
+ * @param carrier - reuse a target for this agent or omit it to create one with `scopeTarget(agent, agent)`.
  * @returns the fused dispatcher.
  */
-export function agentEvents(ctx: Context, agent: Agent, carrier: Scoped<Agent> = agentCarrier(agent)): AgentEventDispatch {
+export function agentEvents(ctx: Context, agent: Agent, carrier: Scoped<Agent> = scopeTarget(agent, agent)): AgentEventDispatch {
   // The ordinary dispatch methods forward through Cordis' variadic mixins. The
   // fused (carrier, name, payload, ...rest) tuple is provably a valid argument
   // list for the matching thisArg overload, but TypeScript cannot relate the
@@ -118,10 +102,10 @@ export function agentEvents(ctx: Context, agent: Agent, carrier: Scoped<Agent> =
     ({ ...payload, agent } as PayloadOf<K>)
   return {
     emit(name, payload) {
-      // Cordis emit invokes callbacks through Array.map: one synchronous throw
-      // starves later listeners, and returned promises are discarded. Agent
-      // notifications are non-vetoing, so resolve the same filtered callback
-      // set ourselves and contain both failure modes independently.
+      // `emit()` runs every listener but throws an AggregateError for any that
+      // fails, and logs rejected listener promises. Agent notifications are
+      // non-vetoing, so resolve the same filtered callback set ourselves and
+      // contain both failure modes independently.
       const args: unknown[] = [carrier, name, fused(payload)]
       const callbacks = ctx.events.dispatch('emit', args)
       for (const callback of callbacks) {
@@ -165,12 +149,12 @@ export function emitAgentEvent<K extends AgentSubjectEvent>(
 }
 
 /**
- * Build the prompt assembly context with agent and scope set together, so
+ * Build the prompt assembly context with agent, Session, and scope set together, so
  * agent-scoped prompt and tool contributions cannot be silently omitted.
  * @param agent - the agent the assembly is for.
  * @param signal - the current turn's explicit control signal, when assembly belongs to a turn.
  * @returns the context to pass to `assemble()`.
  */
 export function assembleContextFor(agent: Agent, signal?: AbortSignal): AssembleContext {
-  return { agent, scope: agent, ...signal === undefined ? {} : { signal } }
+  return { agent, session: agent.session, scope: agent, ...signal === undefined ? {} : { signal } }
 }

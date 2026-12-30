@@ -1,89 +1,29 @@
 /**
- * Frozen input-machine contract. Types
- * only. Three-tier visibility: business packages see InputState via the
- * InputZone currency; the scoped input events carry the mutation verbs; the
- * conversation wiring layer alone sees the full SessionInput. The draft text
- * and its reference chips live in the shell's Lexical editor; the machine
- * here is the submit plane (phase, claim, attempt) alone.
+ * Input-machine types and Session-addressed draft operations. Business packages
+ * read InputState through InputZone and use scoped input events for guarded
+ * mutations. Conversation wiring and direct draft consumers resolve SessionInput
+ * through conversation.input.for(), including reference insertion through addReferences.
+ * Draft text and reference chips live in the shell's Lexical editor; the machine
+ * here owns submission state (phase, claim, attempt).
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { CommandClaim, ConsumeTokenRequest, PickOutcome, SubmitAttachment, SubmitOutcome } from '@deepseek-ai/dsh-client-input-trigger/client'
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { Branded } from '@deepseek-ai/dsh-brand'
-import type { ArbitrateKey, ArbitrateOutcome, Occurrence, ReferenceInsert, TokenSpan } from './draft-editor.ts'
+import type { QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { ArbitrateKey, ArbitrateOutcome, DraftQuote, Occurrence, ReferenceInsert, TokenSpan } from './draft-editor.ts'
 import type { InputSubmitMode, MessageSubmission } from './composer-submission.ts'
 
-/** Attachment payload passed to a claimed command submission. */
-export type SubmitAttachment =
-  | {
-    readonly type: 'image'
-    readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
-    readonly data: string
-    readonly name?: string
-  }
-  | { readonly type: 'file'; readonly receiptId: string }
+export type {
+  BeginCommandRequest, CommandClaim, ConsumeTokenRequest, InsertReferenceRequest, InsertTextRequest,
+  PickOutcome, SubmitAttachment, SubmitOutcome,
+} from '@deepseek-ai/dsh-client-input-trigger/client'
 
 /** Command serialization result for one ordered attachment draft. */
 export interface DraftAttachmentSerializationResult {
   readonly attachments: readonly SubmitAttachment[]
-}
-
-/** Settled result of a command or default composer submission. */
-export interface SubmitOutcome {
-  readonly kind: 'success' | 'error'
-  readonly text?: string
-}
-
-/** Command-mode credential supplied by one input-trigger source. */
-export interface CommandClaim {
-  /** Catalog command name without the leading slash (the key of per-command composer copy such as `hint.*`). */
-  readonly name: string
-  /** Inserted command text with its argument separator; the bare complete name also retains the claim. */
-  readonly token: string
-  readonly hint?: string
-  readonly attachments?: boolean
-  /**
-   * Submit the claimed command.
-   * @param args - command text after the claimed token.
-   * @param actx - current Session scope.
-   * @param attachments - serialized draft attachments accepted by the claim.
-   * @returns command settlement.
-   */
-  submit(args: string, actx: Context, attachments: readonly SubmitAttachment[]): Promise<SubmitOutcome>
-}
-
-/** Result of trigger-source adjudication. */
-export type PickOutcome =
-  | { readonly claim: CommandClaim }
-  | { readonly insert: ReferenceInsert }
-  | { readonly text: string; readonly continue?: boolean }
-  | 'handled'
-  | undefined
-
-/** Scoped request to enter command mode. */
-export interface BeginCommandRequest {
-  readonly claim: CommandClaim
-  readonly span: TokenSpan
-}
-
-/** Scoped request to insert a structured reference. */
-export interface InsertReferenceRequest {
-  readonly reference: ReferenceInsert
-  readonly span: TokenSpan
-}
-
-/** Scoped request to consume a command token after business settlement. */
-export interface ConsumeTokenRequest {
-  readonly guard:
-    | { readonly kind: 'span'; readonly span: TokenSpan }
-    | { readonly kind: 'bare-token'; readonly token: string }
-}
-
-/** Scoped request to insert ordinary completion text. */
-export interface InsertTextRequest {
-  readonly text: string
-  readonly span: TokenSpan
-  readonly continue?: boolean
 }
 
 /** Trigger hit used to open one source programmatically. */
@@ -119,6 +59,13 @@ export interface InputTriggerController {
     envelope: { readonly attachments: number },
   ): Promise<PickOutcome>
   /**
+   * Resolve the claim a persisted command chip names without acting on it.
+   * @param token - command spelling without its argument separator, e.g. '/goal'.
+   * @param signal - restore-attempt abort.
+   * @returns the claim, or undefined when no source claims the token; rejects when catalog warmup fails.
+   */
+  resolveClaim(token: string, signal: AbortSignal): Promise<CommandClaim | undefined>
+  /**
    * @param source - chip owner, or undefined for a text reference.
    * @param reference - source id and glyph.
    * @returns whether a preview opened.
@@ -126,35 +73,6 @@ export interface InputTriggerController {
   openReference(source: string | undefined, reference: Pick<ReferenceInsert, 'ref' | 'appearance'>): boolean
   /** @param source - source name. @param hit - synthetic trigger hit. */
   toggleSource(source: string, hit: InputTriggerHit): void
-}
-
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    /**
-     * Claim a command token for the scoped input machine.
-     * @param request - command claim and span.
-     * @mode bail
-     */
-    'slash/input-begin-command'(request: BeginCommandRequest): true | undefined
-    /**
-     * Insert a structured reference into the scoped input machine.
-     * @param request - reference and span.
-     * @mode bail
-     */
-    'slash/input-insert-reference'(request: InsertReferenceRequest): true | undefined
-    /**
-     * Consume a trigger token without inserting replacement content.
-     * @param request - token guard.
-     * @mode bail
-     */
-    'slash/input-consume-token'(request: ConsumeTokenRequest): true | undefined
-    /**
-     * Insert plain text into the scoped input machine.
-     * @param request - plain text and span.
-     * @mode bail
-     */
-    'slash/input-insert-text'(request: InsertTextRequest): true | undefined
-  }
 }
 
 /** Browser-runtime identity of one unsent attachment draft. */
@@ -166,7 +84,7 @@ export type DraftAttachmentId = Branded<'DraftAttachmentId'>
  * applied the edit after phase and span guards).
  */
 export interface InputTarget {
-  /** Replace the trigger span with claim.token and enter claimed (span-CAS'd). */
+  /** Replace the leading trigger span with a command chip and enter claimed (span-CAS'd). */
   beginCommand(claim: CommandClaim, span: TokenSpan): boolean
   /** Replace the trigger span with one reference chip (span-CAS'd). */
   insertReference(ref: ReferenceInsert, span: TokenSpan): boolean
@@ -174,10 +92,31 @@ export interface InputTarget {
 
 /** Per-session input facade owned by the conversation wiring layer. */
 export interface SessionInput extends InputTarget {
-  /** Replace the whole draft (persisted-draft seed and programmatic writes). */
+  /**
+   * Insert text as an atomic quote.
+   * @param text - nonblank selection; the sent message carries it as a Markdown blockquote.
+   * @param summary - readable display shown in the composer instead of `text`.
+   * @returns whether editing accepted it.
+   */
+  insertQuote(text: string, summary?: QuoteSummary): boolean
+
+  /** Replace the whole draft with plain text, removing inline reference chips. */
   setDraft(text: string): void
   /** Append ordered browser-owned attachment ids; busy admission phases refuse. */
   addAttachments(ids: readonly DraftAttachmentId[]): boolean
+  /**
+   * Insert file references after the retained selection in one undo step without replacing text.
+   * @param references - validated reference chips in source order.
+   * @returns false while {@link canInsertReferences} is false or when the editor refuses insertion.
+   */
+  addReferences(references: readonly ReferenceInsert[]): boolean
+  /**
+   * Read whether {@link addReferences} can currently edit the draft. Callers read it when they
+   * present the operation; the answer does not notify changes, and addReferences rechecks it.
+   * @returns false after disposal, during submission, for removed or non-continuable subagent Sessions,
+   * and while a composer block is set.
+   */
+  canInsertReferences(): boolean
   /** Remove one browser-owned attachment id; busy admission phases refuse. @returns whether the id was removed. */
   removeAttachment(id: DraftAttachmentId): boolean
   /** Drop ids whose browser-owned objects no longer exist. */
@@ -211,15 +150,47 @@ export interface SessionInput extends InputTarget {
 export interface SessionInputResolver {
   /** Resolve the facade for one session-scope ctx. */
   for(actx: Context): SessionInput
+  /**
+   * Prepare the exact retained Session before navigation publishes it.
+   * @param binding - target Session generation, already retained by the caller.
+   * @param options - content to adopt and the handling of an existing draft.
+   * @returns applied, preserved, or blocked by a pending submission or disposal.
+   * @throws when binding is not the currently retained Session generation.
+   */
+  requestDraftInitialization(binding: SessionBinding, options: DraftInitializationOptions): DraftInitializationResult
 }
+
+/** Initial text for a target Session; attachments remain under their existing owner. */
+export interface DraftInitializationOptions {
+  readonly prompt?: string
+  /** `true` acts as `whenDraftExists: 'replace'`; ignored when `whenDraftExists` is set. */
+  readonly clearPreviousDraft?: boolean
+  /**
+   * Handling of a target that already has text or attachments: `replace` swaps the text and
+   * inline references for the prompt (or clears them without one), `append` adds the prompt
+   * as new paragraphs after the existing text, and `keep` leaves the draft unchanged. Omitted,
+   * it is `replace` when `clearPreviousDraft` is true and `keep` otherwise.
+   */
+  readonly whenDraftExists?: 'replace' | 'append' | 'keep'
+}
+
+/** An initialization request never waits for a React mount or a remote catalog. */
+export type DraftInitializationResult = 'applied' | 'preserved' | 'blocked'
 
 /**
  * The public input action face provided to every session-scope slot
- * component: stable-identity void callbacks, mirroring the
+ * component: stable-identity callbacks, mirroring the
  * useStore+actions convention. Command-style handles (arbitrate/space/
  * paste/…) stay InputBar-private and never ride this face.
  */
 export interface InputActions {
+  /**
+   * Insert one nonblank quote.
+   * @param text - selected text; the sent message carries it as a Markdown blockquote.
+   * @param summary - readable display shown in the composer instead of `text`.
+   * @returns whether editing accepted it.
+   */
+  insertQuote(text: string, summary?: QuoteSummary): boolean
   /** @returns a revision-guarded copy of the current editor selection. */
   captureInsertion(): TokenSpan
   /**
@@ -229,8 +200,10 @@ export interface InputActions {
    * @returns false when the draft changed or submission locked the editor.
    */
   insertText(text: string, span: TokenSpan): boolean
-  /** Replace the whole draft (persisted-draft seed and programmatic writes). */
+  /** Replace the whole draft with plain text, removing inline reference chips. */
   setDraft(text: string): void
+  /** Write the current semantic document through the mounted persistence callback. */
+  persistDraft(): void
   /** Append ordered browser-owned attachment ids; busy admission phases refuse. */
   addAttachments(ids: readonly DraftAttachmentId[]): boolean
   /** Remove one browser-owned attachment id; busy admission phases refuse. */
@@ -259,7 +232,13 @@ export interface InputState {
   readonly attachmentIds: readonly DraftAttachmentId[]
   /** Monotonic editor revision (span CAS compares against this). */
   readonly draftRev: number
-  readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting'
+  /**
+   * Submit plane: `adjudicating` while a `/` line is checked against the
+   * commands, `submitting` while a claimed command runs, and `sending` while
+   * an ordinary message waits for the Host to accept it. The editor and the
+   * attachments are read-only in all three.
+   */
+  readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
   /** Present exactly while claimed/submitting (claim snapshot during flight; submit closure withheld). */
   readonly claim?: { readonly name: string; readonly token: string; readonly hint?: string; readonly attachments?: boolean }
   /** Reference occurrence view of the editor's chips, sorted by offset. */
@@ -271,16 +250,22 @@ export interface InputState {
 /**
  * One in-flight submission attempt: the ONLY id concept in the submit plane.
  * Created on enter; carried by adjudicated/submit-settled/sink-settled
- * events; stale attempts are dropped (anti-backwash). Command attempts hold
- * the single frozen in-flight slot; default-sink attempts run detached and
- * concurrently. release/session teardown aborts them all, keeping every
- * promise bounded.
+ * events; stale attempts are dropped (anti-backwash). Command and message
+ * attempts hold the single frozen in-flight slot, so the draft they carry is
+ * the one the user sent. release/session teardown aborts the attempt, keeping
+ * every promise bounded.
  */
 export interface SubmitAttempt {
   readonly seq: number
   readonly signal: AbortSignal
-  /** Clipboard-projection draft captured before an optimistic default-send commit. */
+  /** Clipboard-projection draft captured when the user sent. */
   readonly draftSnapshot: string
+  /** Reference chips of the sent draft, captured with it. */
+  readonly occurrences: readonly Occurrence[]
+  /** Quotes of the sent draft, captured with it. */
+  readonly quotes: readonly DraftQuote[]
+  /** Attachments of the sent draft, captured with it, in order. */
+  readonly attachmentIds: readonly DraftAttachmentId[]
   /** Default-message delivery intent retained while slash adjudication is pending. */
   readonly mode: InputSubmitMode
   /** Original message occurrence, retained across command arbitration. */
@@ -290,23 +275,38 @@ export interface SubmitAttempt {
 /**
  * Submit-machine input events (the machine's single write path). Text
  * mutation lives in the editor; the machine only observes the draft through
- * event payloads (claim integrity, enter snapshots, settlement decisions).
+ * event payloads (leading command chip, enter snapshots, settlement decisions).
  */
 export type InputEvent =
-  /** Clipboard projection changed: the claimed integrity watch runs (zero effects). */
-  | { readonly type: 'draft-changed'; readonly draft: string }
-  /** The editor applied a claim-token replacement: enter claimed. */
+  /** Editor content changed; carries the claim of the leading command chip, if any (zero effects). */
+  | { readonly type: 'draft-changed'; readonly command: CommandClaim | undefined }
+  /** The editor inserted a command chip: enter claimed. */
   | { readonly type: 'claim'; readonly claim: CommandClaim }
-  /** Enter submission with the current clipboard projection. */
-  | { readonly type: 'enter'; readonly mode: InputSubmitMode; readonly draft: string; readonly submission?: MessageSubmission }
+  /** Enter submission with the current clipboard projection, its reference chips, its quotes, and its attachments. */
+  | {
+    readonly type: 'enter'
+    /** Explicit retry may submit an empty draft through the default sink. */
+    readonly allowEmpty?: boolean
+    readonly mode: InputSubmitMode
+    readonly draft: string
+    readonly occurrences: readonly Occurrence[]
+    readonly quotes: readonly DraftQuote[]
+    readonly attachmentIds: readonly DraftAttachmentId[]
+    readonly submission?: MessageSubmission
+  }
   | { readonly type: 'adjudicated'; readonly attempt: SubmitAttempt; readonly outcome: PickOutcome }
   | { readonly type: 'adjudication-failed'; readonly attempt: SubmitAttempt; readonly message: string }
-  /** Settlement carries the live clipboard projection for suffix-retention and claim re-entry decisions. */
-  | { readonly type: 'submit-settled'; readonly attempt: SubmitAttempt; readonly ok: boolean; readonly draft: string; readonly outcome?: SubmitOutcome; readonly message?: string }
-  /** Settlement of one optimistic default send, independent of the frozen command slot. */
+  /** Settlement carries the leading command chip's claim, which the claim follows after a failure. */
+  | {
+    readonly type: 'submit-settled'
+    readonly attempt: SubmitAttempt
+    readonly ok: boolean
+    readonly command: CommandClaim | undefined
+    readonly outcome?: SubmitOutcome
+    readonly message?: string
+  }
+  /** Settlement of the message being sent: the Host accepted it, or refused it or failed. */
   | { readonly type: 'sink-settled'; readonly attempt: SubmitAttempt; readonly ok: boolean; readonly outcome?: SubmitOutcome; readonly message?: string }
-  /** Commit an attachment-only send whose empty draft did not need an attempt. */
-  | { readonly type: 'send-committed' }
   | { readonly type: 'release' }
 
 /**
@@ -316,7 +316,7 @@ export type InputEvent =
 export type InputEffect =
   | { readonly type: 'adjudicate'; readonly attempt: SubmitAttempt; readonly draft: string }
   | { readonly type: 'begin-submit'; readonly attempt: SubmitAttempt; readonly claim: CommandClaim; readonly args: string }
-  /** Detached default send; the shell captures its editor projection before the following commit effect. */
+  /** Send the attempt's frozen draft, references, and attachments as one ordinary message. */
   | {
     readonly type: 'default-sink'
     readonly attempt: SubmitAttempt
@@ -328,7 +328,7 @@ export type InputEffect =
    * Clear the committed draft in the editor and cut undo history. A string
    * snapshot keeps a pure suffix typed during the Host round-trip (content
    * appended after the sent snapshot survives; interleaved edits cannot be
-   * separated and clear whole); null clears unconditionally (attachment-only
-   * sends have no draft to retain).
+   * separated and clear whole); null clears unconditionally (an accepted
+   * message froze the editor, so nothing was typed after it).
    */
   | { readonly type: 'commit-draft'; readonly retainSuffixOf: string | null }

@@ -1,14 +1,18 @@
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
-import SessionStore, { foldSurface, Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { foldSurface } from '@deepseek-ai/dsh-session-store'
 import * as commandFeedback from '@deepseek-ai/dsh-command-feedback'
 import type { FeedbackRecord } from '@deepseek-ai/dsh-command-feedback/types'
 import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, unsupportedModel, unsupportedInbox, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const { USER_ID, getOrCreateAnonymousUserId } = vi.hoisted(() => {
   const USER_ID = '01234567-89ab-4cde-8f01-23456789abcd'
@@ -25,22 +29,24 @@ interface Harness {
   readonly ctx: Context
   readonly agent: Agent
   readonly session: Session
-  readonly plugin: Awaited<ReturnType<Context['plugin']>>
+  readonly plugin: Awaited<ReturnType<Context['use']>>
 }
 
 /** Build a live idle agent over a store-owned session, as an app's spine does. */
-function stubAgent(ctx: Context, id: string): { agent: Agent; session: Session } {
-  const session = ctx.sessions.create(SessionId(id))
+async function stubAgent(ctx: Context, id: string): Promise<{ agent: Agent; session: Session }> {
+  const session = await createLiveSession(ctx, { id: brandString<SessionId>(id) })
   let status: AgentStatus = 'idle'
   const agent: Agent = {
     id: session.id,
     options: {},
     session,
+    model: unsupportedModel(),
     inbox: unsupportedInbox(),
     ctx: new Context(),
     get status() { return status },
     send: () => {},
     followup: () => {},
+    wake: () => {},
     steer: () => {},
     inject: () => {},
     cancel() { status = 'idle' },
@@ -52,12 +58,14 @@ function stubAgent(ctx: Context, id: string): { agent: Agent; session: Session }
 
 async function harness(): Promise<Harness> {
   const ctx = new Context()
-  await ctx.plugin(CommandRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(SessionStore)
-  const plugin = await ctx.plugin(commandFeedback)
-  const { agent, session } = stubAgent(ctx, `command-feedback-${Math.random()}`)
-  await ctx.agents.register(agent)
+  await ctx.use(CommandRuntime)
+  await ctx.use(PersistedSessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(SessionStore)
+  const plugin = await ctx.use(commandFeedback)
+  const { agent, session } = await stubAgent(ctx, `command-feedback-${Math.random()}`)
+  await registerTestAgent(ctx, agent)
   return { ctx, agent, session, plugin }
 }
 
@@ -135,7 +143,7 @@ describe('sessionFeedback Host Remote', () => {
 
   it('reports session-not-found for a Session no live owner carries', async () => {
     const test = await harness()
-    const missing = SessionId('no-such-session')
+    const missing = brandString<SessionId>('no-such-session')
     await expect(test.ctx.sessionFeedback.record({ sessionId: missing, text: 'lost' }))
       .resolves.toEqual({ ok: false, error: { code: 'session-not-found', sessionId: missing } })
     expect(test.session.snapshotEvents()).toEqual([])

@@ -27,7 +27,10 @@
       "path": "../../core/session"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../core/session-store"
+    },
+    {
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../session/session-projection"

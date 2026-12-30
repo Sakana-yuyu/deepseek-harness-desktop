@@ -8,27 +8,36 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type { Session, UserMessage } from '@deepseek-ai/dsh-session'
-import type { FileSystem, FsVersion } from '@deepseek-ai/dsh-fs'
+import type { FsVersion } from '@deepseek-ai/dsh-fs'
 import type { ResolvedConfig } from './config.ts'
 import { instructionContentSha1, trimmedInstructionDigest } from './digest.ts'
 import {
   ancestorChain,
   descendantDirsBetween,
   findProjectRoot,
+  instructionFileKey,
   probeScopeInstruction,
   readScopeInstruction,
   relativeDisplay,
+  scopeInstructionFile,
+  type ExecutionHostFiles,
+  type InstructionFileSystem,
   type LoadedInstructionFile,
 } from './files.ts'
 import {
   candidateScopeKey,
   decodeScopeKey,
+  instructionCandidateGroup,
   instructionScopeKey,
+  inUserGlobalChain,
+  isExecutionHostHomeDirectory,
+  isUserGlobalDirectory,
   renderInstructionChanges,
-  USER_GLOBAL_DIRECTORY,
+  USER_GLOBAL_DIRECTORIES,
   USER_GLOBAL_FILE,
   type ChangeRenderItem,
   type AgentInstructionChange,
+  type InstructionHosts,
 } from './render.ts'
 
 export const name = 'agent-instructions'
@@ -45,7 +54,7 @@ export interface AgentInstructionSource {
   changes: AgentInstructionChange[]
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'agent-instructions': AgentInstructionSource
   }
@@ -58,7 +67,7 @@ export interface InstructionVersionState {
   digest: string
   /**
    * Trimmed-content identity ({@link trimmedInstructionDigest}) used to suppress
-   * per-directory duplicates on the metadata fast path without re-reading a sibling.
+   * candidate-group duplicates on the metadata fast path without re-reading a sibling.
    */
   trimmedDigest: string
 }
@@ -69,6 +78,7 @@ export type InstructionVersionCache = WeakMap<Session, Map<string, InstructionVe
 /** A metadata-cache transition associated with one rendered instruction change. */
 export interface InstructionVersionUpdate {
   change: AgentInstructionChange
+  /** A duplicate-removal notice can retain metadata for its still-present file. */
   state?: InstructionVersionState
 }
 
@@ -133,7 +143,13 @@ function sameInstructionChange(a: AgentInstructionChange, b: AgentInstructionCha
     && a.digest === b.digest
 }
 
-function visibleInstructionChanges(
+/**
+ * Collect the latest visible instruction changes across session history and claimed authority messages.
+ * @param agent - agent owning the session history.
+ * @param authorityMessages - claimed pending user messages.
+ * @returns map of logical instruction scope to its latest visible change.
+ */
+export function visibleInstructionChanges(
   agent: Agent,
   authorityMessages: readonly UserMessage[],
 ): Map<string, AgentInstructionChange> {
@@ -241,32 +257,39 @@ function relativeScope(projectRoot: string, dir: string): string {
  * @param resolved - normalized plugin configuration.
  * @param versionCache - per-session scope metadata used to skip unchanged reads.
  * @param fileSystem - provider used for current file probes.
- * @param options - authoritative claimed context, pending scope hints, touched paths, and baseline participation.
+ * @param options - authoritative claimed context, pending scope hints, touched paths, baseline participation, and the
+ *   provider of project scopes, `cwd`, and `projectRoot`, which defaults to `fileSystem`.
  * @returns rendered context plus deferred cache updates, or undefined when unchanged/unavailable.
  */
 export async function reconcileInstructionContext(
   agent: Agent,
   resolved: ResolvedConfig,
   versionCache: InstructionVersionCache,
-  fileSystem: FileSystem,
+  fileSystem: InstructionFileSystem,
   options: {
+    cwd: string
+    projectFileSystem?: InstructionFileSystem
     authorityMessages: readonly UserMessage[]
     scopeMessages: readonly UserMessage[]
     touchedPaths: readonly string[]
     includeBaselineScopes: boolean
     excludedBaselineScopes?: ReadonlySet<string>
     projectRoot?: string
+    /** Host names that instruction headings give; undefined gives none. */
+    hosts?: InstructionHosts | undefined
+    /** The execution host whose files `projectFileSystem` reads; its home files join the baseline scopes. */
+    executionHost?: ExecutionHostFiles | undefined
     signal?: AbortSignal
   },
 ): Promise<ReconciledInstructionContext | undefined> {
   const session = agent.session
   const effective = visibleInstructionChanges(agent, options.authorityMessages)
-  /* v8 ignore next -- normal agents carry an absolute session cwd. */
-  const cwd = session.header.cwd ?? process.cwd()
+  const cwd = options.cwd
+  const projectFileSystem = options.projectFileSystem ?? fileSystem
   // TODO(frozen-project-root): retain the baseline root for the loop instance;
   // recomputing it after marker edits reinterprets the existing relative scope keys.
   const projectRoot = options.projectRoot
-    ?? await findProjectRoot(cwd, resolved.projectRootMarkers, fileSystem, options.signal)
+    ?? await findProjectRoot(cwd, resolved.projectRootMarkers, projectFileSystem, options.signal)
   const scopes = new Set<string>()
   const baselineScopes = new Set<string>()
   const addDirScopes = (target: Set<string>, directory: string): void => {
@@ -276,7 +299,8 @@ export async function reconcileInstructionContext(
   const addProjectScopes = (target: Set<string>, dir: string): void => {
     addDirScopes(target, relativeScope(projectRoot, dir))
   }
-  baselineScopes.add(candidateScopeKey(USER_GLOBAL_DIRECTORY, USER_GLOBAL_FILE))
+  for (const directory of USER_GLOBAL_DIRECTORIES) baselineScopes.add(candidateScopeKey(directory, USER_GLOBAL_FILE))
+  for (const homeFile of options.executionHost?.homeFiles ?? []) baselineScopes.add(instructionScopeKey(homeFile))
   for (const dir of ancestorChain(projectRoot, cwd)) addProjectScopes(baselineScopes, dir)
   if (options.includeBaselineScopes) {
     for (const scope of baselineScopes) scopes.add(scope)
@@ -292,7 +316,7 @@ export async function reconcileInstructionContext(
   for (const scope of effective.keys()) {
     if (!options.includeBaselineScopes && baselineScopes.has(scope)) continue
     const { directory } = decodeScopeKey(scope)
-    if (directory === USER_GLOBAL_DIRECTORY) scopes.add(candidateScopeKey(USER_GLOBAL_DIRECTORY, USER_GLOBAL_FILE))
+    if (inUserGlobalChain(directory)) scopes.add(candidateScopeKey(directory, USER_GLOBAL_FILE))
     else addDirScopes(scopes, directory)
   }
   for (const touchedPath of options.touchedPaths) {
@@ -300,16 +324,29 @@ export async function reconcileInstructionContext(
   }
 
   const versions = versionStatesFor(session, versionCache)
-  const seenAbsolutePaths = new Set<string>()
-  // Per-directory trimmed-content identities kept so far this pass, iterated in
-  // candidate order (base before local); a later sibling matching an earlier one
-  // is a duplicate and is dropped or removed rather than rendered twice.
-  const keptTrimmedByDir = new Map<string, Set<string>>()
-  const registerKeptTrimmed = (directory: string, digest: string): boolean => {
-    let digests = keptTrimmedByDir.get(directory)
+  // This machine's user-global files are read through `fileSystem`; every other file is on the host of the checkout,
+  // where a path names another file than on this machine while an execution host is selected.
+  const sourceOf = (scope: string): { fileSystem: InstructionFileSystem; host: string | undefined } => {
+    if (isUserGlobalDirectory(decodeScopeKey(scope).directory)) return { fileSystem, host: undefined }
+    return { fileSystem: projectFileSystem, host: options.executionHost?.id }
+  }
+  // A visible home file that this request does not read on an execution host stopped applying when that host stopped
+  // being the agent's only machine. It is removed without a probe: its path can name another file in this checkout.
+  const homeFiles = new Set(options.executionHost?.homeFiles)
+  const leftHomeFile = (scope: string): boolean => isExecutionHostHomeDirectory(decodeScopeKey(scope).directory)
+    && !homeFiles.has(scopeInstructionFile(scope, projectRoot, resolved).absolutePath)
+  const seenFiles = new Set<string>()
+  // Per-group trimmed-content identities kept so far this pass, iterated in
+  // candidate order (base before local, harness home before shared agents root,
+  // this machine before an execution host); a later candidate matching an
+  // earlier one is a duplicate and is dropped or removed rather than rendered twice.
+  const keptTrimmedByGroup = new Map<string, Set<string>>()
+  const hasKeptTrimmed = (group: string, digest: string): boolean => keptTrimmedByGroup.get(group)?.has(digest) ?? false
+  const registerKeptTrimmed = (group: string, digest: string): boolean => {
+    let digests = keptTrimmedByGroup.get(group)
     if (digests === undefined) {
       digests = new Set()
-      keptTrimmedByDir.set(directory, digests)
+      keptTrimmedByGroup.set(group, digests)
     }
     if (digests.has(digest)) return true
     digests.add(digest)
@@ -317,24 +354,26 @@ export async function reconcileInstructionContext(
   }
   const items: ChangeRenderItem[] = []
   const versionUpdates: InstructionVersionUpdate[] = []
-  const pushRemoval = (scope: string, path: string): void => {
+  const pushRemoval = (scope: string, path: string, state?: InstructionVersionState): void => {
     const change: AgentInstructionChange = { action: 'remove', scope, path }
     items.push({ change, file: { absolutePath: `removed:${scope}`, displayPath: path, content: '' } })
-    versionUpdates.push({ change })
+    versionUpdates.push({ change, ...state === undefined ? {} : { state } })
   }
-  const scopesByDirectory = new Map<string, string[]>()
+  const scopesByGroup = new Map<string, string[]>()
   for (const scope of scopes) {
     const { directory } = decodeScopeKey(scope)
-    const directoryScopes = scopesByDirectory.get(directory)
-    if (directoryScopes === undefined) scopesByDirectory.set(directory, [scope])
-    else directoryScopes.push(scope)
+    const group = instructionCandidateGroup(directory)
+    const groupScopes = scopesByGroup.get(group)
+    if (groupScopes === undefined) scopesByGroup.set(group, [scope])
+    else groupScopes.push(scope)
   }
-  for (const [directory, directoryScopes] of scopesByDirectory) {
+  for (const [group, groupScopes] of scopesByGroup) {
     const probedScopes: string[] = []
-    for (const scope of directoryScopes) {
-      if (options.excludedBaselineScopes !== undefined
+    for (const scope of groupScopes) {
+      const excluded = options.excludedBaselineScopes !== undefined
         && baselineScopes.has(scope)
-        && options.excludedBaselineScopes.has(scope)) {
+        && options.excludedBaselineScopes.has(scope)
+      if (excluded || leftHomeFile(scope)) {
         const previous = effective.get(scope)
         if (previous === undefined || previous.action === 'remove') versions.delete(scope)
         else pushRemoval(scope, previous.path)
@@ -344,24 +383,29 @@ export async function reconcileInstructionContext(
     }
     const itemStart = items.length
     const versionUpdateStart = versionUpdates.length
-    const addedAbsolutePaths: string[] = []
     const priorVersions = new Map(probedScopes.map(scope => [scope, versions.get(scope)]))
+    // Metadata and content availability apply to the whole deduplicated group,
+    // including hidden candidates that may become visible after a sibling edit.
+    const rollbackGroup = (): void => {
+      items.splice(itemStart)
+      versionUpdates.splice(versionUpdateStart)
+      for (const [candidateScope, prior] of priorVersions) {
+        if (prior === undefined) versions.delete(candidateScope)
+        else versions.set(candidateScope, prior)
+      }
+      // Project aliases must not publish content withheld by a failed group,
+      // including candidates whose paths were never reached before the failure.
+      for (const scope of probedScopes) {
+        seenFiles.add(instructionFileKey(scopeInstructionFile(scope, projectRoot, resolved).absolutePath, sourceOf(scope).host))
+      }
+      keptTrimmedByGroup.delete(group)
+    }
     for (const scope of probedScopes) {
       const previous = effective.get(scope)
-      const probe = await probeScopeInstruction(scope, projectRoot, resolved, fileSystem, options.signal)
+      const source = sourceOf(scope)
+      const probe = await probeScopeInstruction(scope, projectRoot, resolved, source.fileSystem, options.signal)
       if (probe.kind === 'unavailable') {
-        if (previous === undefined || previous.action === 'remove') continue
-        // Same-directory candidates form one deduplicated authority group. If an
-        // active member cannot be observed, preserve the entire last-good group;
-        // cache warmth must never decide whether a sibling transition is emitted.
-        items.splice(itemStart)
-        versionUpdates.splice(versionUpdateStart)
-        for (const [candidateScope, prior] of priorVersions) {
-          if (prior === undefined) versions.delete(candidateScope)
-          else versions.set(candidateScope, prior)
-        }
-        for (const absolutePath of addedAbsolutePaths) seenAbsolutePaths.delete(absolutePath)
-        keptTrimmedByDir.delete(directory)
+        rollbackGroup()
         break
       }
       if (probe.kind === 'absent') {
@@ -370,41 +414,53 @@ export async function reconcileInstructionContext(
         continue
       }
       const { file: probedFile } = probe
-      if (seenAbsolutePaths.has(probedFile.absolutePath)) continue
-      seenAbsolutePaths.add(probedFile.absolutePath)
-      addedAbsolutePaths.push(probedFile.absolutePath)
+      const fileKey = instructionFileKey(probedFile.absolutePath, source.host)
+      if (seenFiles.has(fileKey)) continue
+      seenFiles.add(fileKey)
       const cached = versions.get(scope)
-      if (
-        cached !== undefined
+      const metadataUnchanged = cached !== undefined
         && cached.path === probedFile.displayPath
         && cached.version === probedFile.version
-        && previous !== undefined
-        && previous.action !== 'remove'
-        && previous.path === cached.path
-        && previous.digest === cached.digest
-      ) {
-        // Unchanged and previously rendered: keep it, but an earlier sibling that
-        // now matches its trimmed content makes this the duplicate to remove.
-        if (registerKeptTrimmed(directory, cached.trimmedDigest)) pushRemoval(scope, previous.path)
-        continue
+      if (metadataUnchanged) {
+        const rendered = previous !== undefined
+          && previous.action !== 'remove'
+          && previous.path === cached.path
+          && previous.digest === cached.digest
+        if (rendered) {
+          // Unchanged and previously rendered: keep it, but an earlier group member
+          // that now matches its trimmed content makes this the duplicate to remove.
+          if (registerKeptTrimmed(group, cached.trimmedDigest)) pushRemoval(scope, previous.path, cached)
+          continue
+        }
+        // Hidden duplicates include files removed from visible state after
+        // becoming duplicates. Only promotion requires another content read.
+        if ((previous === undefined || previous.action === 'remove')
+          && hasKeptTrimmed(group, cached.trimmedDigest)) continue
       }
 
-      const file = await readScopeInstruction(probedFile, resolved.maxSourceBytes, fileSystem, options.signal)
-      if (file === undefined) continue
+      const file = await readScopeInstruction(probedFile, resolved.maxSourceBytes, source.fileSystem, options.signal)
+      if (file === undefined) {
+        rollbackGroup()
+        break
+      }
       const currentDigest = instructionContentSha1(file.content)
       const trimmedDigest = trimmedInstructionDigest(file.content)
-      if (registerKeptTrimmed(directory, trimmedDigest)) {
-        // A distinct file whose trimmed content already appeared earlier in this
-        // directory: drop it, removing any copy that was previously rendered.
-        if (previous !== undefined && previous.action !== 'remove') pushRemoval(scope, previous.path)
-        else versions.delete(scope)
-        continue
-      }
       const nextVersion: InstructionVersionState = {
         path: file.displayPath,
         version: probedFile.version,
         digest: currentDigest,
         trimmedDigest,
+      }
+      if (registerKeptTrimmed(group, trimmedDigest)) {
+        // A distinct file whose trimmed content already appeared earlier in this
+        // group: drop it, removing any copy that was previously rendered, and keep
+        // its metadata so the next pass decides without reading it again.
+        if (previous !== undefined && previous.action !== 'remove') {
+          pushRemoval(scope, previous.path, nextVersion)
+        } else {
+          versions.set(scope, nextVersion)
+        }
+        continue
       }
       if (previous !== undefined && previous.action !== 'remove' && previous.path === file.displayPath && previous.digest === currentDigest) {
         versions.set(scope, nextVersion)
@@ -422,7 +478,7 @@ export async function reconcileInstructionContext(
     }
   }
   if (items.length === 0) return undefined
-  const rendered = renderInstructionChanges(items, resolved.maxBytes)
+  const rendered = renderInstructionChanges(items, resolved.maxBytes, options.hosts)
   // When no transition survived rendering (tiny budgets render notice-only
   // text), emit nothing and commit nothing — the uncommitted versions make the
   // next pass retry instead of spamming notice-only contexts.

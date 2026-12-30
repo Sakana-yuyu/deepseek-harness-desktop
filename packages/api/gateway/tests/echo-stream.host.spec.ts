@@ -7,7 +7,9 @@ import WebServer from '@deepseek-ai/dsh-host-webserver'
 import { Remote, TypertRemoteService, type RemoteStream } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
+import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import { browserCookie, provideBrowserCredentials } from './browser-credentials.ts'
+import { ownerPeer } from './peer.ts'
 
 /** The smallest Remote stream that reads its uplink: every carrier has to serve it alike. */
 class EchoService extends TypertRemoteService {
@@ -36,6 +38,7 @@ describe('the echo stream on each carrier', () => {
   it('echoes uplink items through the in-process carrier', async () => {
     const ctx = await setup(false)
     const replies = await ctx.typertGateway.stream({
+      peer: ownerPeer(ctx),
       namespace: 'echo', method: 'echo', args: { prefix: '> ' }, uplink: items(['a', 'b']),
     })
     await expect(collect(replies)).resolves.toEqual(['> a', '> b'])
@@ -44,7 +47,7 @@ describe('the echo stream on each carrier', () => {
   it('echoes uplink frames through the WebSocket carrier', async () => {
     const ctx = await setup(true)
     const socket = new WebSocket(`ws://127.0.0.1:${String(ctx.webServer.port)}/api/remote.mux`, {
-      headers: { cookie: browserCookie(ctx) },
+      headers: { cookie: await browserCookie(ctx) },
     })
     await once(socket, 'open')
     const frames: unknown[] = []
@@ -69,13 +72,14 @@ async function setup(transport: boolean): Promise<Context> {
   const ctx = new Context()
   roots.push(ctx)
   if (transport) {
-    await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
+    await ctx.use(WebServer, { host: '127.0.0.1', port: 0 })
     provideBrowserCredentials(ctx)
   }
-  await ctx.plugin(TypertRegistry)
-  await ctx.plugin(TypertGatewayService, {})
-  if (transport) await ctx.plugin({ inject: [...connectionInject], apply: applyConnection })
-  await ctx.plugin(EchoService)
+  await ctx.use(TypertRegistry)
+  await ctx.use(RemoteAccessService)
+  await ctx.use(TypertGatewayService, {})
+  if (transport) await ctx.use({ inject: [...connectionInject], apply: applyConnection })
+  await ctx.use(EchoService)
   return ctx
 }
 

@@ -9,10 +9,25 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import type { ZodType } from 'zod'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { ContextFormed } from '@deepseek-ai/dsh-llm'
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface MessageSourceMap {
+    'todo-reminder': { kind: 'todo-reminder' } & ContextFormed
+  }
+}
+
+import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { TodoItem } from './types.ts'
 // Type-only: resolves the required ctx.sessionProjections service declaration.
 import type {} from '@deepseek-ai/dsh-session-projection'
+import {
+  DEFAULT_MAX_REMINDER_CHARS,
+  DEFAULT_REMINDER_INTERVAL_STEPS,
+  installTodoReminder,
+  MIN_REMINDER_CHARS,
+  TODO_WRITE_TOOL_NAME,
+  todoItemSchema,
+} from './reminder.ts'
 // The `todos` projection-key declaration lives in src/types.ts (its one home);
 // this re-export projects the type face onto the package root AND keeps the
 // module edge in the emitted index.d.ts, so aggregate programs consuming the
@@ -25,21 +40,46 @@ export const inject = ['tools', 'sessionProjections']
 /** The valid {@link TodoItem} statuses, as a runtime set for input narrowing. */
 const STATUSES = ['pending', 'in_progress', 'completed'] as const
 
+/** Advisory stale-list reminder configuration. */
+export interface ReminderConfig {
+  /** Whether to inject stale-list update reminders on accepted steps; defaults to false. */
+  enabled?: boolean
+  /** Completed model steps (`assistant/message` events) between reminders; defaults to 64. */
+  intervalSteps?: number
+  /** Maximum characters in one complete model-visible reminder; defaults to 16384. */
+  maxReminderChars?: number
+}
+
 /** Model-facing todo tool configuration. */
 export interface Config {
   /**
    * Required deployment choice for whether several todos may be `in_progress` at once. True suits
-   * agents that run work concurrently — subagents, background commands, workflow fan-out — and the
+   * agents that run subagents or commands concurrently, and the
    * description then instructs the model to mark every actively worked task. False restores the
    * single-active discipline: the description asks for exactly one, and a call marking more is
    * rejected.
    */
   allowParallelInProgress: boolean
+  /** Optional stale-list update reminder policy; disabled by default until opted in. */
+  reminder?: ReminderConfig
 }
 
 /** Schemastery configuration for the todo tool consumer. */
 export const Config: z<Config> = z.object({
   allowParallelInProgress: z.boolean().required(),
+  reminder: z.object({
+    enabled: z.boolean().default(false),
+    intervalSteps: z.number()
+      .step(1)
+      .min(1)
+      .max(Number.MAX_SAFE_INTEGER)
+      .default(DEFAULT_REMINDER_INTERVAL_STEPS),
+    maxReminderChars: z.number()
+      .step(1)
+      .min(MIN_REMINDER_CHARS)
+      .max(Number.MAX_SAFE_INTEGER)
+      .default(DEFAULT_MAX_REMINDER_CHARS),
+  }).default({}),
 })
 
 const DESCRIPTION_HEAD =
@@ -81,30 +121,27 @@ function toTodoList(raw: { content: string; status: string }[], allowParallel: b
   const todos: TodoItem[] = []
   const seen = new Set<string>()
   let active = 0
-  for (const item of raw) {
+  for (const [index, item] of raw.entries()) {
     const content = item.content.trim()
     if (content.length === 0) {
-      throw new Error('invalid todo: `content` must be a non-empty string')
+      throw new ToolArgsError([`todos[${index}].content must be a non-empty string`])
     }
     if (seen.has(content)) {
-      throw new Error(`invalid todos: duplicate content ${JSON.stringify(content)}`)
+      throw new ToolArgsError([`todos[${index}].content duplicates ${JSON.stringify(content)}`])
     }
     seen.add(content)
     if (item.status === 'in_progress') active++
     todos.push({ content, status: item.status as TodoItem['status'] })
   }
   if (!allowParallel && active > 1) {
-    throw new Error(`invalid todos: at most one task may be in_progress (got ${active})`)
+    throw new ToolArgsError([`at most one task may be in_progress (got ${active})`])
   }
   return todos
 }
 
 /** Wire payload schema of the `todos` projection (whole list or pre-first-write null). */
 const todosProjectionSchema: ZodType<TodoItem[] | null> = zod.union([
-  zod.array(zod.object({
-    content: zod.string(),
-    status: zod.union([zod.literal('pending'), zod.literal('in_progress'), zod.literal('completed')]),
-  })),
+  zod.array(todoItemSchema),
   zod.null(),
 ])
 
@@ -113,14 +150,15 @@ const todosProjectionSchema: ZodType<TodoItem[] | null> = zod.union([
  * `ctx.sessionProjections`.
  * @param ctx - registrant context carrying the tool and session-projection registries.
  * @param config - deployment's explicit todo policy.
+ * @returns when the plugin is ready.
  */
-export function apply(ctx: Context, config: Config): void {
+export async function apply(ctx: Context, config: Config): Promise<void> {
   const allowParallel = config.allowParallelInProgress
   // Standing-plan fold: latest whole todo/write list, cleared by the next
   // turn/start (turn/end keeps the finished checklist visible); null before the
   // first write or after a later turn begins; every other event returns the
   // same state reference.
-  ctx.sessionProjections.register<'todos', TodoItem[] | null>({
+  await ctx.sessionProjections.register<'todos', TodoItem[] | null>({
     key: 'todos',
     stateSchema: todosProjectionSchema,
     init: () => null,
@@ -129,11 +167,12 @@ export function apply(ctx: Context, config: Config): void {
       if (event.type === 'turn/start') return null
       return state
     },
-    wire: { viewSchema: todosProjectionSchema, view: state => state },
+    wire: { viewSchema: todosProjectionSchema, view: state => state, summary: false },
     stateVersion: 2,
   })
   ctx.tools.register(defineTool({
-    name: 'todo_write',
+    name: TODO_WRITE_TOOL_NAME,
+    host: 'independent',
     description: describe(allowParallel),
     parameters: {
       todos: {
@@ -194,7 +233,7 @@ export function apply(ctx: Context, config: Config): void {
       if (!exec.agent) {
         // The list is per-agent-session state; a non-agent caller (no owning
         // session) has nowhere to write it. Reject rather than silently no-op.
-        throw new Error('todo_write requires an owning agent session')
+        throw new ToolContextUnavailableError('todo_write requires an owning agent session')
       }
       exec.agent.session.append('todo/write', { todos })
       const count = (status: TodoItem['status']): number => todos.filter(t => t.status === status).length
@@ -209,4 +248,9 @@ export function apply(ctx: Context, config: Config): void {
     },
     presentCall: args => ({ card: 'generic', title: 'Update todo list', kind: 'other', rawInput: args.todos }),
   }))
+
+  const reminder = config.reminder as Required<ReminderConfig>
+  if (reminder.enabled) {
+    await installTodoReminder(ctx, reminder)
+  }
 }

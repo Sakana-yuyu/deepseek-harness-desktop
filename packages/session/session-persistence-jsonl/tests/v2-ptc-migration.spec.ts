@@ -1,15 +1,17 @@
 /** Real JSONL publication and provider-neutral message preservation across the V2 PTC rename. */
 
 import { Context } from '@deepseek-ai/cordis'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { MemorySessionDataService, replaySessionFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SESSION_FORMAT_VERSION, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionFormatEvent } from '@deepseek-ai/dsh-session-format'
-import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { generationLogPath } from '../src/format.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const userMessage = {
   id: 'tools-code-mode:user', role: 'user', source: { kind: 'user' },
@@ -111,7 +113,7 @@ describe('JSONL V2 PTC publication and restore', () => {
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'dsh-jsonl-v2-ptc-'))
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
   })
 
   afterEach(async () => {
@@ -124,7 +126,7 @@ describe('JSONL V2 PTC publication and restore', () => {
 
   it('publishes the current generation without changing V2 bytes and preserves restored IDs, roles, content, and replay state', async () => {
     if (root === undefined || ctx === undefined) throw new Error('persistence fixture is not initialized')
-    const id = SessionId('tools-code-mode:session')
+    const id = brandString<SessionId>('tools-code-mode:session')
     const header = { type: 'session', version: 2, id, createdAt: 1000, isSeeded: false, delegationDepth: 0 }
     const events = releasedV2Events()
     const source = Buffer.from([header, ...events].map(row => JSON.stringify(row)).join('\n') + '\n')
@@ -189,12 +191,16 @@ describe('JSONL V2 PTC publication and restore', () => {
 
     await ctx.fiber.dispose()
     ctx = new Context()
-    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(JsonlSessionPersistence, { root, compression: 'none' })
+    await ctx.use(MemorySessionDataService)
     const reloaded = await ctx.sessionPersistence.open(id, 'read')
     try {
       const restored = await reloaded.read()
       expect(restored.events).toEqual(expectedEvents)
-      const session = Session.fromRestore(id, restored.events, reloaded.header, reloaded.inheritedEventCount, restored.eventState)
+      const session = replaySessionFixture(ctx, {
+        id, events: restored.events, header: reloaded.header,
+        inheritedEventCount: reloaded.inheritedEventCount, eventState: restored.eventState,
+      })
       const messages = session.deriveMessages()
       expect(messages).toEqual([userMessage, assistantMessage, currentToolMessage, currentImageMessage])
       // Provider-neutral input evidence: no provider converter is a declared dependency here.

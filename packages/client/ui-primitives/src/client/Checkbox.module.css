@@ -1,0 +1,88 @@
+.checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+.control {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.checkbox input {
+  appearance: none;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-bg-layer-1);
+  cursor: inherit;
+}
+
+.checkbox input:checked,
+.checkbox input:indeterminate {
+  border-color: var(--dsw-alias-button-primary-fill);
+  background: var(--dsw-alias-button-primary-fill);
+}
+
+.mark {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  display: flex;
+  width: 12px;
+  height: 12px;
+  visibility: hidden;
+  pointer-events: none;
+  color: var(--dsw-alias-label-primary-foreground);
+}
+
+.checkbox input:checked:not(:indeterminate) + .mark {
+  visibility: visible;
+}
+
+.dash {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 8px;
+  height: 2px;
+  border-radius: 999px;
+  corner-shape: round;
+  visibility: hidden;
+  pointer-events: none;
+  background: var(--dsw-alias-label-primary-foreground);
+}
+
+.checkbox input:indeterminate ~ .dash {
+  visibility: visible;
+}
+
+@media (forced-colors: active) {
+  .checkbox input {
+    appearance: auto;
+  }
+
+  .checkbox input:checked:not(:indeterminate) + .mark,
+  .checkbox input:indeterminate ~ .dash {
+    visibility: hidden;
+  }
+}
+
+.checkbox input:focus-visible {
+  outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}
+
+.checkbox:has(input:disabled) {
+  cursor: default;
+  opacity: 0.5;
+}

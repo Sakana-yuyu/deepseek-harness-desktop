@@ -1,0 +1,70 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/mcp/mcp-manager/README.md
+/:
+  en: 706845526cca8ee3
+  zh: 8807cb31259da85a
+/deepseek-ai-dsh-mcp-manager:
+  en: 4aaba88431d337f0
+  zh: dbeb71a252aa7748
+/deepseek-ai-dsh-mcp-manager/summary:
+  en: 09c5be14ae731fc2
+  zh: 95a61d34358aca5d
+/deepseek-ai-dsh-mcp-manager/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: f14f34fce35a8d90
+/deepseek-ai-dsh-mcp-manager/use-this-package:
+  en: d998aca6983c190e
+  zh: 4f2eac0bbd7ebecc
+/deepseek-ai-dsh-mcp-manager/use-this-package/when-to-choose-it:
+  en: c6a69efec6b5bd8c
+  zh: 63e39cf97578e09c
+/deepseek-ai-dsh-mcp-manager/use-this-package/minimal-configuration:
+  en: 1c7de82eda539390
+  zh: 73bfdffac41e5ae9
+/deepseek-ai-dsh-mcp-manager/use-this-package/declaring-a-server-as-its-own-row:
+  en: 83b461b78fcfe43a
+  zh: 9f8c48fe15c1a944
+/deepseek-ai-dsh-mcp-manager/use-this-package/managing-configured-servers:
+  en: 765209b5639c4be2
+  zh: 48211813d2d25afc
+/deepseek-ai-dsh-mcp-manager/use-this-package/registering-a-server-from-a-plugin:
+  en: f39381880e3be29b
+  zh: bbf72968e33cac3b
+/deepseek-ai-dsh-mcp-manager/use-this-package/observing-and-recovering:
+  en: f51406fd29ec0f3e
+  zh: 95eef8e608d1857a
+/deepseek-ai-dsh-mcp-manager/use-this-package/oauth-authorization:
+  en: 86ad23ffe9337ec1
+  zh: 33671e9bacf7eb6e
+/deepseek-ai-dsh-mcp-manager/use-this-package/remote-operations:
+  en: 3a513b9b5fe24e7b
+  zh: fbf8f1ce992cec46
+/deepseek-ai-dsh-mcp-manager/understand-the-implementation:
+  en: 8a74186fa5bfe79d
+  zh: c7c952876ca2992b
+/deepseek-ai-dsh-mcp-manager/understand-the-implementation/design-philosophy:
+  en: 11d1977fbb442b49
+  zh: e11948571f3a1266
+/deepseek-ai-dsh-mcp-manager/understand-the-implementation/source-map:
+  en: a3853c09381759f1
+  zh: f1674ac80026d90f
+/deepseek-ai-dsh-mcp-manager/understand-the-implementation/lifecycle-notes:
+  en: ca31d0c252cc42ac
+  zh: e9c4c537a6b10426
+/deepseek-ai-dsh-mcp-manager/further-exploration:
+  en: 0fc8f5c5ed866749
+  zh: ef4bdc7dd8d90a10
+/deepseek-ai-dsh-mcp-manager/model-experience:
+  en: 622033747c4c0066
+  zh: 821213fd61a98105
+/deepseek-ai-dsh-mcp-manager/model-experience/kv-cache-effect:
+  en: 7a8d0bf11425040b
+  zh: b39181f89ba4fbe8
+/deepseek-ai-dsh-mcp-manager/known-limitations-and-deferred-work:
+  en: 723fd17f70901f57
+  zh: a37ff8411e461520
+/deepseek-ai-dsh-mcp-manager/known-limitations-and-deferred-work/dev-note:
+  en: 2272617af014e5fd
+  zh: 76830af7fb3b1fbc

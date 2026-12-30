@@ -7,15 +7,19 @@ import { clientInspectProviders } from '../src/client/providers.ts'
 const Component = () => null
 
 describe('Client inspect providers', () => {
-  it('exposes Tool owner fields and phases through the live slot lookup', async () => {
+  it('exposes Tool, model menu and reference icon owner fields through the live slot lookup', async () => {
     const ctx = new Context()
-    const fiber = ctx.plugin(SlotRegistry)
+    const fiber = ctx.use(SlotRegistry)
     try {
       await fiber
       const slots = ctx.slots as { registerFactory(options: object, component: unknown): () => void }
       slots.registerFactory({
         name: 'provider.tool-owner', scope: 'root',
-        children: { 'tool.call.toolview': { kind: 'keyed', scope: 'session' } },
+        children: {
+          'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+          'conversation.input.model.options': { kind: 'list', scope: 'session' },
+          'conversation.input.reference.icon': { kind: 'keyed', scope: 'session', inline: true },
+        },
       }, Component)
       const provider = clientInspectProviders(ctx).find(item => item.manifest.id === 'Slots')!
       const result = await provider.query('listSubTree', { root: 'tool.call.toolview' }, {} as never)
@@ -26,6 +30,15 @@ describe('Client inspect providers', () => {
       }
       for (const phase of ['preparing', 'start', 'result']) expect(owner).toContain(`phase: '${phase}'`)
       expect(owner).not.toContain('truncated')
+      const options = await provider.query('listSubTree', { root: 'conversation.input.model.options' }, {} as never)
+      const menuOwner = (options as typeof selected).selected.catalog.ownerProps.join('\n')
+      expect(menuOwner).toContain('ModelMenuOptions')
+      expect(menuOwner).toContain('openPane: (pane: ModelMenuPaneRef) => void')
+      const icon = await provider.query('listSubTree', { root: 'conversation.input.reference.icon' }, {} as never)
+      const iconOwner = (icon as typeof selected).selected.catalog.ownerProps.join('\n')
+      expect(iconOwner).toContain('reference: string')
+      expect(iconOwner).toContain('size: number')
+      expect(iconOwner).toContain('className: string | undefined')
     } finally {
       await fiber.dispose()
     }
@@ -33,7 +46,7 @@ describe('Client inspect providers', () => {
 
   it('reports strictly discriminated Slot and Factory topology nodes', async () => {
     const ctx = new Context()
-    const fiber = ctx.plugin(SlotRegistry)
+    const fiber = ctx.use(SlotRegistry)
     await fiber
     const slots = ctx.slots as {
       registerFactory(options: object, component: unknown): () => void

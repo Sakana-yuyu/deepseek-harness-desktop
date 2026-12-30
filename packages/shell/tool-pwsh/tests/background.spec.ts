@@ -1,21 +1,28 @@
+import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import { createUnpublishedSession, MemorySessionDataService, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session/types'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import * as ToolTasks from '@deepseek-ai/dsh-tool-jobs'
+import { SandboxPreparationError } from '@deepseek-ai/dsh-sandbox'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcess } from '@deepseek-ai/dsh-shell'
 import { renderPwshPromoted } from '../src/render.ts'
 import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 import * as BashEnvPlugin from '@deepseek-ai/dsh-shell-env'
 import { processSources, ringDelta } from '../src/background.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 const testToolSignal = new AbortController().signal
 
@@ -83,22 +90,26 @@ class FakePwsh extends ShellExecutor {
 
 async function setup() {
   const ctx = new Context()
-  await ctx.plugin(SystemPrompt)
-  await ctx.plugin(ToolRuntime)
-  await ctx.plugin(AgentRegistry)
-  await ctx.plugin(LocalJobRegistry, { pumpPollMs: 5 })
-  await ctx.plugin(ToolTasks)
-  await ctx.plugin(BashEnvPlugin)
-  await ctx.plugin(FakePwsh)
-  await ctx.plugin(ToolPwsh)
+  provideWorkingDirectoryFixture(ctx)
+  await ctx.use(MemorySessionDataService)
+  await ctx.use(SessionProjectionRegistry)
+  await ctx.use(SystemPrompt)
+  await ctx.use(ToolRuntime)
+  await ctx.use(NativeToolRegistry)
+  await ctx.use(AgentRegistry)
+  await ctx.use(LocalJobRegistry, { pumpPollMs: 5 })
+  await ctx.use(ToolTasks)
+  await ctx.use(BashEnvPlugin)
+  await ctx.use(FakePwsh)
+  await ctx.use(ToolPwsh)
   return { ctx, pwsh: ctx.shell as FakePwsh }
 }
 
 let callCounter = 0
 function call(ctx: Context, args: Record<string, unknown>) {
-  return ctx.tools.execute({
+  return executeToolFixture(ctx, {
     signal: testToolSignal,
-    callId: ToolCallId(`pwsh-background-${++callCounter}`),
+    callId: brandString<ToolCallId>(`pwsh-background-${++callCounter}`),
     name: 'pwsh',
     arguments: args,
   })
@@ -147,6 +158,20 @@ describe('background pwsh output', () => {
     expect(jobs.get(job!.id).detail).toBe('exit code: 0')
   })
 
+  it('omits job description when a background pwsh call omits description', async () => {
+    const { ctx, pwsh } = await setup()
+    const scripted = observableProcess({ stdout: { text: 'ok\n' }, stderr: { text: '' } })
+    pwsh.backgroundHandler = () => scripted.proc
+
+    await call(ctx, { command: 'Write-Output ok', run_in_background: true })
+    const job = ctx.jobs.list()[0]
+    expect(job).toBeDefined()
+    expect(job?.label).toBe('Write-Output ok')
+    expect(job?.description).toBeUndefined()
+    scripted.finish()
+    await until(() => ctx.jobs.get(job!.id).status === 'completed' ? true : undefined)
+  })
+
   it('a failing reader warns once and never fakes a terminal state onto the running job', async () => {
     const { ctx, pwsh } = await setup()
     const warn = vi.fn()
@@ -179,7 +204,7 @@ describe('background pwsh output', () => {
     proc.exitCode = 0
     resolveDone()
     await until(() => jobs.get(job!.id).status !== 'running' ? true : undefined)
-    expect(jobs.get(job!.id)).toMatchObject({ status: 'completed', detail: 'exit code: 0' })
+    expect(jobs.get(job!.id)).toMatchObject({ status: 'completed', detail: 'exit code: 0', exitCode: 0 })
   })
 
   it('a silent process settles with an empty ring', async () => {
@@ -201,30 +226,32 @@ describe('background pwsh output', () => {
 describe('owned background output (pwsh)', () => {
   it('keeps an owned background run under the owning session', async () => {
     const { ctx, pwsh } = await setup()
-    const ownerId = SessionId('pwsh-background-owner')
+    const ownerId = brandString<SessionId>('pwsh-background-owner')
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
+      model: unsupportedModel(),
       inbox: unsupportedInbox(),
       status: 'idle',
       ctx,
       send: () => {},
       followup: () => {},
+      wake: () => {},
       steer: () => {},
       inject: () => {},
       cancel: () => {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(owner)
+    registerTestAgent(ctx, owner)
     const scripted = observableProcess()
     pwsh.backgroundHandler = () => scripted.proc
-    await ctx.tools.execute({
+    await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('pwsh-background-owned'),
+      callId: brandString<ToolCallId>('pwsh-background-owned'),
       name: 'pwsh',
       arguments: { command: 'Get-Slow', description: 'test command', run_in_background: true },
       agent: owner,
@@ -284,15 +311,22 @@ describe('foreground commands as jobs (pwsh)', () => {
     const scripted = runningExecution('early-output\n')
     pwsh.backgroundHandler = () => scripted.proc
 
-    const result = await call(ctx, { command: 'Get-Slow', description: 'test command', timeoutMs: 250 })
+    const pending = call(ctx, { command: 'Get-Slow', description: 'test command', timeoutMs: 250 })
+    const initial = await until(() => ctx.jobs.list()[0])
+    expect(initial.attached).toBe(true)
+    const result = await pending
     const body = (result.content[0] as { text: string }).text
     expect(body).toContain('early-output')
-    expect(body).toContain('moved to background job pwsh-1]')
-    expect(body).toContain('read newer output with job_output, stop it with job_kill')
+    const jobId = ctx.jobs.list()[0]?.id
+    expect(jobId).toBe(initial.id)
+    expect(jobId).toMatch(/^pwsh-[0-9a-f]{16}$/)
+    expect(body).toContain(`moved to background job ${jobId}]`)
+    expect(body.endsWith(`moved to background job ${jobId}]`)).toBe(true)
 
     const jobs = ctx.jobs
     const job = jobs.list()[0]
-    expect(job).toMatchObject({ id: 'pwsh-1', kind: 'pwsh', status: 'running' })
+    expect(job).toMatchObject({ id: jobId, kind: 'pwsh', status: 'running', description: 'test command' })
+    expect(job?.attached).toBeUndefined()
     // The hand-over was one consuming read: the next read repeats nothing.
     expect(jobs.read(job!.id).chunks).toEqual([])
     scripted.finish()
@@ -335,10 +369,58 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('a command whose start fails reports the failure as an error result and leaves no job behind', async () => {
     const { ctx, pwsh } = await setup()
-    pwsh.backgroundHandler = () => { throw new Error('spawn pwsh ENOENT') }
+    pwsh.backgroundHandler = () => { throw Object.assign(new Error('spawn pwsh EACCES'), { code: 'EACCES' }) }
     const result = await call(ctx, { command: 'Get-Missing', description: 'test command' })
+    expect(result).toMatchObject({
+      isError: true,
+      error: { info: { name: 'SubprocessError', code: 'SUBPROCESS_SPAWN_FAILED' } },
+    })
+    expect((result.content[0] as { text: string }).text).toBe('Error: cannot start "pwsh": spawn pwsh EACCES')
+    expect(ctx.jobs.list()).toEqual([])
+  })
+
+  it('a spawn that fails after the process published reports a coded failure', async () => {
+    const { ctx, pwsh } = await setup()
+    pwsh.backgroundHandler = () => {
+      const started = observableProcess()
+      started.finish()
+      return Object.assign(started.proc, {
+        result: () => Promise.reject(Object.assign(new Error('spawn pwsh ENOENT'), { code: 'ENOENT' })),
+      })
+    }
+    const result = await call(ctx, { command: 'Get-ChildItem', description: 'test command' })
+    expect(result).toMatchObject({
+      isError: true,
+      error: { info: { name: 'SubprocessError', code: 'SUBPROCESS_SPAWN_NOT_FOUND' } },
+    })
+    expect(ctx.jobs.list()).toEqual([])
+  })
+
+  it('a job stopped from outside before its process published reports the stop', async () => {
+    const { ctx, pwsh } = await setup()
+    vi.spyOn(pwsh, 'execute').mockImplementation(spec => new Promise((_resolve, reject) => {
+      spec.signal?.addEventListener('abort', () => { reject(new Error('preparation stopped')) }, { once: true })
+    }))
+    const pending = call(ctx, { command: 'Get-ChildItem', description: 'test command' })
+    await vi.waitFor(() => { expect(ctx.jobs.list()).toHaveLength(1) })
+    ctx.jobs.kill(ctx.jobs.list()[0]!.id, undefined, 'cancelled by the user')
+    const result = await pending
     expect(result.isError).toBe(true)
-    expect((result.content[0] as { text: string }).text).toBe('Error: spawn pwsh ENOENT')
+    expect((result.content[0] as { text: string }).text).toBe('Error: preparation stopped; cancelled by the user')
+    expect(ctx.jobs.list()).toEqual([])
+  })
+
+  it('a Windows ACL preparation failure keeps its name and code through the job path', async () => {
+    const { ctx, pwsh } = await setup()
+    const cause = new Error('SetNamedSecurityInfoW failed (Win32 5): C:\\ws')
+    pwsh.backgroundHandler = () => {
+      throw new SandboxPreparationError('sandbox-local: windows-acl workspace grant failed', 'SANDBOX_PREPARATION_FAILED', { cause })
+    }
+    const result = await call(ctx, { command: 'Get-ChildItem', description: 'test command' })
+    expect(result).toMatchObject({
+      isError: true,
+      error: { info: { name: 'SandboxPreparationError', code: 'SANDBOX_PREPARATION_FAILED' } },
+    })
     expect(ctx.jobs.list()).toEqual([])
   })
 
@@ -347,9 +429,9 @@ describe('foreground commands as jobs (pwsh)', () => {
     const scripted = runningExecution('')
     pwsh.backgroundHandler = () => scripted.proc
     const controller = new AbortController()
-    const pending = ctx.tools.execute({
+    const pending = executeToolFixture(ctx, {
       signal: controller.signal,
-      callId: ToolCallId('pwsh-call-aborted'),
+      callId: brandString<ToolCallId>('pwsh-call-aborted'),
       name: 'pwsh',
       arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 5_000 },
     })
@@ -370,17 +452,33 @@ describe('foreground commands as jobs (pwsh)', () => {
     scripted.proc.kill = () => true
     pwsh.backgroundHandler = () => scripted.proc
     const controller = new AbortController()
-    const pending = ctx.tools.execute({
+    const pending = executeToolFixture(ctx, {
       signal: controller.signal,
-      callId: ToolCallId('pwsh-call-aborted-slow-kill'),
+      callId: brandString<ToolCallId>('pwsh-call-aborted-slow-kill'),
       name: 'pwsh',
       arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 100 },
     })
     const job = await until(() => ctx.jobs.list()[0])
+    expect(job.attached).toBe(true)
+    const detached: string[] = []
+    ctx.jobs.events.subscribe({ owners: 'all' }, (event) => {
+      if (event.type === 'detached') detached.push(event.job.id)
+    })
     controller.abort()
     const result = await pending
     expect(result.isError).toBe(true)
-    expect(ctx.jobs.get(job.id).status).toBe('stopping')
+    const lingering = ctx.jobs.get(job.id)
+    expect(lingering.status).toBe('stopping')
+    expect(lingering.attached).toBeUndefined()
+    expect(detached).toEqual([job.id])
+    const listed = await executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: brandString<ToolCallId>('pwsh-call-aborted-slow-kill-list'),
+      name: 'job_list',
+      arguments: {},
+    })
+    expect(listed.isError).toBe(false)
+    expect((listed.content[0] as { text: string }).text).toContain(job.id)
     scripted.finish()
     await until(() => ctx.jobs.get(job.id).status === 'completed' ? true : undefined)
   })
@@ -401,31 +499,33 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('registers the job under the calling agent and stops it through the registry kill', async () => {
     const { ctx, pwsh } = await setup()
-    const ownerId = SessionId('pwsh-promote-owner')
+    const ownerId = brandString<SessionId>('pwsh-promote-owner')
     const owner: Agent = {
       id: ownerId,
       options: {},
-      session: Session.create(ownerId, undefined, {
-        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      session: await createUnpublishedSession(ctx, {
+        id: ownerId, header: { version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false },
       }),
+      model: unsupportedModel(),
       inbox: unsupportedInbox(),
       status: 'idle',
       ctx,
       send: () => {},
       followup: () => {},
+      wake: () => {},
       steer: () => {},
       inject: () => {},
       cancel: () => {},
       runMaintenance: task => task(new AbortController().signal),
       whenIdle: () => Promise.resolve(),
     }
-    ctx.agents.register(owner)
+    registerTestAgent(ctx, owner)
     const scripted = runningExecution('')
     pwsh.backgroundHandler = () => scripted.proc
 
-    const result = await ctx.tools.execute({
+    const result = await executeToolFixture(ctx, {
       signal: testToolSignal,
-      callId: ToolCallId('pwsh-observe-promote-owned'),
+      callId: brandString<ToolCallId>('pwsh-observe-promote-owned'),
       name: 'pwsh',
       arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 250 },
       agent: owner,
@@ -450,13 +550,17 @@ describe('foreground commands as jobs (pwsh)', () => {
     // job-backed variant is registered, but admission refuses at the start
     // and the call runs under the executor's deadline instead.
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakePwsh)
-    await ctx.plugin(ToolPwsh)
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakePwsh)
+    await ctx.use(ToolPwsh)
     const pwsh = ctx.shell as FakePwsh
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     const specs: ShellExecSpec[] = []
@@ -487,14 +591,18 @@ describe('foreground commands as jobs (pwsh)', () => {
 
   it('keeps the kill deadline and the plain timeout parameter when keeping timed-out commands is off', async () => {
     const ctx = new Context()
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(LocalJobRegistry)
-    await ctx.plugin(ToolTasks)
-    await ctx.plugin(BashEnvPlugin)
-    await ctx.plugin(FakePwsh)
-    await ctx.plugin(ToolPwsh, { promoteOnTimeout: false })
+    provideWorkingDirectoryFixture(ctx)
+    await ctx.use(PersistedSessionDataService)
+    await ctx.use(SessionProjectionRegistry)
+    await ctx.use(SystemPrompt)
+    await ctx.use(ToolRuntime)
+    await ctx.use(NativeToolRegistry)
+    await ctx.use(AgentRegistry)
+    await ctx.use(LocalJobRegistry)
+    await ctx.use(ToolTasks)
+    await ctx.use(BashEnvPlugin)
+    await ctx.use(FakePwsh)
+    await ctx.use(ToolPwsh, { promoteOnTimeout: false })
     const pwsh = ctx.shell as FakePwsh
     const specs: ShellExecSpec[] = []
     pwsh.foregroundHandler = (spec) => {
@@ -531,9 +639,7 @@ describe('foreground commands as jobs (pwsh)', () => {
 describe('renderPwshPromoted', () => {
   it('pins the promoted text with and without pre-promotion output', () => {
     expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 120_000, output: '' })).toBe(
-      '[still running after 120000ms; moved to background job pwsh-7]\n'
-      + 'The command keeps running in the background. You will be notified when it finishes; '
-      + 'read newer output with job_output, stop it with job_kill.',
+      '[still running after 120000ms; moved to background job pwsh-7]',
     )
     expect(renderPwshPromoted({ jobId: 'pwsh-7', timeoutMs: 250, output: 'partial' }))
       .toContain('partial\n[still running after 250ms; moved to background job pwsh-7]')

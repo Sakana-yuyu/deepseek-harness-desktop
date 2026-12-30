@@ -1,19 +1,14 @@
 /**
- * Generic stdio language-server backend for `ctx.lsp`. One plugin instance configures a named table
- * of server commands and registers one isolated provider for each entry. Every provider lazily
- * single-flights one server process per canonical workspace target, serves transient-open queries
- * through it, and replaces a selected transport that fails before or during the next read-only
- * query. Providers read sources through `ctx.fs` and launch servers through
- * `ctx.subprocess`, so both local and remote implementations share one host.
- *
- * Namespace plugin (named exports, no default export). Lifecycle is effect-scoped: disposal
- * unregisters from `ctx.lsp` and tears down every live server.
+ * Shares one lazily started language server per provider and canonical workspace. File reads and process
+ * launches must target the same host. Disposal unregisters providers and stops their servers.
+ * @see [What a query does](../README.md#what-a-query-does)
  * @module @deepseek-ai/dsh-lsp-stdio
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { LspError, LspProviderId } from '@deepseek-ai/dsh-lsp'
+import { LspError, type LspProviderId } from '@deepseek-ai/dsh-lsp'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type {
   LspProvider,
   LspProviderQuery,
@@ -26,19 +21,7 @@ import type { HostWorkspace } from './host.ts'
 import { LspInstance } from './instance.ts'
 import type { ConnectionSpawner } from './connection.ts'
 import type { InstanceSpec } from './instance.ts'
-
-export { canonicalizeWorkspace, readHostSource } from './host.ts'
-export { encodeMessage, MessageDecoder } from './framing.ts'
-export {
-  negotiatePositionEncoding,
-  normalizeHover,
-  normalizeLocations,
-  requestMethod,
-  supportsOperation,
-  supportsTransientOpen,
-} from './translate.ts'
-export { LspInstance } from './instance.ts'
-export { LspConnection } from './connection.ts'
+import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Cordis plugin name for loader diagnostics. */
 export const name = 'lsp-stdio'
@@ -117,6 +100,33 @@ function throwTeardownFailures(results: readonly PromiseSettledResult<void>[], m
 }
 
 /**
+ * A coded query failure whose instance teardown also failed. It keeps the query failure's `name`
+ * and `code` so tool results route on the query outcome; `cause` aggregates both failures. It does
+ * not keep the query failure's class, so route on `name` and `code`, not `instanceof`.
+ */
+class LspQueryTeardownError extends HarnessError {
+  constructor(query: HarnessError, teardown: unknown, cause: AggregateError) {
+    super(`${query.message}; language server teardown also failed: ${messageOf(teardown)}`, query.code, { cause })
+    this.name = query.name
+  }
+}
+
+/**
+ * Combine a query failure with the teardown failure of its instance. A `HarnessError` query
+ * failure keeps its identity on the combined error; any other query failure has no identity to keep
+ * and both surface as an `AggregateError`.
+ */
+function queryAndTeardownFailure(query: unknown, teardown: unknown): Error {
+  const both = new AggregateError([query, teardown], 'LSP operation and teardown failed')
+  return query instanceof HarnessError ? new LspQueryTeardownError(query, teardown, both) : both
+}
+
+/** Read a thrown value's message for a combined failure report. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
  * Register the configured stdio LSP providers. Resolves every executable at load (after credential
  * scrubbing) before publishing any provider; each process launches lazily on its first matching
  * query.
@@ -131,7 +141,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const stopSetupCancellation = ctx.on('internal/plugin', (fiber) => {
     // An async plugin callback must observe its own disposal before Cordis can
     // run effect cleanup, because unload otherwise waits for this callback.
-    if (fiber === ctx.fiber && fiber.uid === null) {
+    if (fiber === ctx.fiber && fiber.isDisposed) {
       setupAbort.abort(new Error('lsp-stdio setup disposed'))
     }
   })
@@ -233,7 +243,7 @@ class LocalLspProvider implements LspProvider {
     private readonly executable: string,
     private readonly spawner: ConnectionSpawner,
   ) {
-    this.id = LspProviderId(providerId)
+    this.id = brandString<LspProviderId>(providerId)
     this.extensionToLanguage = config.extensionToLanguage
   }
 
@@ -294,10 +304,7 @@ class LocalLspProvider implements LspProvider {
         }
         if (teardownOutcome?.status === 'rejected') {
           if (queryOutcome.status === 'rejected') {
-            throw new AggregateError(
-              [queryOutcome.reason, teardownOutcome.reason],
-              'LSP operation and teardown failed',
-            )
+            throw queryAndTeardownFailure(queryOutcome.reason, teardownOutcome.reason)
           }
           throw teardownOutcome.reason
         }

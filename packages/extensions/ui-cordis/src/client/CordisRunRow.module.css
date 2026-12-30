@@ -5,24 +5,37 @@
 }
 
 .row {
-  display: flex;
-  align-items: center;
   min-height: 32px;
 }
 
-.icon {
-  display: inline-flex;
-  flex: none;
-  margin-right: 8px;
+/* The header is a DisclosureRow. The `.card` prefix outranks that primitive's
+   single-class rules where both set a property. */
+.card .icon {
   color: var(--dsw-alias-state-business-primary);
 }
 
-.title {
+.card .title {
   flex: none;
   color: var(--dsw-alias-state-business-primary);
   font-size: 14px;
   font-weight: 500;
   line-height: 24px;
+}
+
+/* The header text may shrink, so a long summary is cut before the content
+   that follows the line. */
+.content {
+  flex: 1;
+  min-width: 0;
+}
+
+/* State readout and inspect button: the header's accessory, held at the
+   header's trailing edge whatever precedes it. */
+.trailing {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-inline-start: auto;
 }
 
 .separator {
@@ -53,7 +66,6 @@
 
 .status {
   flex: none;
-  margin-left: 8px;
   color: var(--dsw-alias-label-caption);
   font-size: 12px;
   line-height: 24px;
@@ -89,18 +101,23 @@
   opacity: 0;
 }
 
-.card:hover .inspect,
 .inspect:focus-visible {
   opacity: 1;
 }
 
-.inspect:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+@media (hover: hover) {
+  .card:hover .inspect {
+    opacity: 1;
+  }
+
+  .inspect:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .message {
   padding: 8px 12px;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-button-ghost-active-fill);
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
@@ -111,7 +128,7 @@
   min-width: 0;
   overflow: hidden;
   border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: 12px;
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-base);
 }
 
@@ -120,7 +137,7 @@
   padding: 10px 12px;
   overflow: auto;
   border: 0.5px solid var(--dsw-alias-border-l4);
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-markdown-code-block);
   color: var(--dsw-alias-label-secondary);
   font: var(--dsw-font-markdown-code-block-small);
@@ -131,4 +148,10 @@
 .business .output {
   border: none;
   border-radius: 0;
+}
+
+@media (hover: none) {
+  .inspect {
+    opacity: 1;
+  }
 }

@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { CompactionId } from '@deepseek-ai/dsh-compaction'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import LlmRuntime, {
   AssistantStreamAccumulator,
   BlockAssembler,
-  ToolCallId,
+  type ToolCallId,
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
@@ -57,7 +58,7 @@ const TEXT_CHUNKS: StreamChunk[] = [
   { type: 'finish', reason: { kind: 'stop' } },
 ]
 
-const COMPACTION_ID = CompactionId('replay-compaction')
+const COMPACTION_ID = brandString<CompactionId>('replay-compaction')
 
 /** Build a minimal session-JSONL string: a header line + the given events. */
 function sessionJsonl(
@@ -709,7 +710,7 @@ describe('parseSessionLog', () => {
   })
 
   it('synthesizes projected tool-call chunk envelopes from their argument count', () => {
-    const callId = ToolCallId('call-1')
+    const callId = brandString<ToolCallId>('call-1')
     const source = [
       JSON.stringify({ type: 'session', version: 0, id: 'packed-tool', createdAt: 0 }),
       JSON.stringify({ type: 'turn/start', data: { turn: 1 } }),
@@ -1312,7 +1313,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('serves derived chunks back, short-circuiting the adapter', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     // No adapter registered for 'm' — replay must not reach it.
     installLlmReplay(ctx, { file })
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
@@ -1327,8 +1328,8 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     function scriptedCall(argumentsDelta: string): StreamChunk[] {
       return [
         { type: 'block-start', index: 0, blockType: 'tool-call' },
-        { type: 'tool-call-delta', index: 0, id: ToolCallId('c1'), name: 'update_goal', argumentsDelta },
-        { type: 'block-end', index: 0, block: { type: 'tool-call', id: ToolCallId('c1'), name: 'update_goal', arguments: argumentsDelta } },
+        { type: 'tool-call-delta', index: 0, id: brandString<ToolCallId>('c1'), name: 'update_goal', argumentsDelta },
+        { type: 'block-end', index: 0, block: { type: 'tool-call', id: brandString<ToolCallId>('c1'), name: 'update_goal', arguments: argumentsDelta } },
         { type: 'finish', reason: { kind: 'tool-calls' } },
       ]
     }
@@ -1338,7 +1339,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       const overrideFile = join(dir, 'replay.override.json')
       writeFileSync(overrideFile, JSON.stringify([{ kind: 'chunks', chunks: scriptedCall(argumentsDelta) }]), 'utf8')
       const ctx = new Context()
-      await ctx.plugin(LlmRuntime)
+      await ctx.use(LlmRuntime)
       installLlmReplay(ctx, { file, overrideFile })
       return drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: requestMessages }))
     }
@@ -1395,7 +1396,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('registers a replay-only provider catalog when configured', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     const { dispose } = installLlmReplay(ctx, {
       file,
       providers: [
@@ -1418,7 +1419,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
               systemPromptUpdate: 'in-history',
               toolUpdate: 'addition-only',
             },
-            { id: 'pro', name: 'Pro', description: 'Larger model', reasoningEfforts: ['high'] },
+            { id: 'pro', name: 'Pro', description: 'Larger model', reasoningEfforts: ['high'], badge: { text: { en: 'New', zh: '新' }, tone: 'info' } },
           ],
         },
         { id: 'empty' },
@@ -1431,7 +1432,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     ])
     await expect(ctx.llm.listModels('deepseek')).resolves.toEqual([
       { provider: 'deepseek', id: 'flash', name: 'flash', inputModalities: ['text', 'image'] },
-      { provider: 'deepseek', id: 'pro', name: 'Pro', description: 'Larger model' },
+      { provider: 'deepseek', id: 'pro', name: 'Pro', description: 'Larger model', badge: { text: { en: 'New', zh: '新' }, tone: 'info' } },
     ])
     await expect(ctx.llm.listModels('empty')).resolves.toEqual([])
     await expect(ctx.llm.resolveModelInfo('deepseek', 'flash')).resolves.toMatchObject({
@@ -1470,7 +1471,11 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       maxDelayMs: 10_000,
       jitterRatio: 0.1,
     })
-    expect(await drain(ctx.llm.stream({ provider: 'deepseek', model: 'pro', messages: [] }))).toEqual(TEXT_CHUNKS)
+    const prepared = await ctx.llm.prepareCall({
+      provider: 'deepseek', model: 'flash',
+    }, undefined, (controls, model) => ({ ...controls, reasoningEffort: model.reasoning!.efforts[0]!.id }))
+    expect(prepared.config.reasoningEffort).toBe('off')
+    expect(await drain(prepared.stream({ ...prepared.config, messages: [] }))).toEqual(TEXT_CHUNKS)
 
     dispose()
     expect(ctx.llm.listProviders()).toEqual([])
@@ -1479,7 +1484,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('rejects an invalid replay-provider retry policy during registration', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
 
     expect(() => {
       installLlmReplay(ctx, {
@@ -1497,7 +1502,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     ]
     writeLog(TEXT_CHUNKS, second)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file })
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(second)
@@ -1506,8 +1511,8 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('settles official DeepSeek request extensions before replayed chunks', async () => {
     writeLog(TEXT_CHUNKS, TEXT_CHUNKS, TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
+    await ctx.use(LlmRuntime)
+    await ctx.use(DeepSeekLlmApiExtensionRegistry)
     const accepted = vi.fn()
     ctx.deepseekLlmApiExtensions.register('test_replay', {
       prepare: () => ({ value: { version: 1 }, accept: accepted }),
@@ -1533,8 +1538,8 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('accepts anonymous official extensions and tolerates an absent optional registry', async () => {
     writeLog(TEXT_CHUNKS)
     const withRegistry = new Context()
-    await withRegistry.plugin(LlmRuntime)
-    await withRegistry.plugin(DeepSeekLlmApiExtensionRegistry)
+    await withRegistry.use(LlmRuntime)
+    await withRegistry.use(DeepSeekLlmApiExtensionRegistry)
     const accepted = vi.fn()
     withRegistry.deepseekLlmApiExtensions.register('test_replay', {
       prepare: () => ({ value: { version: 1 }, accept: accepted }),
@@ -1544,7 +1549,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     expect(accepted).toHaveBeenCalledOnce()
 
     const withoutRegistry = new Context()
-    await withoutRegistry.plugin(LlmRuntime)
+    await withoutRegistry.use(LlmRuntime)
     installLlmReplay(withoutRegistry, { file })
     await expect(drain(withoutRegistry.llm.stream({ provider: 'deepseek-official', model: 'm', messages: [] })))
       .resolves.toEqual(TEXT_CHUNKS)
@@ -1559,8 +1564,8 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       { kind: 'throw', chunks: [], message: 'empty body', code: 'EMPTY_RESPONSE', accepted: true },
     ]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
+    await ctx.use(LlmRuntime)
+    await ctx.use(DeepSeekLlmApiExtensionRegistry)
     const accepted = vi.fn()
     ctx.deepseekLlmApiExtensions.register('test_replay', {
       prepare: () => ({ value: { version: 1 }, accept: accepted }),
@@ -1583,7 +1588,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       { kind: 'throw', chunks: [], message: 'bad', code: 'X', accepted: 'yes' },
     ]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     expect(() => { installLlmReplay(ctx, { file, overrideFile }) }).toThrow(/accepted must be a boolean/)
   })
 
@@ -1595,7 +1600,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       { kind: 'throw', chunks: partial, message: 'unauthorized', code: 'AUTH' },
     ]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile })
 
     const seen: StreamChunk[] = []
@@ -1610,7 +1615,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     const overrideFile = join(dir, 'replay.override.json')
     writeFileSync(overrideFile, JSON.stringify([{ kind: 'hang' }]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile })
 
     const controller = new AbortController()
@@ -1626,7 +1631,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('fails loud when the script is exhausted', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file })
     await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))
     await expect(drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).rejects.toThrow(/exhausted/)
@@ -1635,7 +1640,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('aborts mid-replay when the signal is already set', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file })
     const controller = new AbortController()
     controller.abort()
@@ -1646,7 +1651,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('removes the waterfall listener when the owning fiber is disposed (HMR safety)', async () => {
     writeLog(TEXT_CHUNKS, TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
 
     // A real adapter to fall through to AFTER dispose, proving the listener is gone.
     class FallthroughAdapter extends LlmAdapter {
@@ -1656,7 +1661,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     }
     ctx.llm.registerAdapter(['m'], new FallthroughAdapter())
 
-    const fiber = await ctx.plugin(Object.assign((inner: Context) => {
+    const fiber = await ctx.use(Object.assign((inner: Context) => {
       installLlmReplay(inner, { file })
     }, { inject: ['llm'] }))
 
@@ -1675,7 +1680,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     // A kind the union does not know — hand-edited/drifted sidecar data.
     writeFileSync(overrideFile, JSON.stringify([{ kind: 'bogus' }]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     expect(() => installLlmReplay(ctx, { file, overrideFile })).toThrow(/unknown kind/)
   })
 
@@ -1685,7 +1690,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     const readyFile = join(dir, 'stream-ready')
     writeFileSync(overrideFile, JSON.stringify([{ kind: 'hang', readyFile }]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile })
     const controller = new AbortController()
     const iterator = ctx.llm.stream({ provider: 'm', model: 'm', messages: [], signal: controller.signal })[Symbol.asyncIterator]()
@@ -1709,7 +1714,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       { kind: 'throw', chunks: partial, message: 'unauthorized', code: 'AUTH' },
     ]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile })
     const controller = new AbortController()
     controller.abort()
@@ -1724,7 +1729,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     const overrideFile = join(dir, 'replay.override.json')
     writeFileSync(overrideFile, JSON.stringify([{ kind: 'hang' }]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile })
     const controller = new AbortController()
     controller.abort()
@@ -1738,7 +1743,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('rejects a paceMs that is not a non-negative integer', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     expect(() => installLlmReplay(ctx, { file, paceMs: -1 })).toThrow(/paceMs/)
     expect(() => installLlmReplay(ctx, { file, paceMs: 1.5 })).toThrow(/paceMs/)
   })
@@ -1746,7 +1751,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('paces chunk yields when paceMs is set (each chunk waits at least the pace)', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, paceMs: 10 })
     const started = performance.now()
     const chunks = await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))
@@ -1758,7 +1763,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('aborting DURING a pace wait cancels the stream promptly', async () => {
     writeLog(TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, paceMs: 60_000 })
     const controller = new AbortController()
     const pending = drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [], signal: controller.signal }))
@@ -1772,7 +1777,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('assertConsumed passes only after every recorded call replayed', async () => {
     writeLog(TEXT_CHUNKS, TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     const handle = installLlmReplay(ctx, { file })
     await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))
     // One of two recorded calls consumed — the underrun must name the gap.
@@ -1789,7 +1794,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
       { kind: 'throw', chunks: partial, message: 'boom', code: 'STREAM_CLOSED' },
     ]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file, overrideFile, paceMs: 10 })
     const started = performance.now()
     await expect(drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).rejects.toThrow('boom')
@@ -1799,7 +1804,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
   it('assertConsumed names an underrunning identified session by its id', async () => {
     writeLog(TEXT_CHUNKS, TEXT_CHUNKS)
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     const handle = installLlmReplay(ctx, { file })
     const sessionId = 'live-underrun' as NonNullable<GenerateOptions['sessionId']>
     await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [], sessionId }))
@@ -1811,7 +1816,7 @@ describe('installLlmReplay (through the real LlmRuntime)', () => {
     const childFile = join(dir, 'session.1.jsonl')
     writeFileSync(childFile, replaySessionJsonl([TEXT_CHUNKS], { id: 'child', createdAt: 10 }), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     const handle = installLlmReplay(ctx, { file, childFiles: [childFile] })
     await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [], sessionId: 'live-parent' as NonNullable<GenerateOptions['sessionId']> }))
     // The child script never bound: the scenario drove fewer sessions than recorded.
@@ -1993,7 +1998,7 @@ describe('installLlmReplay (per-session keying)', () => {
     const parentFile = writeSession('session.jsonl', { id: 'rec-parent', createdAt: 100 }, [TEXT_CHUNKS])
     const childFile = writeSession('session.1.jsonl', { id: 'rec-child', createdAt: 200 }, [second])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile, childFiles: [childFile] })
     // The first live session to call binds to the parent script; a different
     // live session id binds to the child script — regardless of recorded ids.
@@ -2009,7 +2014,7 @@ describe('installLlmReplay (per-session keying)', () => {
     const parentFile = writeSession('session.jsonl', { id: 'p', createdAt: 1 }, [TEXT_CHUNKS, a2])
     const childFile = writeSession('session.1.jsonl', { id: 'c', createdAt: 2 }, [second, b2])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile, childFiles: [childFile] })
     // Interleave: A#1, B#1, A#2, B#2 — each cursor advances per-session.
     expect(await drain(ctx.llm.stream(live('A')))).toEqual(TEXT_CHUNKS)
@@ -2025,9 +2030,9 @@ describe('installLlmReplay (per-session keying)', () => {
         index: 0,
         block: {
           type: 'tool-call',
-          id: ToolCallId('send-child'),
+          id: brandString<ToolCallId>('send-child'),
           name: 'send_message',
-          arguments: '{"agent_id":"{{session:2}}"}',
+          arguments: '{"agent":"{{session:2}}"}',
         },
       },
       { type: 'finish', reason: { kind: 'stop' } },
@@ -2035,7 +2040,7 @@ describe('installLlmReplay (per-session keying)', () => {
     const parentFile = writeSession('session.jsonl', { id: '{{session:1}}', createdAt: 1 }, [TEXT_CHUNKS, reference])
     const childFile = writeSession('session.1.jsonl', { id: '{{session:2}}', createdAt: 2 }, [second])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile, childFiles: [childFile] })
 
     expect(await drain(ctx.llm.stream(live('live-parent')))).toEqual(TEXT_CHUNKS)
@@ -2046,9 +2051,9 @@ describe('installLlmReplay (per-session keying)', () => {
         index: 0,
         block: {
           type: 'tool-call',
-          id: ToolCallId('send-child'),
+          id: brandString<ToolCallId>('send-child'),
           name: 'send_message',
-          arguments: '{"agent_id":"live-child"}',
+          arguments: '{"agent":"live-child"}',
         },
       },
       { type: 'finish', reason: { kind: 'stop' } },
@@ -2063,55 +2068,16 @@ describe('installLlmReplay (per-session keying)', () => {
     const parentFile = writeSession('session.jsonl', { id: '{{session:1}}', createdAt: 1 }, [reference])
     const childFile = writeSession('session.1.jsonl', { id: '{{session:2}}', createdAt: 2 }, [second])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile, childFiles: [childFile] })
 
     await expect(drain(ctx.llm.stream(live('live-parent')))).rejects.toThrow(/used before.*bound/)
   })
 
-  it('learns a background child id from its started-subagent tool result', async () => {
-    const reference: StreamChunk[] = [
-      { type: 'text-delta', index: 0, text: '{{session:2}}' },
-      { type: 'finish', reason: { kind: 'stop' } },
-    ]
-    const parentFile = writeSession('session.jsonl', { id: '{{session:1}}', createdAt: 1 }, [reference])
-    const childFile = writeSession('session.1.jsonl', { id: '{{session:2}}', createdAt: 2 }, [second])
-    const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    installLlmReplay(ctx, { file: parentFile, childFiles: [childFile] })
-    const options: GenerateOptions = {
-      ...live('live-parent'),
-      messages: [createUserMessage({
-        content: [{ type: 'text', text: 'started subagent live-child-before-call started subagent live-child-before-call' }],
-        source: { kind: 'user' },
-      })],
-    }
-
-    expect(await drain(ctx.llm.stream(options))).toEqual([
-      { type: 'text-delta', index: 0, text: 'live-child-before-call' },
-      { type: 'finish', reason: { kind: 'stop' } },
-    ])
-  })
-
-  it('ignores started-subagent text after every recorded session has bound', async () => {
-    const parentFile = writeSession('session.jsonl', { id: '{{session:1}}', createdAt: 1 }, [TEXT_CHUNKS])
-    const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    installLlmReplay(ctx, { file: parentFile })
-
-    expect(await drain(ctx.llm.stream({
-      ...live('live-parent'),
-      messages: [createUserMessage({
-        content: [{ type: 'text', text: 'started subagent unrecorded-child' }],
-        source: { kind: 'user' },
-      })],
-    }))).toEqual(TEXT_CHUNKS)
-  })
-
   it('treats a call with no sessionId as the single anonymous (primary) session', async () => {
     const parentFile = writeSession('session.jsonl', { id: 'p', createdAt: 1 }, [TEXT_CHUNKS])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile })
     // No sessionId at all — the legacy single-session path.
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
@@ -2120,7 +2086,7 @@ describe('installLlmReplay (per-session keying)', () => {
   it('fails loud when more distinct live sessions call than were recorded', async () => {
     const parentFile = writeSession('session.jsonl', { id: 'p', createdAt: 1 }, [TEXT_CHUNKS])
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, { file: parentFile }) // only ONE recorded session
     expect(await drain(ctx.llm.stream(live('first')))).toEqual(TEXT_CHUNKS)
     // A SECOND distinct live session has no script to bind to.
@@ -2151,11 +2117,17 @@ describe('apply (the plugin entry)', () => {
   it('installs replay and its catalog from explicit config', async () => {
     writeFileSync(file, replaySessionJsonl([TEXT_CHUNKS]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx, {
       file,
       providers: [
-        { id: 'm', models: [{ id: 'm', inputModalities: ['image'] }, { id: 'text' }] },
+        {
+          id: 'm',
+          models: [
+            { id: 'm', inputModalities: ['image'], reasoningEfforts: ['low'] },
+            { id: 'text' },
+          ],
+        },
         { id: 'empty' },
       ],
       paceMs: 1,
@@ -2168,7 +2140,7 @@ describe('apply (the plugin entry)', () => {
   it('declares flat image request pricing only for models that configure it', async () => {
     writeFileSync(file, replaySessionJsonl([TEXT_CHUNKS]), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     installLlmReplay(ctx, {
       file,
       providers: [{
@@ -2227,6 +2199,18 @@ describe('apply (the plugin entry)', () => {
     )
   })
 
+  it.each([
+    ['a non-object', '1017'],
+    ['blank text', { text: ' ', tone: 'info' }],
+    ['translations without English', { text: { zh: '新' }, tone: 'info' }],
+    ['a blank translation', { text: { en: 'New', zh: '' }, tone: 'info' }],
+    ['an unknown tone', { text: '1017', tone: 'accent' }],
+  ])('rejects a badge with %s during load', (_case, badge) => {
+    const ctx = new Context()
+    const providers: NonNullable<Config['providers']> = [{ id: 'm', models: [{ id: 'm', badge: badge as never }] }]
+    expect(() => { apply(ctx, { file, providers }) }).toThrow('llm-replay: provider "m" model "m" badge needs non-blank text')
+  })
+
   it('rejects an unknown systemPromptUpdate mode during load', () => {
     const ctx = new Context()
     const providers = [{ id: 'm', models: [{ id: 'm', systemPromptUpdate: 'leading' }] }] as unknown as
@@ -2255,7 +2239,7 @@ describe('apply (the plugin entry)', () => {
     process.env.DSH_SNAPSHOT_FILE = file
     process.env.DSH_SNAPSHOT_OVERRIDE = overrideFile
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx)
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
   })
@@ -2265,7 +2249,7 @@ describe('apply (the plugin entry)', () => {
     process.env.DSH_SNAPSHOT_FILE = file
     delete process.env.DSH_SNAPSHOT_OVERRIDE
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx)
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
   })
@@ -2273,14 +2257,14 @@ describe('apply (the plugin entry)', () => {
   it('throws when no fixture path is given by config or env', async () => {
     delete process.env.DSH_SNAPSHOT_FILE
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     expect(() => { apply(ctx, {}) }).toThrow(/a fixture path is required/)
   })
 
   it('treats an empty-string fixture path as missing', async () => {
     delete process.env.DSH_SNAPSHOT_FILE
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     expect(() => { apply(ctx, { file: '' }) }).toThrow(/a fixture path is required/)
   })
 
@@ -2294,7 +2278,7 @@ describe('apply (the plugin entry)', () => {
     const childFile = join(dir, 'session.1.jsonl')
     writeFileSync(childFile, replaySessionJsonl([childSecond], { id: 'c', createdAt: 2 }), 'utf8')
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx, { file, childFiles: [childFile] })
     const live = (id: string): GenerateOptions =>
       ({ provider: 'm', model: 'm', messages: [], sessionId: id as NonNullable<GenerateOptions['sessionId']> })
@@ -2314,7 +2298,7 @@ describe('apply (the plugin entry)', () => {
     process.env.DSH_SNAPSHOT_FILE = file
     process.env.DSH_SNAPSHOT_CHILD_FILES = childFile // single entry, no delimiter needed
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx)
     const live = (id: string): GenerateOptions =>
       ({ provider: 'm', model: 'm', messages: [], sessionId: id as NonNullable<GenerateOptions['sessionId']> })
@@ -2327,7 +2311,7 @@ describe('apply (the plugin entry)', () => {
     process.env.DSH_SNAPSHOT_FILE = file
     process.env.DSH_SNAPSHOT_CHILD_FILES = ''
     const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
+    await ctx.use(LlmRuntime)
     apply(ctx)
     expect(await drain(ctx.llm.stream({ provider: 'm', model: 'm', messages: [] }))).toEqual(TEXT_CHUNKS)
   })

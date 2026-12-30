@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createLayoutStore } from '../src/client/stores.ts'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createLayoutStore, saveLayoutWidths } from '../src/client/stores.ts'
 import type { MainPanelId } from '../src/client/service.ts'
 
 beforeEach(() => { vi.stubGlobal('innerWidth', 1920) })
@@ -74,6 +75,81 @@ describe('createLayoutStore', () => {
     expect(store.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
     actions.setViewportWidth(980)
     expect(store.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+  })
+})
+
+describe('saved widths', () => {
+  const restored = (saved: unknown) => {
+    const { sidebar, rightbar } = createLayoutStore(saved).create().getSnapshot().layoutInfo
+    return { sidebar, rightbar }
+  }
+
+  it('restores saved sidebar and right panel widths', () => {
+    expect(restored({ sidebar: 360, rightbar: 640 })).toEqual({ sidebar: 360, rightbar: 640 })
+    expect(restored({ sidebar: 300, rightbar: null })).toEqual({ sidebar: 300, rightbar: null })
+  })
+
+  it('clamps saved widths into their drag ranges and leaves the right ceiling to the frame', () => {
+    expect(restored({ sidebar: 1, rightbar: 1 })).toEqual({ sidebar: 264, rightbar: 300 })
+    expect(restored({ sidebar: 9999, rightbar: 2400.4 })).toEqual({ sidebar: 420, rightbar: 2400 })
+  })
+
+  it('reopens a saved closed sidebar at the default width', () => {
+    expect(restored({ sidebar: 0, rightbar: 640 })).toEqual({ sidebar: 280, rightbar: 640 })
+    expect(restored({ sidebar: -40, rightbar: 640 })).toEqual({ sidebar: 280, rightbar: 640 })
+  })
+
+  it.each([
+    undefined, null, 'corrupt', 42, [], {},
+    { sidebar: '360', rightbar: '640' },
+    { sidebar: Number.NaN, rightbar: Number.POSITIVE_INFINITY },
+  ])('keeps the defaults for invalid saved members: %j', (saved) => {
+    expect(restored(saved)).toEqual({ sidebar: 280, rightbar: null })
+  })
+
+  it('restores each valid member independently', () => {
+    expect(restored({ sidebar: 'wide', rightbar: 640 })).toEqual({ sidebar: 280, rightbar: 640 })
+    expect(restored({ sidebar: 360, rightbar: false })).toEqual({ sidebar: 360, rightbar: null })
+  })
+
+  it('saves only width changes until disposed', () => {
+    const instance = createLayoutStore({ sidebar: 300, rightbar: 640 }).create()
+    const target = createSnapshotStore<unknown>(null)
+    const set = vi.spyOn(target, 'set')
+    const stop = saveLayoutWidths(instance, target)
+    instance.actions.setViewportWidth(1600)
+    instance.actions.selectPanel('panel-a' as MainPanelId)
+    instance.actions.openRightbar(true, false)
+    instance.actions.openRightbar(true, true)
+    instance.actions.closeRightbar()
+    expect(set).not.toHaveBeenCalled()
+    instance.actions.setSidebar(400)
+    expect(target.getSnapshot()).toEqual({ sidebar: 400, rightbar: 640 })
+    instance.actions.setRightbar(700)
+    expect(target.getSnapshot()).toEqual({ sidebar: 400, rightbar: 700 })
+    instance.actions.setSidebar(400)
+    expect(set).toHaveBeenCalledTimes(2)
+    instance.actions.toggleSidebar()
+    expect(target.getSnapshot()).toEqual({ sidebar: 0, rightbar: 700 })
+    stop()
+    instance.actions.setRightbar(500)
+    expect(set).toHaveBeenCalledTimes(3)
+    expect(target.getSnapshot()).toEqual({ sidebar: 0, rightbar: 700 })
+  })
+
+  it('leaves the first-open right panel default unsaved until the width changes again', () => {
+    const instance = createLayoutStore().create()
+    const target = createSnapshotStore<unknown>(null)
+    const set = vi.spyOn(target, 'set')
+    saveLayoutWidths(instance, target)
+    instance.actions.setViewportWidth(1600)
+    instance.actions.openRightbar(true, false)
+    expect(instance.getSnapshot().layoutInfo.rightbar).toBe(720)
+    expect(set).not.toHaveBeenCalled()
+    instance.actions.setSidebar(400)
+    expect(target.getSnapshot()).toEqual({ sidebar: 400, rightbar: null })
+    instance.actions.setRightbar(800)
+    expect(target.getSnapshot()).toEqual({ sidebar: 400, rightbar: 800 })
   })
 })
 
@@ -261,6 +337,50 @@ describe('right panel instant geometry', () => {
     expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarTrack: false, rightbarInstant: false })
   })
 
+  it('applies an instant report without a transition and eases the next ordinary report', () => {
+    const { store, actions } = createLayoutStore().create()
+    actions.openRightbar(true, false, true)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarShown: true, rightbarTrack: true, rightbarInstant: true })
+    actions.closeRightbar()
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarTrack: false, rightbarInstant: false })
+    actions.openRightbar(true, false)
+    actions.closeRightbar(true)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarShown: false, rightbarTrack: false, rightbarInstant: true })
+    const closed = store.getSnapshot()
+    actions.closeRightbar(true)
+    expect(store.getSnapshot()).toBe(closed)
+    actions.openRightbar(true, false)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarTrack: true, rightbarInstant: false })
+  })
+
+  it('marks an instant report whose presentation is unchanged, and keeps the mark through its ordinary repeat', () => {
+    const { store, actions } = createLayoutStore().create()
+    // The ordinary opening eases; the instant report of the same presentation drops that transition.
+    actions.openRightbar(true, false)
+    actions.openRightbar(true, false, true)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarShown: true, rightbarTrack: true, rightbarInstant: true })
+    const installed = store.getSnapshot()
+    actions.openRightbar(true, false)
+    expect(store.getSnapshot()).toBe(installed)
+    // The same holds while hidden.
+    actions.closeRightbar()
+    expect(store.getSnapshot().layoutInfo.rightbarInstant).toBe(false)
+    actions.closeRightbar(true)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarShown: false, rightbarInstant: true })
+    const hidden = store.getSnapshot()
+    actions.closeRightbar()
+    expect(store.getSnapshot()).toBe(hidden)
+  })
+
+  it('collapses a manually expanded narrow sidebar in the instant report that shows the panel', () => {
+    const { store, actions } = createLayoutStore().create()
+    actions.setViewportWidth(1000)
+    actions.toggleSidebar()
+    expect(store.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+    actions.openRightbar(true, false, true)
+    expect(store.getSnapshot().layoutInfo).toMatchObject({ narrowExpanded: false, rightbarTrack: true, rightbarInstant: true })
+  })
+
   it.each(['setSidebar', 'toggleSidebar', 'setRightbar', 'setViewportWidth'] as const)('clears instant geometry on %s', (action) => {
     const { store, actions } = createLayoutStore().create()
     actions.openRightbar(true, true)
@@ -288,5 +408,23 @@ describe('right panel instant geometry', () => {
     actions.closeRightbar()
     actions.openRightbar(true, fullscreen)
     expect(store.getSnapshot().layoutInfo).toMatchObject({ rightbarShown: true, rightbarFullscreen: fullscreen, rightbarInstant: false })
+  })
+})
+
+describe('drawer navigation', () => {
+  it.each(['plugins' as MainPanelId, null])('closes the narrow drawer on navigation to %s', (panel) => {
+    const { store, actions } = createLayoutStore().create()
+    actions.setViewportWidth(390)
+    actions.toggleSidebar()
+    actions.selectPanel(panel)
+    expect(store.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+  })
+
+  it('keeps a tablet sidebar open when navigating', () => {
+    const { store, actions } = createLayoutStore().create()
+    actions.setViewportWidth(768)
+    actions.toggleSidebar()
+    actions.selectPanel(null)
+    expect(store.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
   })
 })

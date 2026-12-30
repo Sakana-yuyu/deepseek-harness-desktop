@@ -5,7 +5,7 @@
  * @module @deepseek-ai/dsh-fs/types
  */
 
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 
 /**
@@ -117,8 +117,7 @@ export interface FsDirEntry {
 /**
  * Guarded write intent. `createIfAbsent` rejects an existing target with
  * `FS_NOT_OBSERVED`; `replaceIfVersion` rejects absence or mismatch with
- * `FS_STALE_VERSION`. Omitting the intent from `writeText` means unconditional
- * create-or-overwrite, not a third union arm.
+ * `FS_STALE_VERSION`. Omitting the intent allows unconditional creation or replacement.
  */
 export type FsWriteIntent =
   | { kind: 'createIfAbsent' }
@@ -141,6 +140,18 @@ export interface FsWriteOutcome {
   before: string | null
   /** The file's content AFTER the write, LF-normalized to share `before`'s diff basis. */
   after: string
+}
+
+/**
+ * Outcome of a full-file byte write. Bytes carry no diff basis, so the outcome
+ * reports only what the write produced: a caller that needs the previous
+ * content reads it first.
+ */
+export interface FsWriteBytesOutcome {
+  /** Whether the write created a new file or replaced an existing one. */
+  operation: 'create' | 'update'
+  /** Opaque version of the file after the write. */
+  version: FsVersion
 }
 
 /** A literal-replacement edit request. */
@@ -167,25 +178,48 @@ export interface FsEditOutcome {
   after: string
 }
 
-/**
- * Stable, machine-routable codes for filesystem failures. Carried on
- * {@link FsError}; the tool registry exposes `{ name, code }` on `isError`
- * results so retry/permission/UI layers can branch without parsing messages.
- */
-export type FsErrorCode =
-  | 'FS_NOT_FOUND'
-  | 'FS_NOT_DIRECTORY'
-  | 'FS_NOT_TEXT'
-  | 'FS_NOT_REGULAR_FILE'
-  | 'FS_TOO_LARGE'
-  | 'FS_PERMISSION_DENIED'
-  | 'FS_SANDBOX_DENIED'
-  | 'FS_IO_ERROR'
-  | 'FS_STALE_VERSION'
-  | 'FS_NOT_OBSERVED'
-  | 'FS_AMBIGUOUS_EDIT'
-  | 'FS_EDIT_NOT_FOUND'
-  | 'FS_ABORTED'
+/** Outcome of a guarded delete; the bounded basis follows FsWriteOutcome.before. */
+export interface FsDeleteOutcome {
+  /** LF-normalized removed content, or null for an unavailable, binary, or over-limit basis. */
+  before: string | null
+}
+
+/** Serializable failure after a move has published its destination but retained its source. */
+export interface FsMoveSourceFailure {
+  /** Filesystem failure code for source removal. */
+  code: FsErrorCode
+  /** Diagnostic identifying the source and the failed removal. */
+  message: string
+}
+
+/** Published destination and removal status; sourceBefore is the bounded LF source basis captured under the move lock. */
+export type FsMoveOutcome =
+  | { sourceBefore: string | null; destination: FsWriteOutcome; sourceDeleted: true }
+  | { sourceBefore: string | null; destination: FsWriteOutcome; sourceDeleted: false; sourceFailure: FsMoveSourceFailure }
+
+/** Stable filesystem failure codes shared by providers, consumers, and wire validators. */
+export const FS_ERROR_CODES = [
+  'FS_INVALID_ARGUMENT',
+  'FS_NOT_FOUND',
+  'FS_NOT_DIRECTORY',
+  'FS_NOT_TEXT',
+  'FS_NOT_REGULAR_FILE',
+  'FS_TOO_LARGE',
+  'FS_PERMISSION_DENIED',
+  'FS_SANDBOX_DENIED',
+  'FS_IO_ERROR',
+  'FS_STALE_VERSION',
+  'FS_NOT_OBSERVED',
+  'FS_AMBIGUOUS_EDIT',
+  'FS_EDIT_NOT_FOUND',
+  'FS_ABORTED',
+  'FS_PATCH_MISMATCH',
+  'FS_SAME_TARGET',
+  'FS_ALREADY_EXISTS',
+] as const
+
+/** One machine-routable filesystem failure code from FS_ERROR_CODES. */
+export type FsErrorCode = typeof FS_ERROR_CODES[number]
 
 /**
  * Typed filesystem error. Extends {@link HarnessError} so it carries a stable
@@ -198,6 +232,7 @@ export class FsError extends HarnessError {
 
   constructor(message: string, code: FsErrorCode, options?: ErrorOptions) {
     super(message, code, options)
+    this.name = 'FsError'
     this.code = code
   }
 }

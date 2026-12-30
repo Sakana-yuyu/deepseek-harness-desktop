@@ -3,15 +3,15 @@ import { mkdir, open, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { crc32, deflateSync } from 'node:zlib'
 import type { Browser, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
-  SessionId,
 } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import type {} from '@deepseek-ai/dsh-session-title'
 import {
   assertFixtureInventory,
@@ -36,6 +36,35 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
   'base64',
 )
+const STACKED_GROUPS = [['Stacked page 1', 'Stacked page 2'], ['Stacked page 3', 'Stacked page 4']]
+const LISTED_ALTS = ['Listed page 1', 'Listed page 2']
+const QUOTED_GROUPS = [['Quoted page 1', 'Quoted page 2'], ['Quoted page 3', 'Quoted page 4']]
+const QUOTE_FOLLOW_ALTS = ['Follow page 1', 'Follow page 2']
+const ITEM_GROUPS = [['Item page 1', 'Item page 2'], ['Item page 3', 'Item page 4']]
+
+/** Encode one opaque gray RGB PNG wide enough that consecutive images stack. */
+function grayPng(width: number, height: number): Buffer {
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data])
+    const frame = Buffer.alloc(body.length + 8)
+    frame.writeUInt32BE(data.length, 0)
+    body.copy(frame, 4)
+    frame.writeUInt32BE(crc32(body), body.length + 4)
+    return frame
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header.set([8, 2, 0, 0, 0], 8)
+  const row = Buffer.alloc(1 + width * 3, 0xb0)
+  row[0] = 0
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: height }, () => row)))),
+    chunk('IEND', Buffer.alloc(0)),
+  ])
+}
 
 interface ImageOrigin {
   server: Server
@@ -80,9 +109,10 @@ async function stopServer(server: Server): Promise<void> {
   })
 }
 
-/** Build one closed, invariant-checked session fixture with remote and local image Markdown. */
-function markdownImageFixture(remoteUrl: string, outsidePath: string): string {
-  const session = Session.create(SessionId('markdown-image-source'))
+/** Build one closed session fixture with remote and local image Markdown. */
+async function markdownImageFixture(remoteUrl: string, outsidePath: string): Promise<string> {
+  await using fixture = await openSyntheticSession('markdown-image-source')
+  const { session } = fixture
   const eventTimeOrigin = new Date().setHours(12, 0, 0, 0)
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({
@@ -128,6 +158,32 @@ function markdownImageFixture(remoteUrl: string, outsidePath: string): string {
           '',
           '![]({{cwd}}/corrupt.png)',
           '',
+          ...STACKED_GROUPS.flatMap(group => [...group.map(alt => `![${alt}]({{cwd}}/page.png)`), '']),
+          '- Listed step',
+          '',
+          ...LISTED_ALTS.map(alt => `  ![${alt}]({{cwd}}/page.png)`),
+          '',
+          '  | Page | State |',
+          '  | --- | --- |',
+          '  | Settings | Changed |',
+          '',
+          'Quote lead paragraph.',
+          '',
+          '> ### Quoted comparison',
+          '>',
+          ...QUOTED_GROUPS[0]!.map(alt => `> ![${alt}]({{cwd}}/page.png)`),
+          '',
+          'Quote middle paragraph.',
+          '',
+          ...QUOTED_GROUPS[1]!.map(alt => `> ![${alt}]({{cwd}}/page.png)`),
+          '>',
+          '> - Quoted note',
+          '',
+          ...QUOTE_FOLLOW_ALTS.map(alt => `![${alt}]({{cwd}}/page.png)`),
+          '',
+          'Item lead paragraph.',
+          '',
+          ...ITEM_GROUPS.flatMap(group => [`- ![${group[0]}]({{cwd}}/page.png)`, `  ![${group[1]}]({{cwd}}/page.png)`, '']),
           'REMOTE_IMAGE_DONE',
         ].join('\n'),
       }],
@@ -166,7 +222,6 @@ describe('web e2e: Markdown image rendering', () => {
   let browser: Browser
   let page: Page
   let tripwire: ReturnType<typeof watchConsole>
-  let unpinBrowserClock: (() => void) | undefined
   const mediaResponses = new Map<string, number>()
 
   beforeAll(async () => {
@@ -178,20 +233,22 @@ describe('web e2e: Markdown image rendering', () => {
     await writeFile(join(scaffold.workspaceCwd, 'test workspace/测试图.png'), PNG)
     await writeFile(join(scaffold.workspaceCwd, 'test workspace/测试#100%.png'), PNG)
     await writeFile(join(scaffold.workspaceCwd, 'corrupt.png'), 'invalid image')
+    await writeFile(join(scaffold.workspaceCwd, 'page.png'), grayPng(640, 120))
     const oversized = await open(join(scaffold.workspaceCwd, 'oversized.png'), 'w')
     try {
-      await oversized.truncate(20 * 1024 * 1024 + 1)
+      // One byte over attachment-local's default maxImageBytes (50 MiB), which also bounds /api/file.
+      await oversized.truncate(50 * 1024 * 1024 + 1)
     } finally {
       await oversized.close()
     }
     const outsidePath = join(scaffold.persistenceRoot, 'outside.png')
     await writeFile(outsidePath, PNG)
     await writeFile(join(scaffold.workspaceCwd, 'active.html'), '<p>File preview</p><script>document.body.dataset.scriptRan = "yes"</script>')
-    await seedSession(scaffold, markdownImageFixture(imageOrigin.url, outsidePath), SEED_ID, undefined,
+    await seedSession(scaffold, await markdownImageFixture(imageOrigin.url, outsidePath), SEED_ID, undefined,
       { createdAt: WEB_FIXTURE_TIME - 60_000 })
     browser = await chromium.launch()
     page = await newEnglishPage(browser)
-    unpinBrowserClock = await pinBrowserClock(page)
+    await pinBrowserClock(page)
     tripwire = watchConsole(page)
     page.on('response', (response) => {
       const url = new URL(response.url())
@@ -204,7 +261,6 @@ describe('web e2e: Markdown image rendering', () => {
   }, 120_000)
 
   afterAll(async () => {
-    unpinBrowserClock?.()
     await browser?.close()
     await scaffold?.close()
     if (imageOrigin !== undefined) await stopServer(imageOrigin.server)
@@ -243,14 +299,17 @@ describe('web e2e: Markdown image rendering', () => {
     expect(await image.evaluate((element) => {
       const computed = getComputedStyle(element)
       return {
-        borderRadius: computed.borderRadius,
+        borderRadius: (s => s.borderRadius.replace(/\d+(?:\.\d+)?px/g, v => `${Math.round(parseFloat(v) / Number(s.getPropertyValue('--dsw-corner-radius-scale') || 1) * 100) / 100}px`))(computed),
+        // The 0.5px outline's color follows the theme; only its geometry is asserted.
+        stroke: computed.boxShadow.replace(/^.*\) /u, ''),
         decoding: element.getAttribute('decoding'),
         loading: element.getAttribute('loading'),
         maxWidth: computed.maxWidth,
         referrerPolicy: element.getAttribute('referrerpolicy'),
       }
     })).toEqual({
-      borderRadius: '12px',
+      borderRadius: '9px',
+      stroke: '0px 0px 0px 0.5px',
       decoding: 'async',
       loading: 'lazy',
       maxWidth: 'min(100%, 640px)',
@@ -275,21 +334,118 @@ describe('web e2e: Markdown image rendering', () => {
       expect(await page.getByRole('img', { name: alt }).count()).toBe(0)
     }
     await page.getByText(`Image preview unavailable · ${join(scaffold.workspaceCwd, 'corrupt.png')}`, { exact: true }).waitFor()
+    // Lazy images load once scrolled into view; every page.png must have loaded before boxes are read.
+    const loadedPages = async (names: readonly string[]) => {
+      const images = names.map(name => page.getByRole('img', { name, exact: true }))
+      for (const image of images) {
+        await image.scrollIntoViewIfNeeded()
+        await expect.poll(() => image.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBe(640)
+      }
+      return images
+    }
+    // Images on consecutive source lines share one paragraph and their rows sit 16px apart; two such
+    // paragraphs in a row keep the 12px paragraph gap.
+    const stacked = await loadedPages(STACKED_GROUPS.flat())
+    const boxes = await Promise.all(stacked.map(image => image.boundingBox()))
+    const stackedGaps = boxes.slice(1).map((box, index) => box!.y - (boxes[index]!.y + boxes[index]!.height))
+    expect(stackedGaps.map(gap => Math.round(gap))).toEqual([16, 12, 16])
+    // The image paragraphs keep ordinary block spacing: the paragraph gap to the paragraph before
+    // them and the list's 16px margin after them.
+    const before = await stacked[0]!.evaluate(element =>
+      element.closest('p')!.previousElementSibling!.getBoundingClientRect().bottom)
+    const after = await stacked.at(-1)!.evaluate(element =>
+      element.closest('p')!.nextElementSibling!.getBoundingClientRect().top)
+    const [first, last] = [boxes[0]!, boxes.at(-1)!]
+    expect(first.y - before).toBeCloseTo(12, 0)
+    expect(after - (last.y + last.height)).toBeCloseTo(16, 0)
+    // In a list item the rows keep 16px while the paragraph keeps the list item's 8px gap, here to a table.
+    const listed = await loadedPages(LISTED_ALTS)
+    const [listedFirst, listedLast] = await Promise.all(listed.map(image => image.boundingBox()))
+    expect(listedLast!.y - (listedFirst!.y + listedFirst!.height)).toBeCloseTo(16, 0)
+    const listedEdges = await listed[0]!.evaluate((element) => {
+      const paragraph = element.closest('p')!
+      return {
+        before: paragraph.previousElementSibling!.getBoundingClientRect().bottom,
+        after: paragraph.nextElementSibling!.getBoundingClientRect().top,
+      }
+    })
+    expect(listedFirst!.y - listedEdges.before).toBeCloseTo(8, 0)
+    expect(listedEdges.after - (listedLast!.y + listedLast!.height)).toBeCloseTo(8, 0)
+    // A blockquote's bar meets an image paragraph at its edge, while a heading or list at the other
+    // edge keeps its ordinary spacing.
+    const [quoted1, quoted2, quoted3, quoted4, follow] = await loadedPages([...QUOTED_GROUPS.flat(), ...QUOTE_FOLLOW_ALTS])
+    const [q1, q2, q3, q4] = await Promise.all([quoted1!, quoted2!, quoted3!, quoted4!].map(image => image.boundingBox()))
+    expect(q2!.y - (q1!.y + q1!.height)).toBeCloseTo(16, 0)
+    expect(q4!.y - (q3!.y + q3!.height)).toBeCloseTo(16, 0)
+    const headed = await quoted1!.evaluate((element) => {
+      const quote = element.closest('blockquote')!
+      return {
+        lead: quote.previousElementSibling!.getBoundingClientRect().bottom,
+        heading: quote.querySelector('h3')!.getBoundingClientRect().top,
+        quote: quote.getBoundingClientRect(),
+      }
+    })
+    expect(headed.heading - headed.lead).toBeCloseTo(32, 0)
+    // The bar is a 3px round-ended stroke inset by the half-leading, so it spans the text, not the
+    // line boxes; the quoted text uses the secondary label color.
+    expect(await quoted1!.evaluate((element) => {
+      const quote = element.closest('blockquote')!
+      const bar = getComputedStyle(quote, '::before')
+      const style = getComputedStyle(quote)
+      return {
+        width: bar.width,
+        radius: bar.borderRadius,
+        inset: [bar.top, bar.bottom],
+        halfLeading: `${(parseFloat(style.lineHeight) - parseFloat(style.fontSize)) / 2}px`,
+        textIsSecondary: style.color !== getComputedStyle(quote.parentElement!).color,
+      }
+    })).toEqual({ width: '3px', radius: '999px', inset: ['5px', '5px'], halfLeading: '5px', textIsSecondary: true })
+    expect(headed.quote.top).toBeCloseTo(headed.heading, 0)
+    expect(headed.quote.bottom).toBeCloseTo(q2!.y + q2!.height, 0)
+    const listEnded = await quoted3!.evaluate((element) => {
+      const quote = element.closest('blockquote')!
+      return {
+        quote: quote.getBoundingClientRect(),
+        list: quote.querySelector('ul')!.getBoundingClientRect().bottom,
+      }
+    })
+    expect(listEnded.quote.top).toBeCloseTo(q3!.y, 0)
+    expect(listEnded.quote.bottom).toBeCloseTo(listEnded.list, 0)
+    // The list's margin collapses through the blockquote; the image paragraph after it keeps one paragraph gap.
+    expect((await follow!.boundingBox())!.y - listEnded.quote.bottom).toBeCloseTo(16, 0)
+    // Image paragraphs in adjacent loose list items keep the loose items' 12px apart.
+    const items = await loadedPages(ITEM_GROUPS.flat())
+    const itemBoxes = await Promise.all(items.map(image => image.boundingBox()))
+    expect(itemBoxes[1]!.y - (itemBoxes[0]!.y + itemBoxes[0]!.height)).toBeCloseTo(16, 0)
+    expect(itemBoxes[2]!.y - (itemBoxes[1]!.y + itemBoxes[1]!.height)).toBeCloseTo(12, 0)
+    expect(itemBoxes[3]!.y - (itemBoxes[2]!.y + itemBoxes[2]!.height)).toBeCloseTo(16, 0)
     expect(mediaResponses).toEqual(new Map([
       [join(scaffold.workspaceCwd, 'valid.png'), 200],
-      [`${scaffold.workspaceCwd}/./local-image.png`, 200],
+      [join(scaffold.workspaceCwd, 'local-image.png'), 200],
       [join(scaffold.workspaceCwd, 'test workspace/测试图.png'), 200],
       [join(scaffold.workspaceCwd, 'test workspace/测试#100%.png'), 200],
       [join(scaffold.workspaceCwd, 'oversized.png'), 413],
       [join(scaffold.persistenceRoot, 'outside.png'), 200],
       [join(scaffold.workspaceCwd, 'missing.png'), 404],
       [join(scaffold.workspaceCwd, 'corrupt.png'), 200],
+      [join(scaffold.workspaceCwd, 'page.png'), 200],
     ]))
 
     await page.getByRole('button', { name: `View full image: ${WORKSPACE_ALT}`, exact: true }).click()
     const lightbox = page.getByRole('dialog', { name: 'Image preview', exact: true })
     await lightbox.waitFor()
-    await lightbox.getByRole('button', { name: 'Close image preview' }).click()
+    const lightboxMask = lightbox.locator(':scope > div > [aria-hidden="true"]')
+    const lightboxClose = lightbox.getByRole('button', { name: 'Close image preview' })
+    for (const windows of [true, false]) {
+      await page.evaluate((value) => {
+        document.documentElement.toggleAttribute('data-windows-titlebar', value)
+        document.documentElement.style.setProperty('--dsh-windows-titlebar-height', value ? '40px' : '')
+      }, windows)
+      // The Windows caption stays unpainted and the close control sits below it.
+      expect((await lightboxMask.boundingBox())?.y).toBe(windows ? 40 : 0)
+      expect((await lightboxClose.boundingBox())?.y).toBe(windows ? 60 : 20)
+    }
+    await lightboxClose.click()
     await lightbox.waitFor({ state: 'detached' })
     const link = page.getByRole('button', { name: 'View comparison', exact: true })
     await link.hover()
@@ -310,6 +466,15 @@ describe('web e2e: Markdown image rendering', () => {
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
     await assertFixtureInventory(SNAPSHOT_DIR, ['ui.expected.md'])
+    const input = page.locator('[data-composer-input]').first()
+    await workspaceImage.dragTo(input)
+    const dragged = page.getByRole('group', { name: 'Pending attachments', exact: true }).getByRole('img')
+    await dragged.waitFor({ state: 'visible' })
+    expect(Buffer.from(await dragged.evaluate(async (node: HTMLImageElement) =>
+      Array.from(new Uint8Array(await (await fetch(node.src)).arrayBuffer()))))).toEqual(PNG)
+    expect(await input.innerText()).toBe('')
+    expect(await page.getByRole('dialog', { name: 'Image preview', exact: true }).count()).toBe(0)
+    await page.getByRole('button', { name: 'Remove image valid.png', exact: true }).click()
     await link.evaluate((element) => { element.scrollIntoView({ block: 'end' }) })
     await page.mouse.move(0, 0)
     await link.hover()

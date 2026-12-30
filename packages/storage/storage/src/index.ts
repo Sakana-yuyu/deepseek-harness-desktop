@@ -6,6 +6,7 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { StorageBackend } from './backend.ts'
 import { StorageError } from './error.ts'
 import { BackendRegistry } from './registry.ts'
 
@@ -23,13 +24,15 @@ export type { StorageBackend, KvFacet, KvUnit, KvUnitDescriptor } from './backen
  * @param name - Backend registry name.
  * @returns the corresponding lifecycle-only service key.
  */
-export function storageBackendServiceKey(name: string): string {
+export function storageBackendServiceKey<Name extends string>(name: Name): `storage.backend.${Name}` {
   return `storage.backend.${name}`
 }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     storage: Storage
+    /** Lifecycle-only service of one mounted storage backend, keyed by backend name. */
+    [key: `storage.backend.${string}`]: StorageBackend
   }
 }
 
