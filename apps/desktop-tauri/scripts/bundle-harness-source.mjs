@@ -20,6 +20,7 @@ const skipDirNames = new Set([
 
 const trimmedPackages = [
   'vendor/*',
+  'vendor/im/*',
   'packages/*/*',
   'native/system',
   'native/system/packages/*',

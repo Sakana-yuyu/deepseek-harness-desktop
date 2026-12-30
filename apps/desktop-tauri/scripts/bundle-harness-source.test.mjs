@@ -9,6 +9,7 @@ import { buildTrimmedWorkspaceYaml, stripUnbundledWorkspaceDependencies } from '
 test('buildTrimmedWorkspaceYaml keeps upstream patch and build declarations verbatim', () => {
   const source = `packages:
   - vendor/*
+  - vendor/im/*
   - packages/*/*
   - apps/*
   - examples
@@ -29,9 +30,10 @@ patchedDependencies:
   const trimmed = buildTrimmedWorkspaceYaml(source)
 
   assert.match(trimmed, /^packages:\n(?:  - .*\n)+/)
-  for (const name of ['vendor/*', 'packages/*/*', 'native/system', 'native/system/packages/*', 'apps/cli', 'apps/web']) {
+  for (const name of ['vendor/*', 'vendor/im/*', 'packages/*/*', 'native/system', 'native/system/packages/*', 'apps/cli', 'apps/web']) {
     assert.ok(trimmed.includes(`  - ${name}\n`), `trimmed packages must include ${name}`)
   }
+  assert.ok(trimmed.includes('  - vendor/im/*\n'), 'upstream vendor/im packages must stay in the trimmed workspace')
   assert.ok(!trimmed.includes('apps/*'))
   assert.ok(!trimmed.includes('native/landlock-run'))
   assert.ok(!trimmed.includes('examples'))
