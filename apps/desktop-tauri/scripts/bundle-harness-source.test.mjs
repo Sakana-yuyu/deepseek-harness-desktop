@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { buildTrimmedWorkspaceYaml, stripUnbundledWorkspaceDependencies } from './bundle-harness-source.mjs'
+import { buildTrimmedWorkspaceYaml, bundleRootManifest, stripUnbundledWorkspaceDependencies } from './bundle-harness-source.mjs'
 
 test('buildTrimmedWorkspaceYaml keeps upstream patch and build declarations verbatim', () => {
   const source = `packages:
@@ -45,6 +45,18 @@ patchedDependencies:
   assert.ok(trimmed.includes('allowBuilds:\n  esbuild: true\n  node-pty: true\n'))
   assert.ok(trimmed.includes('linkWorkspacePackages: true\n'))
   assert.ok(trimmed.includes('allowUnusedPatches: true\n'))
+})
+
+test('bundleRootManifest keeps the root zod runtime dependency generated typert files import', () => {
+  const manifest = bundleRootManifest({
+    version: '0.4.1-alpha.1',
+    packageManager: 'pnpm@11.28.5',
+    devDependencies: { zod: '4.6.6' },
+  })
+  assert.deepEqual(manifest.dependencies, { zod: '4.6.6' })
+  assert.equal(manifest.version, '0.4.1-alpha.1')
+  assert.equal(manifest.packageManager, 'pnpm@11.28.5')
+  assert.throws(() => bundleRootManifest({ version: '0.4.1-alpha.1' }), /devDependencies\.zod/)
 })
 
 test('buildTrimmedWorkspaceYaml preserves comments after the packages block', () => {

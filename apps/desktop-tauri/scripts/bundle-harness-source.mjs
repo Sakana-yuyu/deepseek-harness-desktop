@@ -256,6 +256,29 @@ export function stripUnbundledWorkspaceDependencies(root) {
   walk(root)
 }
 
+/**
+ * Build the trimmed tree's root manifest. Generated `lib/typert.host.js` files in
+ * `@deepseek-ai/dsh-file-reference` and `@deepseek-ai/dsh-web` import `zod` without
+ * declaring it, relying on the workspace root's hoisted `devDependencies.zod`;
+ * the bundle root must keep that runtime dependency so `typert-loader` can
+ * register every strict endpoint definition.
+ * @param {Record<string, any>} rootPkg repository root manifest
+ * @returns {{ name: string, private: boolean, version: string, packageManager: string, dependencies: Record<string, string> }}
+ */
+export function bundleRootManifest(rootPkg) {
+  const zod = rootPkg.devDependencies?.zod
+  if (typeof zod !== 'string' || zod === '') {
+    throw new Error('bundle-harness-source: root package.json devDependencies.zod must pin the version generated typert files import')
+  }
+  return {
+    name: '@deepseek-ai/dsh-desktop-bundle',
+    private: true,
+    version: rootPkg.version,
+    packageManager: rootPkg.packageManager ?? 'pnpm@11.7.0',
+    dependencies: { zod },
+  }
+}
+
 function main() {
 assertBuiltArtifacts()
 rmSync(outRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
@@ -291,12 +314,7 @@ const trimmedWorkspace = buildTrimmedWorkspaceYaml(
 writeFileSync(join(outRoot, 'pnpm-workspace.yaml'), trimmedWorkspace)
 
 const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
-const bundlePkg = {
-  name: '@deepseek-ai/dsh-desktop-bundle',
-  private: true,
-  version: rootPkg.version,
-  packageManager: rootPkg.packageManager ?? 'pnpm@11.7.0',
-}
+const bundlePkg = bundleRootManifest(rootPkg)
 writeFileSync(join(outRoot, 'package.json'), `${JSON.stringify(bundlePkg, null, 2)}\n`)
 
 stripDevDependencies(outRoot)
