@@ -1,3 +1,31 @@
+# DeepSeek Harness Desktop 0.4.1-alpha.1-0.1
+
+## 中文
+
+- 同步上游发行标签 `dsh-v0.4.1-alpha.1`（自 `dsh-v0.2.0-rc.1`）：五种会话模式简化为智能体模式，聊天模式与传统模式仍可在高级设置中单独开关；自动权限审查模式升级，判断更准确并减少对用户的打扰。
+- 新增会话全文搜索、辅助模型配置和多目录工作区；新增代码审阅页面、MCP 与 CLI 连接器管理、Web 远程连接、会话状态面板、会话已读/未读状态、DeepSeek 会话导入、语音输入与朗读、插件市场 Git 来源，以及 QQ / Telegram / 飞书 IM 渠道等上游能力。
+- 对话体验改进：短回复 Markdown 排版更易读；失败提示按错误码显示本地化原因，并把原始错误收进可展开的详情；子智能体可按提供方选择模型；侧栏纯文本预览改用代码查看器，支持文件内查找、复制和行号定位。
+- 上游修复：旧版会话迁移保留原有权限预设、沙箱模式与审批策略；Linux AppImage 在 `workspace-write` 沙箱下无法启动工具子进程；Windows 上 Computer Use 对部分静止窗口误报 `WINDOW_CHANGED`；后台网页输入抢占桌面端主窗口焦点。
+- 预配要求更新为 Node `^24.22.3 || >=26.13.1` 与 pnpm 11.28.5。桌面构建不携带官方 Computer Use 签名身份，因此设置 `DSH_SKIP_CUA_HELPER_BUILD=1` 跳过原生 CUA helper。
+- 桌面壳其余能力不变：独立 WebView 认证、自定义标题栏、宿主保活看门狗、托盘、通知与签名更新。
+
+更新前请结束正在运行的任务并备份 Harness 主目录。上游处于 alpha 预发布阶段，尚未稳定；会话写入可能生成新的版本文件，旧版本无法读取新版本新增的数据。
+
+包含 Windows x64/x86 NSIS、macOS Intel/Apple Silicon DMG，以及 Linux x64 AppImage/deb。更新产物使用 Tauri 签名，尚无操作系统代码签名或 macOS notarization。
+
+## English
+
+- Sync of upstream release tag `dsh-v0.4.1-alpha.1` (from `dsh-v0.2.0-rc.1`): five session modes are simplified to Agent Mode, with Chat Mode and Traditional Mode still toggleable in Advanced settings; Auto Review mode is upgraded for more accurate decisions and fewer interruptions.
+- New upstream capabilities include full-text session search, auxiliary model configuration, multi-directory workspaces, a code review page, MCP and CLI connector management, Web remote connection settings, a session status panel, read/unread session states, DeepSeek chat import, voice input and read-aloud, Git plugin-market sources, and QQ / Telegram / Feishu IM channels.
+- Conversation improvements: more readable short-reply Markdown typography; failed-turn messages show a localized cause by error code and move raw errors into expandable details; subagents can select models by provider; plain-text sidebar previews open in the code viewer with in-file find, copy, and line navigation.
+- Upstream fixes: older Session migration keeps the original permission preset, sandbox mode, and approval policy; tool subprocesses failed to start under the `workspace-write` sandbox in Linux AppImages; Computer Use on Windows misreported `WINDOW_CHANGED` for some static windows; background web page input stole focus from the Desktop main window.
+- The provision requirement is now Node `^24.22.3 || >=26.13.1` and pnpm 11.28.5. The desktop build carries no official Computer Use signing identity, so `DSH_SKIP_CUA_HELPER_BUILD=1` skips the native CUA helper.
+- The rest of the desktop shell is unchanged: separate WebView authentication, custom title bar, host keep-alive watchdog, tray, notifications, and signed updates.
+
+Finish running tasks and back up the Harness home before upgrading. Upstream is in the alpha prerelease stage and not yet stable. Session writes may create a new format generation; older releases cannot read data introduced by the new version.
+
+Includes Windows x64/x86 NSIS, macOS Intel/Apple Silicon DMG, and Linux x64 AppImage/deb. Update artifacts carry Tauri signatures but lack operating-system code signing and macOS notarization.
+
 # DeepSeek Harness Desktop 0.2.0-rc.1-0.3
 
 ## 中文

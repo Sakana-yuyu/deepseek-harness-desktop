@@ -9,7 +9,7 @@ on:
       tag:
         description: Existing desktop-v* tag to rebuild and publish
         required: true
-        default: desktop-v0.2.0-rc.1-0.3
+        default: desktop-v0.4.1-alpha.1-0.1
 
 permissions:
   contents: write
@@ -85,6 +85,8 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build harness
+        env:
+          DSH_SKIP_CUA_HELPER_BUILD: '1'
         run: pnpm run build:official
 
       - name: Build desktop bundles

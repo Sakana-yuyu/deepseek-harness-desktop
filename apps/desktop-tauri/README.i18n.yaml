@@ -3,26 +3,26 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write apps/desktop-tauri/README.md
 /deepseek-harness-desktop-tauri:
-  en: 4df57e0a7a1f8ca6
-  zh: 0050b52c658c5e39
+  en: 215feea50f3434d4
+  zh: 4b78f71aeb6cba64
 /deepseek-harness-desktop-tauri/architecture:
-  en: acba5c5892b952ed
-  zh: 0c241043756eac03
+  en: 0f506d8ad613e3fa
+  zh: f28a0cc2f3a2cb46
 /deepseek-harness-desktop-tauri/architecture/mirrors-override-via-env:
   en: 64def44399eb89c3
   zh: 7a26e68a01090e7c
 /deepseek-harness-desktop-tauri/architecture/dev-vs-production:
-  en: e5f34ce2a428e98a
-  zh: 86e5740724e6cf64
+  en: 68462671ac896879
+  zh: 5c50c02586f06d19
 /deepseek-harness-desktop-tauri/build:
-  en: 4bed431283bd40f7
-  zh: 9b88fbb21ece6306
+  en: 7eed5f8f2c421237
+  zh: b8b9ebcb1dfc796f
 /deepseek-harness-desktop-tauri/release:
   en: 10c3fc5995acf12f
   zh: 9c5bcffd23c14ba6
 /deepseek-harness-desktop-tauri/run:
-  en: 29bf9d17284e41a2
-  zh: 26ace279b0877eb8
+  en: 04fb9bda2ed21ddf
+  zh: 254b7f84ce3dcc6d
 /deepseek-harness-desktop-tauri/scripts:
   en: 1cf0f1f74c7b483e
   zh: 64f13601d28cb9bf
